@@ -28,11 +28,11 @@ expert's weights to all of its blocks; a workgroup whose own queue is empty take
 left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
 workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
-finish counter on every rank. Each workgroup then reduces its tokens once every rank's finish counter arrived: the six
-slots in slot order, one bf16 rounding, no atomics into outputs. The last workgroup to retire resets the counters (a
-two-level ticket). A call ends only after every rank's GEMM2 finished, so no rank starts the next call's dispatch while
-a peer still reads its arena; a call needs no fences (every cross-rank store is a system-scope write-through store whose
-completion is waited for before its flag).
+finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 8-wave
+tiers spread over every thread of the launch): the six slots in slot order, one bf16 rounding, no atomics into outputs.
+The last workgroup to retire resets the counters (a two-level ticket). A call ends only after every rank's GEMM2
+finished, so no rank starts the next call's dispatch while a peer still reads its arena; a call needs no fences (every
+cross-rank store is a system-scope write-through store whose completion is waited for before its flag).
 """
 import functools
 
@@ -787,6 +787,48 @@ def _reduce_tile(*, world, epr):
     return tile
 
 
+@functools.cache
+def _reduce_wide(*, world, epr, nt, nw):
+    """The combine of all tokens ``run(bid, TID, slots, OUT, m)`` spread over every thread of the launch (8-wave tiers):
+    the same sums as ``_reduce_tile`` (slot order, FP32, one rounding), one 8-column chunk per thread and pass, its six
+    inbox loads in flight before the sum, a wave's 64 chunks in one token."""
+    cols = 8
+    cpt = H // cols  # chunks per token, a multiple of 64
+    step = nw * nt
+
+    @flyc.jit
+    def run(bid, TID, slots, OUT, m):
+        tx = fx.thread_idx.x
+        sr = buffer_ops.create_buffer_resource_from_addr(slots, num_records_bytes=TM * TOPK * H * 2)
+        outr = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=m * H * 2)
+        total = m * cpt
+        passes = (total + (step - 1)) // step
+        for it in range(fx.Int32(0), passes, fx.Int32(1)):
+            c = it * step + bid * nt + tx
+            ok = c < total
+            c = ok.select(c, fx.Int32(0))
+            token = c // cpt
+            raw = []
+            for s in range_constexpr(TOPK):
+                e_s = fx.Int32(TID[token * TOPK + s])
+                routed = (e_s >= 0) & (e_s < epr * world)
+                raw.append(Vec(buffer_ops.buffer_load(
+                    sr, ((token * TOPK + s) * H + (c - token * cpt) * cols) // 2, vec_width=4, dtype=fx.Int32,
+                    mask=ok & routed, cache_modifier=SYS)))
+            acc = [None] * cols
+            for s in range_constexpr(TOPK):
+                for j in range_constexpr(cols // 2):
+                    dw = fx.Int32(raw[s][j])
+                    halves = ((dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32))
+                    for h, v in enumerate(halves):
+                        acc[j * 2 + h] = v if s == 0 else acc[j * 2 + h] + v
+            packed = [Vec.from_elements([acc[2 * j], acc[2 * j + 1]], fx.Float32).to(fx.BFloat16)
+                      .bitcast(fx.Int32)[0] for j in range_constexpr(cols // 2)]
+            buffer_ops.buffer_store(Vec.from_elements(packed, fx.Int32), outr, c * (cols // 2), mask=ok)
+
+    return run
+
+
 def _uniform(v):
     """An i32 value that is the same in every lane, in SGPRs."""
     return fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
@@ -1025,6 +1067,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     c2 = H // tn2
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in)
     red = _reduce_tile(world=world, epr=epr)
+    redw = _reduce_wide(world=world, epr=epr, nt=nt, nw=nw)
     layout = pool_layout(world, epr)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     lds = max(lds1, lds2)
@@ -1303,8 +1346,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 got = _load_sys(ctl + CTL_FIN + tx * 64)
         fx.gpu.barrier()
         _trace(loc, bid, 5)
-        for t in range(bid, m * REDUCE_SPLIT, fx.Int32(nw)):
-            red(t // REDUCE_SPLIT, t % REDUCE_SPLIT, TID, pool + layout["slots"], OUT, m)
+        if const_expr(nwv == 8):
+            redw(bid, TID, pool + layout["slots"], OUT, m)
+        else:
+            for t in range(bid, m * REDUCE_SPLIT, fx.Int32(nw)):
+                red(t // REDUCE_SPLIT, t % REDUCE_SPLIT, TID, pool + layout["slots"], OUT, m)
         _trace(loc, bid, 6)
 
         fx.gpu.barrier()
