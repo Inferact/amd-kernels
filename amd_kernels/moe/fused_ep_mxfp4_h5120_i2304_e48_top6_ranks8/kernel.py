@@ -383,8 +383,14 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                 dma_src = []
                 for j in range_constexpr(2 * mr // nwv):
                     d = wave + nwv * j
-                    t_d = row_arena((d // 2) * 16 + l16)
-                    dma_src.append(t_d * H + (d % 2) * 64 + q16 * 16)
+                    # rows 8 d .. 8 d + 7, one full 128-B line each; lane slot x of row r holds 16-B chunk
+                    # x ^ (r // 2 % 8), and the MFMA operand reads apply the same swizzle (no LDS bank conflicts)
+                    r_d = d * 8 + lane // 8
+                    t_d = row_arena(r_d)
+                    dma_src.append(t_d * H + ((lane % 8) ^ (r_d // 2 % 8)) * 16)
+                sw = l16 // 2 % 8
+                frag_lo = l16 * 128 + (q16 ^ sw) * 16
+                frag_hi = l16 * 128 + ((q16 + 4) ^ sw) * 16
 
                 # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B, row n // 10 (rows past the tile
                 # read a valid row and land in the padding)
@@ -453,7 +459,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
 
                 def lds_frag(k, mi):
                     st = base + (k % nbuf) * pitch
-                    return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
+                    return _lds_load8(st, mi * 2048 + frag_lo, mi * 2048 + frag_hi)
 
                 for t in range_constexpr(nbuf - 1):
                     issue(t)
@@ -508,8 +514,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                     if const_expr(nbuf):
                         sa = lds_sa(k)
                         st = base + (k % nbuf) * pitch
-                        aa = [_lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
-                              for mi in range_constexpr(mr)]
+                        aa = [_lds_load8(st, mi * 2048 + frag_lo, mi * 2048 + frag_hi) for mi in range_constexpr(mr)]
                         if const_expr(k + nbuf - 1 < kt):
                             issue(k + nbuf - 1)
                     for mi in range_constexpr(mr):
