@@ -75,6 +75,9 @@ PF_WIN = 2  # 8-wave tiers, arrival wait: K steps of weight prefetch loads in fl
 PF_STEPS = 8  # K steps of the first GEMM1 tile the prefetch may read
 ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every rank's rows
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
+SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are claimed when the current item ends
+TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
+LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
 
 
 def pool_layout(world: int, epr: int = E) -> dict:
@@ -979,6 +982,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     lds = max(lds1, lds2)
     xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
     pf_on = nwv == 8  # weight prefetch during the arrival wait
+    late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in"))
 
@@ -1119,12 +1123,16 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         def q_addr(y):
             return loc + (LOC_QH + 16 * y) * 4
 
-        def next_item(q, popped):
+        def next_item(q, popped, cur=-1):
             """Thread 0: item ``q`` of the own XCD's queue (``q << 3 | xcd``), else one of the other queue with the most
             items left, else -1."""
             res = fx.Int32(-1)
             if tx == 0:
                 if xm:
+                    if const_expr(late_pop and not isinstance(cur, int)):
+                        # the current item was one of the own queue's last: its early claim went to a scratch word
+                        if (cur >= 0) & (cur >= _plan_u(plan, TAIL_LIM)):
+                            q = _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
                     res = (q < q_size(xcd)).select((q << 3) | xcd, fx.Int32(-1))
                     if res < 0:
                         best = fx.Int32(0)
@@ -1153,6 +1161,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             it0 = next_item(first, False)
             if tx == 0:
                 llvm.StoreOp(_raw(it0), _lds_ptr(plan, 512), alignment=4)
+                if const_expr(late_pop):
+                    lim = xm.select(xcd + XCDS * (q_size(xcd) - SYNC_TAIL), fx.Int32(0x7FFFFFFF))
+                    llvm.StoreOp(_raw(lim), _lds_ptr(plan, TAIL_LIM), alignment=4)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
         def pop_x():
@@ -1181,7 +1192,17 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 per = is1.select(fx.Int32(c1), fx.Int32(c2))
                 mb = jj // per
                 nbt = jj - mb * per
-                nxt = pop_x()
+                if const_expr(not late_pop):
+                    nxt = pop_x()
+                else:
+                    # no branch around the claim: the early claim of one of the own queue's last items goes to a
+                    # scratch word, next_item claims again
+                    if tx == 0:
+                        if xm:
+                            late = item >= _plan_u(plan, TAIL_LIM)
+                            nxt = _atomic_agent(llvm.AtomicBinOp.add, late.select(loc + LOC_QX * 4, qh), 1)
+                        else:
+                            nxt = pop()
             else:
                 if tx == 0:
                     nxt = pop()
@@ -1215,7 +1236,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 else:
                     tg2 = tg2 + (t_b - t_a)
             if const_expr(xs):
-                nxt = next_item(nxt, True)
+                nxt = next_item(nxt, True, item if late_pop else -1)
             if tx == 0:
                 llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
