@@ -39,7 +39,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
+from flydsl._mlir.dialects import arith, llvm
 from flydsl.compiler.mlir_utils import convert_to_mlir_attr
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.rocdl.experimental import sched_vgpr
@@ -168,10 +168,22 @@ def _lds_load8(base, lo_off, hi_off):
     return Vec.from_elements([lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32)
 
 
+_NNAN = None
+
+
+def _fminmax(a, b, hi):
+    """min (max if ``hi``) of two f32 values: ``select(a < b, a, b)`` for every input but a signaling NaN, as one
+    v_min / v_max (no NaN quieting of the inputs)."""
+    global _NNAN
+    if _NNAN is None:
+        _NNAN = ir.Attribute.parse("#arith.fastmath<nnan>")
+    f = arith.maxnumf if hi else arith.minnumf
+    return fx.Float32(f(_raw(fx.Float32(a)), _raw(fx.Float32(b)), fastmath=_NNAN))
+
+
 def _clamp_silu_mul(g, u):
-    g = (g < fx.Float32(LIMIT)).select(g, fx.Float32(LIMIT))
-    u = (u < fx.Float32(LIMIT)).select(u, fx.Float32(LIMIT))
-    u = (u > fx.Float32(-LIMIT)).select(u, fx.Float32(-LIMIT))
+    g = _fminmax(g, LIMIT, False)
+    u = _fminmax(_fminmax(u, LIMIT, False), -LIMIT, True)
     e = fx.Float32(fx.rocdl.exp2(T.f32, _raw(g * fx.Float32(-1.4426950408889634))))
     r = fx.Float32(fx.rocdl.rcp(T.f32, _raw(fx.Float32(1) + e)))
     return (g * r) * u
@@ -529,10 +541,10 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                         for t in range_constexpr(2):
                             for v in range_constexpr(4):
                                 z = fx.math.absf(y[t][v])
-                                amax = (amax > z).select(amax, z)
+                                amax = _fminmax(amax, z, True)
                         for sh in range_constexpr(2):
                             z = amax.shuffle_xor(16 << sh, 64)
-                            amax = (amax > z).select(amax, z)
+                            amax = _fminmax(amax, z, True)
                         e = _e8m0(amax)
                         scale = (e << 23).bitcast(fx.Float32)
                         for t in range_constexpr(2):
@@ -1304,10 +1316,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 per = is1.select(fx.Int32(c1), fx.Int32(c2))
                 mb = jj // per
                 nbt = jj - mb * per
-            e = fx.Int32(0)
-            for sh in range_constexpr(5, -1, -1):
-                cand = e + (1 << sh)
-                e = ((cand <= epr) & (plan_word(64 + cand - 1) <= mb)).select(cand, e)
+            # the item's expert: the count of experts whose blocks end at or before block mb (one LDS read per lane)
+            end_l = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, 256 + lane * 4), alignment=4))
+            e = fx.Int32(fx.Int64(llvm.intr_ctpop(_raw(fx.Int64(fx.rocdl.ballot(T.i64, end_l <= mb))))))
             fb = (e == 0).select(fx.Int32(0), plan_word(64 + (e > 0).select(e - 1, fx.Int32(0))))
             # block b of an expert with nbe blocks takes records b, b + nbe, ...: records arrive clustered by source
             # rank, so a contiguous split sends a hot expert's GEMM2 returns over one or two links at a time
