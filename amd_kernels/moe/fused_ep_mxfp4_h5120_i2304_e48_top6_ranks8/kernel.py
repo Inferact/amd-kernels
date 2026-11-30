@@ -270,9 +270,11 @@ def _load_sys(addr):
 
 
 def _store128_sys(addr, data):
-    """System-scope write-through store of 16 bytes (the caller waits for it with ``s_waitcnt vmcnt(0)``)."""
-    llvm.InlineAsmOp(None, [_raw(fx.Int64(addr)), _raw(data)], "global_store_dwordx4 $0, $1, off sc0 sc1", "v,v",
-                     has_side_effects=True)
+    """System-scope write-through store of 16 bytes (the caller waits for it with ``s_waitcnt vmcnt(0)``). LLVM does
+    not see the store inside the asm, so the asm itself holds the 2 wait states the ISA requires before a VALU writes
+    the data VGPRs (``s_nop 1``)."""
+    llvm.InlineAsmOp(None, [_raw(fx.Int64(addr)), _raw(data)], "global_store_dwordx4 $0, $1, off sc0 sc1\ns_nop 1",
+                     "v,v", has_side_effects=True)
 
 
 def _store64_sys(addr, value):
