@@ -74,6 +74,8 @@ LOC_ARR_G, LOC_ARR = 2048, 80  # the dispatch's group counters (16 words apart) 
 RETIRE_GROUPS = 16
 PF_WIN = 2  # 8-wave tiers, arrival wait: K steps of weight prefetch loads in flight per wave
 PF_STEPS = 8  # K steps of the first GEMM1 tile the prefetch may read
+W_CM, WHOT_CM = 2, 0  # cache policy of a single-block / multi-block expert's weight loads (2: nt)
+WS_CM, WSHOT_CM = 2, 0  # cache policy of their weight-scale loads
 ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every rank's rows
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
 ROW_SKIP = 128  # tiles of at least this many rows skip the MFMAs of their 16-row tiles without rows (no gain below)
@@ -397,7 +399,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
         nk, kk = wave % nw, wave // nw
-        def run(wcm):
+        def run(wcm, scm):
             col = nb * tn + nk * 16 * ni
             ar = buffer_ops.create_buffer_resource_from_addr(rx, num_records_bytes=arena * H)
             sr = buffer_ops.create_buffer_resource_from_addr(rxs, num_records_bytes=arena * (H // 32))
@@ -483,7 +485,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                 bb = [[_kload(wr, wd[j][gu], k * 1024, wcm, 4)
                        for gu in range_constexpr(2)] for j in range_constexpr(ni)]
                 if const_expr(k % 2 == 0):
-                    sbv[0] = [_kload(ws, swd[j], (k // 2) * 256, 0, 1) for j in range_constexpr(ni)]
+                    sbv[0] = [_kload(ws, swd[j], (k // 2) * 256, scm, 1) for j in range_constexpr(ni)]
                 return aa, sa, bb, sbv[0]
 
             def lds_sa(k):
@@ -505,7 +507,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                         pcs.append(load_b)
                 if const_expr(k % 2 == 0):
                     def load_sb():
-                        sbv[0] = [_kload(ws, swd[j], (k // 2) * 256, 0, 1) for j in range_constexpr(ni)]
+                        sbv[0] = [_kload(ws, swd[j], (k // 2) * 256, scm, 1) for j in range_constexpr(ni)]
                     pcs.append(load_sb)
 
                 def finish():
@@ -633,11 +635,11 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
 
         if const_expr(hot):
             if multi:
-                run(0)
+                run(WHOT_CM, WSHOT_CM)
             else:
-                run(2)
+                run(W_CM, WS_CM)
         else:
-            run(2)
+            run(W_CM, WS_CM)
         _signal(ready + fx.Int64(mb) * READY_STRIDE)
 
     return tile, tn, lds
@@ -673,7 +675,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
 
-        def run(wcm):
+        def run(wcm, scm):
             ar = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=rows * I)
             sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=rows * (I // 32))
             wr = buffer_ops.create_buffer_resource(W, max_size=False, num_records_bytes=H * I // 2,
@@ -719,7 +721,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
             def load_w(k):
                 bb = [_kload(wr, wd[j], k * 1024, wcm, 4) for j in range_constexpr(ni)]
                 if const_expr(k % 2 == 0):
-                    sbv[0] = [_kload(sw, swd[j], (k // 2) * 256, 0, 1) for j in range_constexpr(ni)]
+                    sbv[0] = [_kload(sw, swd[j], (k // 2) * 256, scm, 1) for j in range_constexpr(ni)]
                 return bb, sbv[0]
 
             def load_a(k):
@@ -843,11 +845,11 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
         # share them in L2, a lone block streams them non-temporally
         if const_expr(hot):
             if multi:
-                run(0)
+                run(WHOT_CM, WSHOT_CM)
             else:
-                run(2)
+                run(W_CM, WS_CM)
         else:
-            run(2)
+            run(W_CM, WS_CM)
 
     return tile, lds
 
