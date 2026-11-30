@@ -16,22 +16,23 @@ atomic counter (``cnt``, one memory channel each, double-buffered by call parity
 ``[token, slot, 5120]`` bf16 that the peers' GEMM2 tiles write; per-source arrival flags and finish counters.
 
 One call, per rank: workgroups ``[0, nd)`` dispatch their tokens (the last wave claims the record slots while the other
-waves quantize and push rows); the last of them stores the rank's arrival flag into every rank's control words (a
-two-level local ticket, no remote atomic contention). All ``nw`` workgroups then wait for the flags of all ranks (in the
-8-wave tiers waves 1-7 meanwhile read the weights of the workgroup's first GEMM1 tile into the caches), scan the
-experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop work items: GEMM1 tiles
-block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles, its weight loads are in
-flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y`` owns the run of blocks
-``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2 serves an expert's weights
-to all of its blocks; a workgroup whose own queue is empty takes from the queue with the most items left. Otherwise the
-first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started workgroup never waits for
-an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS and stores them in
-16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's finish counter on every
-rank. Each workgroup then reduces its tokens once every rank's finish counter arrived: the six slots in slot order, one
-bf16 rounding, no atomics into outputs. The last workgroup to retire resets the counters (a two-level ticket). A call
-ends only after every rank's GEMM2 finished, so no rank starts the next call's dispatch while a peer still reads its
-arena; a call needs no fences (every cross-rank store is a system-scope write-through store whose completion is waited
-for before its flag).
+waves quantize and push rows; from ``LATE_CLAIM`` tokens it claims a route's slot only once every pushing wave saw that
+route's rows acknowledged, so an expert's slot order follows arrival); the last of them stores the rank's arrival flag
+into every rank's control words (a two-level local ticket, no remote atomic contention). All ``nw`` workgroups then wait
+for the flags of all ranks (in the 8-wave tiers waves 1-7 meanwhile read the weights of the workgroup's first GEMM1 tile
+into the caches), scan the experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop
+work items: GEMM1 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles, its
+weight loads are in flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y`` owns
+the run of blocks ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2 serves an
+expert's weights to all of its blocks; a workgroup whose own queue is empty takes from the queue with the most items
+left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
+workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
+and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
+finish counter on every rank. Each workgroup then reduces its tokens once every rank's finish counter arrived: the six
+slots in slot order, one bf16 rounding, no atomics into outputs. The last workgroup to retire resets the counters (a
+two-level ticket). A call ends only after every rank's GEMM2 finished, so no rank starts the next call's dispatch while
+a peer still reads its arena; a call needs no fences (every cross-rank store is a system-scope write-through store whose
+completion is waited for before its flag).
 """
 import functools
 
@@ -78,6 +79,7 @@ NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the expe
 SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are claimed when the current item ends
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
+LATE_CLAIM = 160  # from this many tokens per rank a route's record slot is claimed once its rows are acknowledged
 
 
 def pool_layout(world: int, epr: int = E) -> dict:
@@ -820,6 +822,7 @@ def _store32_sys(addr, value):
 
 PLAN_IDS = 1024  # byte offset of the dispatch's route ids in the plan region of LDS
 PLAN_BYTES = 2048
+ACKED = 1280  # byte offset in the plan region of LDS: per (token, route) the dispatch waves that saw its rows acked
 
 
 @functools.cache
@@ -877,17 +880,22 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 
         per_row = 2 if quant_in else 1
         cur0 = load_row(tok0, (ntok > 0) & (tx < pw))
+        late = m >= LATE_CLAIM
+        if tx < 64:
+            llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(base, ACKED + tx * 4), alignment=4)
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         fx.gpu.barrier()
+
+        def claim_one():
+            dest = eid // epr
+            le = eid - dest * epr
+            pos = _atomic_sys_add(_sel(ctls, dest) + (CTL_CNT + (par * 64 + le) * CNT_STRIDE), 1)
+            rec = (fx.Int64(fx.Uint32(wbits)) << 32) | fx.Int64((me * TM + tok0 + tt) | (k << 24))
+            _store64_sys(_sel(pools, dest) + layout["meta"] + (fx.Int64(le) * (world * TM) + fx.Int64(pos)) * 8, rec)
+
         if tx >= pw:
-            valid = ok & (eid >= 0) & (eid < epr * world)
-            if valid:
-                dest = eid // epr
-                le = eid - dest * epr
-                pos = _atomic_sys_add(_sel(ctls, dest) + (CTL_CNT + (par * 64 + le) * CNT_STRIDE), 1)
-                rec = (fx.Int64(fx.Uint32(wbits)) << 32) | fx.Int64((me * TM + tok0 + tt) | (k << 24))
-                _store64_sys(_sel(pools, dest) + layout["meta"] + (fx.Int64(le) * (world * TM) + fx.Int64(pos)) * 8,
-                             rec)
+            if ok & (eid >= 0) & (eid < epr * world) & ~late:
+                claim_one()
         if tx < pw:
             cur = cur0
             for i in range_constexpr(max_tok):
@@ -942,8 +950,48 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                                 buffer_ops.buffer_store(code, rxr, (row * H + c * 16) // 4, mask=okc, cache_modifier=SYS)
                                 buffer_ops.buffer_store(word, rsr, row * (H // 128) + c // 8, mask=okc & (tx % 8 == 0),
                                                         cache_modifier=SYS)
+                        if late:
+                            # route kk - 1's rows are acknowledged once at most route kk's stores are outstanding
+                            # (in-order completion); the wave counts itself for it in LDS
+                            if const_expr(kk > 0):
+                                if go:
+                                    fx.rocdl.s_waitcnt(vmcnt=2 * passes)
+                                else:
+                                    fx.rocdl.s_waitcnt(vmcnt=0)
+                                if tx % 64 == 0:
+                                    llvm.AtomicRMWOp(llvm.AtomicBinOp.add,
+                                                     _lds_ptr(base, ACKED + (i * TOPK + kk - 1) * 4),
+                                                     fx.Int32(1).ir_value(), llvm.AtomicOrdering.monotonic,
+                                                     syncscope="workgroup", alignment=4)
+                            if const_expr(kk == TOPK - 1):
+                                fx.rocdl.s_waitcnt(vmcnt=0)
+                                if tx % 64 == 0:
+                                    llvm.AtomicRMWOp(llvm.AtomicBinOp.add,
+                                                     _lds_ptr(base, ACKED + (i * TOPK + kk) * 4),
+                                                     fx.Int32(1).ir_value(), llvm.AtomicOrdering.monotonic,
+                                                     syncscope="workgroup", alignment=4)
                 if i + 1 < max_tok:
                     cur = nxt
+        else:
+            if late:
+                # the last wave claims a route's record slot once its rows (sent at the first route of the same
+                # destination) are acknowledged by every sending wave: slot order follows arrival order
+                vk = ok & (eid >= 0) & (eid < epr * world)
+                dk = eid // epr
+                kp = k
+                for j in range_constexpr(TOPK - 2, -1, -1):
+                    ej = fx.Int32(llvm.load(T.i32, _lds_ptr(ids_lds, (tt * TOPK + j) * 4), alignment=4))
+                    kp = ((k > j) & (ej >= 0) & (ej < epr * world) & (ej // epr == dk)).select(fx.Int32(j), kp)
+                slot_a = vk.select(tt * TOPK + kp, fx.Int32(0))
+                pend = vk
+                while fx.rocdl.ballot(T.i64, pend) != 0:
+                    na = fx.Int32(llvm.load(T.i32, _lds_ptr(base, ACKED + slot_a * 4), alignment=4, volatile_=True))
+                    rdy = pend & (na == pw // 64)
+                    if rdy:
+                        claim_one()
+                    pend = pend & ~rdy
+                    if fx.rocdl.ballot(T.i64, pend) != 0:
+                        fx.rocdl.s_sleep(1)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
         if tx == 0:
