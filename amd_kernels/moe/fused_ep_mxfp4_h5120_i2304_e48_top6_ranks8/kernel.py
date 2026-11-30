@@ -146,6 +146,12 @@ def _load8(rsrc, off, soff, plane=64):
     return Vec.from_elements([lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32)
 
 
+def _kload(rsrc, idx, off_bytes, cm, width):
+    """A K-loop load of ``width`` dwords per lane at dword index ``idx`` plus ``off_bytes``: the offset goes into the
+    lane index (the instruction's offset field or one VALU add), not into a scalar-offset register written per step."""
+    return buffer_ops.buffer_load(rsrc, idx + off_bytes // 4, vec_width=width, dtype=fx.Int32, cache_modifier=cm)
+
+
 def _dma(rsrc, lds_addr, voff, soff):
     """Async ``buffer_load ... lds``: 16 bytes per lane into LDS at the wave-uniform ``lds_addr`` + 16 * lane; the
     caller closes the stage with ``asyncmark`` and waits with ``wait_asyncmark``."""
@@ -401,12 +407,10 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                             sav[mi] = Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=sag, dtype=fx.Int32,
                                                                  soffset_bytes=k * 4))
                     sa = [(fx.Int32(sav[mi][k % sag]) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
-                bb = [[buffer_ops.buffer_load(wr, wd[j][gu], vec_width=4, dtype=fx.Int32,
-                                              soffset_bytes=k * 1024, cache_modifier=wcm)
+                bb = [[_kload(wr, wd[j][gu], k * 1024, wcm, 4)
                        for gu in range_constexpr(2)] for j in range_constexpr(ni)]
                 if const_expr(k % 2 == 0):
-                    sbv[0] = [buffer_ops.buffer_load(ws, swd[j], vec_width=1, dtype=fx.Int32,
-                                                     soffset_bytes=(k // 2) * 256) for j in range_constexpr(ni)]
+                    sbv[0] = [_kload(ws, swd[j], (k // 2) * 256, 0, 1) for j in range_constexpr(ni)]
                 return aa, sa, bb, sbv[0]
 
             def lds_sa(k):
@@ -420,13 +424,11 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                 for j in range_constexpr(ni):
                     for gu in range_constexpr(2):
                         def load_b(j=j, gu=gu):
-                            bb[j][gu] = buffer_ops.buffer_load(wr, wd[j][gu], vec_width=4, dtype=fx.Int32,
-                                                               soffset_bytes=k * 1024, cache_modifier=wcm)
+                            bb[j][gu] = _kload(wr, wd[j][gu], k * 1024, wcm, 4)
                         pcs.append(load_b)
                 if const_expr(k % 2 == 0):
                     def load_sb():
-                        sbv[0] = [buffer_ops.buffer_load(ws, swd[j], vec_width=1, dtype=fx.Int32,
-                                                         soffset_bytes=(k // 2) * 256) for j in range_constexpr(ni)]
+                        sbv[0] = [_kload(ws, swd[j], (k // 2) * 256, 0, 1) for j in range_constexpr(ni)]
                     pcs.append(load_sb)
 
                 def finish():
@@ -622,11 +624,9 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
             sbv = [None]  # the weight scales of 2 K steps: one load per column tile
 
             def load_w(k):
-                bb = [buffer_ops.buffer_load(wr, wd[j], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 1024,
-                                             cache_modifier=wcm) for j in range_constexpr(ni)]
+                bb = [_kload(wr, wd[j], k * 1024, wcm, 4) for j in range_constexpr(ni)]
                 if const_expr(k % 2 == 0):
-                    sbv[0] = [buffer_ops.buffer_load(sw, swd[j], vec_width=1, dtype=fx.Int32,
-                                                     soffset_bytes=(k // 2) * 256) for j in range_constexpr(ni)]
+                    sbv[0] = [_kload(sw, swd[j], (k // 2) * 256, 0, 1) for j in range_constexpr(ni)]
                 return bb, sbv[0]
 
             def load_a(k):
