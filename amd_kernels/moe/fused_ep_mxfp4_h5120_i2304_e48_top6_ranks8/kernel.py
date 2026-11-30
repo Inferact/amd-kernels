@@ -17,8 +17,9 @@ atomic counter (``cnt``, one memory channel each, double-buffered by call parity
 
 One call, per rank: workgroups ``[0, nd)`` dispatch their tokens (the last wave claims the record slots while the other
 waves quantize and push rows); the last of them stores the rank's arrival flag into every rank's control words (a
-two-level local ticket, no remote atomic contention). All ``nw`` workgroups then wait for the flags of all ranks, scan
-the experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop work items: GEMM1 tiles
+two-level local ticket, no remote atomic contention). All ``nw`` workgroups then wait for the flags of all ranks (in the
+8-wave tiers waves 1-7 meanwhile read the weights of the workgroup's first GEMM1 tile into the caches), scan the
+experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop work items: GEMM1 tiles
 block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles, its weight loads are in
 flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y`` owns the run of blocks
 ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2 serves an expert's weights
@@ -69,6 +70,9 @@ XCDS = 8
 LOC_RETIRE_G = 1024  # the retire counters of RETIRE_GROUPS workgroup groups, 16 words apart
 LOC_ARR_G, LOC_ARR = 2048, 80  # the dispatch's group counters (16 words apart) and its final counter
 RETIRE_GROUPS = 16
+PF_WIN = 2  # 8-wave tiers, arrival wait: K steps of weight prefetch loads in flight per wave
+PF_STEPS = 8  # K steps of the first GEMM1 tile the prefetch may read
+ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every rank's rows
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
 
 
@@ -795,6 +799,11 @@ def _trace(loc, bid, event):
             fx.generic_store(_gptr(loc + (4096 + bid * TRACE_WORDS + event * 2) * 4, fx.Int64, 8), _rt())
 
 
+def _plan_u(plan, off):
+    """A word of the plan region of LDS, the same in every lane."""
+    return fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(llvm.load(T.i32, _lds_ptr(plan, off), alignment=4)))))
+
+
 def _store32_sys(addr, value):
     fx.generic_store(_gptr(addr), fx.Int32(value), memory_order=fx.AtomicOrdering.Monotonic,
                      syncscope=fx.rocdl.SyncScope.OneAs)
@@ -963,6 +972,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     lds = max(lds1, lds2)
     xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
+    pf_on = nwv == 8  # weight prefetch during the arrival wait
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in"))
 
@@ -1013,11 +1023,53 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 first = _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
             else:
                 first = pop()
+        if const_expr(pf_on):
+            if tx == 0:
+                llvm.StoreOp(_raw(first), _lds_ptr(plan, 512), alignment=4)
+                llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(plan, ARRV), alignment=4)
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.gpu.barrier()
         if wave == 0:
             got = (lane < world).select(_load_sys(ctl + CTL_ARRIVE + lane * 64), ep + 1)
             while fx.rocdl.ballot(T.i64, (got - (ep + 1)) < 0) != 0:  # wrap-safe: the epoch counts every call
                 fx.rocdl.s_sleep(1)
                 got = (lane < world).select(_load_sys(ctl + CTL_ARRIVE + lane * 64), ep + 1)
+            if const_expr(pf_on):
+                if tx == 0:
+                    llvm.StoreOp(_raw(fx.Int32(1)), _lds_ptr(plan, ARRV), alignment=4)
+        else:
+            if const_expr(pf_on):
+                # While the ranks' rows arrive, HBM is idle: the other waves read the weights of the workgroup's
+                # first GEMM1 tile into the caches in K order (one dword per 64-byte line), PF_WIN loads in flight,
+                # until wave 0 sees the arrival. The tile is the guess "block b is expert b".
+                pfi = _plan_u(plan, 512)
+                if const_expr(xs):
+                    pfi = xcd + XCDS * pfi  # the first pop is the XCD queue index here
+                pe = pfi // c1
+                pc = pfi - pe * c1
+                pe_ok = pe < epr
+                wpf = buffer_ops.create_buffer_resource(
+                    W13, max_size=False, num_records_bytes=2 * I * H // 2,
+                    base_byte_offset=fx.Int64(pe_ok.select(pe, fx.Int32(0))) * (2 * I * H // 2))
+                lines = tn1 * H // (KT1 * 64)  # 64-byte lines of the tile per K step
+                npass = -(-lines // (64 * (nwv - 1)))
+                pline = [(wave - 1) * 64 + lane + j * 64 * (nwv - 1) for j in range_constexpr(npass)]
+                poff = [(pc * (tn1 * H) + (pline[j] // 16) * (KT1 * 1024) + (pline[j] % 16) * 64) // 4
+                        for j in range_constexpr(npass)]
+                pacc = fx.Int32(0)
+                pk = fx.Int32(0)
+                arrv = pe_ok.select(fx.Int32(0), fx.Int32(1))
+                while (pk < PF_STEPS) & (arrv == 0):
+                    vs = [fx.Int32(buffer_ops.buffer_load(wpf, poff[j] + (pk + s) * 256, vec_width=1, dtype=fx.Int32,
+                                                          mask=(pline[j] < lines) & (pk + s < KT1),
+                                                          cache_modifier=0))
+                          for s in range_constexpr(PF_WIN) for j in range_constexpr(npass)]
+                    for v in vs:
+                        pacc = pacc ^ v
+                    pk = pk + PF_WIN
+                    arrv = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(llvm.load(
+                        T.i32, _lds_ptr(plan, ARRV), alignment=4, volatile_=True)))))
+                llvm.StoreOp(_raw(pacc), _lds_ptr(base, tx * 4), alignment=4)
         fx.gpu.barrier()
         _trace(loc, bid, 2)
         if wave == 0:
