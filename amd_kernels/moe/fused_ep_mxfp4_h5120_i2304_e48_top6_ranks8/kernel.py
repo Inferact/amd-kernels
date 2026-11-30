@@ -18,16 +18,19 @@ atomic counter (``cnt``, one memory channel each, double-buffered by call parity
 One call, per rank: workgroups ``[0, nd)`` dispatch their tokens (the last wave claims the record slots while the other
 waves quantize and push rows); the last of them stores the rank's arrival flag into every rank's control words (a
 two-level local ticket, no remote atomic contention). All ``nw`` workgroups then wait for the flags of all ranks, scan
-the experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop work items: GEMM1
-tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles, its weight loads are
-in flight meanwhile). The first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
-workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in
-LDS and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
-finish counter on every rank. Each workgroup then reduces its tokens once every rank's finish counter arrived: the six
-slots in slot order, one bf16 rounding, no atomics into outputs. The last workgroup to retire resets the counters
-(a two-level ticket). A call ends only after every rank's GEMM2 finished, so no rank starts the next call's dispatch
-while a peer still reads its arena; a call needs no fences (every cross-rank store is a system-scope write-through
-store whose completion is waited for before its flag).
+the experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop work items: GEMM1 tiles
+block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles, its weight loads are in
+flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y`` owns the run of blocks
+``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2 serves an expert's weights
+to all of its blocks; a workgroup whose own queue is empty takes from the queue with the most items left. Otherwise the
+first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started workgroup never waits for
+an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS and stores them in
+16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's finish counter on every
+rank. Each workgroup then reduces its tokens once every rank's finish counter arrived: the six slots in slot order, one
+bf16 rounding, no atomics into outputs. The last workgroup to retire resets the counters (a two-level ticket). A call
+ends only after every rank's GEMM2 finished, so no rank starts the next call's dispatch while a peer still reads its
+arena; a call needs no fences (every cross-rank store is a system-scope write-through store whose completion is waited
+for before its flag).
 """
 import functools
 
@@ -60,12 +63,13 @@ CTL_FIN = CTL_ARRIVE + 16 * 64  # and its finish counter
 CTL_BYTES = 65536
 ARRIVE_GROUPS = 16  # workgroups of the dispatch count themselves in this many groups, the last of each in a final counter
 LOC_EP, LOC_RETIRE, LOC_DONE = 0, 32, 48  # word indices of the local state
-LOC_QH = 2560  # the first-wave work-queue heads of the 8 XCDs, 16 words apart
+LOC_QH = 2560  # the first-wave work-queue heads of the 8 XCDs (per-XCD queues: the queue heads), 16 words apart
 LOC_QG = 96  # the work-queue head of the items after the first wave
 XCDS = 8
 LOC_RETIRE_G = 1024  # the retire counters of RETIRE_GROUPS workgroup groups, 16 words apart
 LOC_ARR_G, LOC_ARR = 2048, 80  # the dispatch's group counters (16 words apart) and its final counter
 RETIRE_GROUPS = 16
+NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
 
 
 def pool_layout(world: int, epr: int = E) -> dict:
@@ -768,7 +772,6 @@ def _reduce_tile(*, world, epr):
     return tile
 
 
-
 def _uniform(v):
     """An i32 value that is the same in every lane, in SGPRs."""
     return fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
@@ -959,6 +962,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     layout = pool_layout(world, epr)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     lds = max(lds1, lds2)
+    xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in"))
 
@@ -1005,7 +1009,10 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
 
         first = fx.Int32(0)
         if tx == 0:
-            first = pop()
+            if const_expr(xs):
+                first = _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
+            else:
+                first = pop()
         if wave == 0:
             got = (lane < world).select(_load_sys(ctl + CTL_ARRIVE + lane * 64), ep + 1)
             while fx.rocdl.ballot(T.i64, (got - (ep + 1)) < 0) != 0:  # wrap-safe: the epoch counts every call
@@ -1017,6 +1024,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             c = (lane < epr).select(_load_sys(ctl + CTL_CNT + (par * 64 + lane) * CNT_STRIDE), fx.Int32(0))
             blocks = (c + (bm - 1)) // bm
             end = _wave_incl_scan(blocks)
+            if const_expr(xs):
+                llvm.StoreOp(_raw(_wave_incl_scan((c > 0).select(fx.Int32(1), fx.Int32(0)))),
+                             _lds_ptr(plan, NEXP + lane * 4), alignment=4)
             llvm.StoreOp(_raw(c), _lds_ptr(plan, lane * 4), alignment=4)
             llvm.StoreOp(_raw(end), _lds_ptr(plan, 256 + lane * 4), alignment=4)
         if tx == 0:
@@ -1040,18 +1050,88 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             if tx < world:
                     _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
 
+        def q_size(y):
+            """Items of XCD ``y``'s queue: the GEMM1 tiles, then the GEMM2 tiles, of its run of consecutive blocks (an
+            expert's blocks stay on one or two XCDs, whose L2 then serves its weights to all of them)."""
+            return (q_lo(y + 1) - q_lo(y)) * (c1 + c2)
+
+        def q_lo(y):
+            return (y * nblk) // XCDS
+
+        def q_addr(y):
+            return loc + (LOC_QH + 16 * y) * 4
+
+        def next_item(q, popped):
+            """Thread 0: item ``q`` of the own XCD's queue (``q << 3 | xcd``), else one of the other queue with the most
+            items left, else -1."""
+            res = fx.Int32(-1)
+            if tx == 0:
+                if xm:
+                    res = (q < q_size(xcd)).select((q << 3) | xcd, fx.Int32(-1))
+                    if res < 0:
+                        best = fx.Int32(0)
+                        for d in range_constexpr(1, XCDS):
+                            y = (xcd + d) & (XCDS - 1)
+                            rem = q_size(y) - _load_sys(q_addr(y))
+                            c = (rem > 0).select((rem << 3) | y, fx.Int32(0))
+                            best = (c > best).select(c, best)
+                        if best > 0:
+                            ys = best & (XCDS - 1)
+                            qs = _atomic_agent(llvm.AtomicBinOp.add, q_addr(ys), 1)
+                            res = (qs < q_size(ys)).select((qs << 3) | ys, fx.Int32(-1))
+                else:
+                    # one queue: items [0, nw) by XCD (8 q + xcd), the later ones from the global head
+                    res = q
+                    if const_expr(not popped):
+                        res = xcd + XCDS * q
+                        if res >= nw:
+                            res = nw + _atomic_agent(llvm.AtomicBinOp.add, loc + LOC_QG * 4, 1)
+                    res = (res < total).select(res, fx.Int32(-1))
+            return res
+
+        if const_expr(xs):
+            # an expert with several blocks: one queue per XCD, so that the XCD's L2 serves its weights to its blocks
+            xm = nblk > plan_word(NEXP // 4 + 63)
+            it0 = next_item(first, False)
+            if tx == 0:
+                llvm.StoreOp(_raw(it0), _lds_ptr(plan, 512), alignment=4)
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.gpu.barrier()
+        def pop_x():
+            """Thread 0: the next index of this XCD's queue (one queue: the next item)."""
+            r = fx.Int32(0)
+            if tx == 0:
+                if xm:
+                    r = _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
+                else:
+                    r = pop()
+            return r
+
         item = plan_word(128)
         tg1 = fx.Int64(0)
         tg2 = fx.Int64(0)
-        while item < total:
+        limit = fx.Int32(0x7FFFFFFF) if xs else total
+        while (item >= 0) & (item < limit):
             nxt = fx.Int32(0)
-            if tx == 0:
-                nxt = pop()
-            is1 = item < n1
-            jj = is1.select(item, item - n1)
-            per = is1.select(fx.Int32(c1), fx.Int32(c2))
-            mb = jj // per
-            nbt = jj - mb * per
+            if const_expr(xs):
+                qy = item & (XCDS - 1)
+                qi = item >> 3
+                n1y = (q_lo(qy + 1) - q_lo(qy)) * c1
+                is1 = (xm & (qi < n1y)) | (~xm & (item < n1))
+                jj = xm.select(q_lo(qy) * c1 + qi, item)
+                jj = is1.select(jj, xm.select(q_lo(qy) * c2 + qi - n1y, item - n1))
+                per = is1.select(fx.Int32(c1), fx.Int32(c2))
+                mb = jj // per
+                nbt = jj - mb * per
+                nxt = pop_x()
+            else:
+                if tx == 0:
+                    nxt = pop()
+                is1 = item < n1
+                jj = is1.select(item, item - n1)
+                per = is1.select(fx.Int32(c1), fx.Int32(c2))
+                mb = jj // per
+                nbt = jj - mb * per
             e = fx.Int32(0)
             for sh in range_constexpr(5, -1, -1):
                 cand = e + (1 << sh)
@@ -1076,6 +1156,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     tg1 = tg1 + (t_b - t_a)
                 else:
                     tg2 = tg2 + (t_b - t_a)
+            if const_expr(xs):
+                nxt = next_item(nxt, True)
             if tx == 0:
                 llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
