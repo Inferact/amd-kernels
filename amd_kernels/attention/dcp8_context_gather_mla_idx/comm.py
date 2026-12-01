@@ -12,7 +12,6 @@ from amd_kernels.common.tensor_shim import _run_compiled
 
 from .kernel import DATA_OFF, WORLD, compile_context_push, compile_exchange_barrier
 
-
 _exchange_barrier = functools.cache(compile_exchange_barrier)
 
 
@@ -31,10 +30,18 @@ class DcpContextGather:
     """One uncached workspace per rank, directly writable by every peer."""
 
     def __init__(self, nbytes: int, group, rank: int, device: torch.device):
-        assert dist.get_world_size(group) == WORLD
+        if dist.get_world_size(group) != WORLD or rank != dist.get_rank(group):
+            raise ValueError("context gather requires eight ranks and the group-local rank")
+        if nbytes <= 0 or nbytes % 16:
+            raise ValueError("workspace size must be positive and aligned to 16 bytes")
         self.rank = rank
         self.group = group
         self.device = torch.device(device)
+        if self.device.type != "cuda":
+            raise ValueError("context gather requires a CUDA/ROCm device")
+        if self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        self._closed = False
         self.nbytes = nbytes
         self.peer = PeerBuffer(DATA_OFF + nbytes, group, rank, WORLD, self.device)
         self.data = self.peer.bytes[DATA_OFF:]
@@ -62,11 +69,40 @@ class DcpContextGather:
         index_row_bytes: int,
         tiled_fp4: bool = False,
     ) -> None:
+        if self._closed:
+            raise RuntimeError("context gather communicator closed")
+        tensors = (mla_cache, index_cache, mla_block_table, index_block_table,
+                   seq_lens, query_start_loc, dst_block_table)
+        if any(t.device != self.device for t in tensors):
+            raise ValueError("all gather tensors must be on the communicator device")
+        for table in (mla_block_table, index_block_table, dst_block_table):
+            if table.dtype != torch.int32 or table.ndim != 2 or table.stride(1) != 1:
+                raise ValueError("block tables must be int32 matrices with contiguous rows")
+            if table.shape[0] < seq_lens.numel():
+                raise ValueError("block table has fewer rows than requests")
+        for vector in (seq_lens, query_start_loc):
+            if vector.dtype != torch.int32 or vector.ndim != 1 or not vector.is_contiguous():
+                raise ValueError("lengths and query offsets must be contiguous int32 vectors")
+        if query_start_loc.numel() != seq_lens.numel() + 1:
+            raise ValueError("query offsets must have one more entry than sequence lengths")
+        if max_local_pages < 0 or not 0 < dst_index_offset < self.nbytes or dst_index_offset % 16:
+            raise ValueError("invalid page bound or workspace split")
+        if any(t.ndim != 3 or not t.is_contiguous() for t in (mla_cache, index_cache)):
+            raise ValueError("caches must be contiguous three-dimensional tensors")
         if not max_local_pages or not seq_lens.numel():
             return
         mla_u8 = mla_cache.view(torch.uint8)
         index_u8 = index_cache.view(torch.uint8)
+        if mla_u8.shape[1] == 0 or mla_u8.shape[1] % 64 or index_u8.shape[1] != 64:
+            raise ValueError("MLA blocks must contain whole 64-row pages; index blocks have 64 rows")
         index_scale_bytes = index_u8.shape[-1] - index_row_bytes
+        if (mla_u8.shape[-1] <= 0 or mla_u8.shape[-1] % 16 or
+                index_row_bytes <= 0 or index_row_bytes % 16 or index_scale_bytes != 4 or
+                (tiled_fp4 and index_row_bytes != 64)):
+            raise ValueError("unsupported MLA/index row layout")
+        if (mla_block_table.shape[1] * (mla_u8.shape[1] // 64) < max_local_pages or
+                index_block_table.shape[1] < max_local_pages or dst_block_table.shape[1] < 1):
+            raise ValueError("block tables do not cover the requested page bound")
         kernel = _push_kernel(
             mla_u8.shape[-1], index_row_bytes, index_scale_bytes, tiled_fp4
         )
@@ -96,6 +132,8 @@ class DcpContextGather:
         )
 
     def barrier(self) -> None:
+        if self._closed:
+            raise RuntimeError("context gather communicator closed")
         _run_compiled(
             _exchange_barrier(),
             *self.peer.host_addresses,
@@ -105,6 +143,11 @@ class DcpContextGather:
         )
 
     def close(self) -> None:
+        if self._closed:
+            return
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
         self.peer.close()
+        self.data = None
+        self.data_ptrs = None
+        self._closed = True
