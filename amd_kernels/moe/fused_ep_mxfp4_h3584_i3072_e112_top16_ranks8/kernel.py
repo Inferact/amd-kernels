@@ -992,11 +992,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         first = fx.Int32(0)
         if tx == 0:
             first = pop()
-        if wave == 0:
-            got = (lane < world).select(_load_sys(ctl + CTL_ARRIVE + lane * 64), ep + 1)
-            while fx.rocdl.ballot(T.i64, (got - (ep + 1)) < 0) != 0:  # wrap-safe: the epoch counts every call
+        if tx < world:
+            got = _load_sys(ctl + CTL_ARRIVE + tx * 64)
+            while (got - (ep + 1)) < 0:  # wrap-safe: the epoch counts every call
                 fx.rocdl.s_sleep(1)
-                got = (lane < world).select(_load_sys(ctl + CTL_ARRIVE + lane * 64), ep + 1)
+                got = _load_sys(ctl + CTL_ARRIVE + tx * 64)
         fx.gpu.barrier()
         _trace(loc, bid, 2)
         if wave == 0:
