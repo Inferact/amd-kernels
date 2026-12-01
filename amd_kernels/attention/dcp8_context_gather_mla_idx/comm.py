@@ -32,8 +32,8 @@ class DcpContextGather:
     def __init__(self, nbytes: int, group, rank: int, device: torch.device):
         if dist.get_world_size(group) != WORLD or rank != dist.get_rank(group):
             raise ValueError("context gather requires eight ranks and the group-local rank")
-        if nbytes <= 0 or nbytes % 16:
-            raise ValueError("workspace size must be positive and aligned to 16 bytes")
+        if nbytes <= 0 or nbytes % 16 or nbytes >= 2**32:
+            raise ValueError("workspace size must be positive, 16-byte aligned and below 4 GiB")
         self.rank = rank
         self.group = group
         self.device = torch.device(device)
@@ -41,6 +41,8 @@ class DcpContextGather:
             raise ValueError("context gather requires a CUDA/ROCm device")
         if self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
+        if self.device.index != torch.cuda.current_device():
+            raise ValueError("communicator device must match the current HIP device")
         self._closed = False
         self.nbytes = nbytes
         self.peer = PeerBuffer(DATA_OFF + nbytes, group, rank, WORLD, self.device)
@@ -71,6 +73,8 @@ class DcpContextGather:
     ) -> None:
         if self._closed:
             raise RuntimeError("context gather communicator closed")
+        if self.device.index != torch.cuda.current_device():
+            raise ValueError("communicator device must match the current HIP device")
         tensors = (mla_cache, index_cache, mla_block_table, index_block_table,
                    seq_lens, query_start_loc, dst_block_table)
         if any(t.device != self.device for t in tensors):
@@ -134,6 +138,8 @@ class DcpContextGather:
     def barrier(self) -> None:
         if self._closed:
             raise RuntimeError("context gather communicator closed")
+        if self.device.index != torch.cuda.current_device():
+            raise ValueError("communicator device must match the current HIP device")
         _run_compiled(
             _exchange_barrier(),
             *self.peer.host_addresses,
@@ -145,6 +151,8 @@ class DcpContextGather:
     def close(self) -> None:
         if self._closed:
             return
+        if self.device.index != torch.cuda.current_device():
+            raise ValueError("communicator device must match the current HIP device")
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
         self.peer.close()

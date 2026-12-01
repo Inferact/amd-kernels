@@ -15,13 +15,14 @@ does not require a host collective per layer.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from amd_kernels.common import buffer_ops
-from amd_kernels.common.mono.ops import CM_SYS
-from amd_kernels.warm_up import launcher
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
+
+from amd_kernels.common import buffer_ops
+from amd_kernels.common.mono.ops import CM_SYS
+from amd_kernels.warm_up import launcher
 
 WORLD = 8
 PAGE = 64
@@ -102,7 +103,7 @@ def _flag_store(addr, value):
         fx.Int32(value).ir_value(),
         _gptr(addr).llvm_ptr,
         alignment=4,
-        ordering=_llvm.AtomicOrdering.monotonic,
+        ordering=_llvm.AtomicOrdering.release,
         syncscope="",
     )
 
@@ -113,7 +114,7 @@ def _flag_load(addr):
             T.i32,
             _gptr(addr).llvm_ptr,
             alignment=4,
-            ordering=_llvm.AtomicOrdering.monotonic,
+            ordering=_llvm.AtomicOrdering.acquire,
             syncscope="",
         ).result
     )
@@ -132,7 +133,7 @@ def _ticket_add(addr):
             _llvm.AtomicBinOp.add,
             _gptr(addr).llvm_ptr,
             fx.Int32(1).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
+            _llvm.AtomicOrdering.acq_rel,
             syncscope="agent",
             alignment=4,
         ).result
@@ -260,7 +261,6 @@ def compile_context_push(
             index_block = _load_i32(index_bt_rsrc, req * index_bt_stride + page)
             index_src_addr = index_base + fx.Int64(index_block) * index_block_stride
             dst_page0 = _load_i32(dst_bt_rsrc, req * dst_bt_stride)
-            dst_page = dst_page0 + WORLD * page
             mla_src = buffer_ops.create_buffer_resource_from_addr(
                 mla_src_addr, num_records_bytes=mla_page_bytes
             )
@@ -350,9 +350,10 @@ def compile_context_push(
                     word = fx.Int32(0)
                     for quarter in range_constexpr(4):
                         row = row0 + parity + 2 * quarter
-                        src_word = _load_i32(
-                            index_src, scale_offset // 4 + group * 16 + row % 16
-                        )
+                        src_word = fx.Int32(buffer_ops.buffer_load(
+                            index_src, scale_offset // 4 + group * 16 + row % 16,
+                            vec_width=1, dtype=fx.Int32,
+                        ))
                         byte = (src_word >> ((row // 16) * 8)) & 255
                         byte = (parity + 2 * quarter < num_index).select(byte, 0)
                         word = word | (byte << (quarter * 8))

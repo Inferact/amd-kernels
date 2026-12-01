@@ -26,10 +26,12 @@ def context_gather_reference(mla, index, mla_tables, index_tables, seq_lens,
             block = int(index_tables[rank][req, page])
             source = index[rank][block].flatten()
             target = index_offset + dest_page * index_page_bytes
-            for col in range(index_row_bytes):
-                src = (col // 16 * 64 + row) * 16 + col % 16 if tiled_fp4 else row * index_row_bytes + col
-                dst = (col // 16 * 64 + dest_row) * 16 + col % 16 if tiled_fp4 else dest_row * index_row_bytes + col
-                result[target + dst] = source[src]
+            values = source[:64 * index_row_bytes]
+            destination = result[target:target + 64 * index_row_bytes]
+            if tiled_fp4:
+                destination.view(-1, 64, 16)[:, dest_row, :] = values.view(-1, 64, 16)[:, row, :]
+            else:
+                destination.view(64, -1)[dest_row] = values.view(64, -1)[row]
             for group in range(4):
                 src = group * 64 + (row % 16) * 4 + row // 16 if tiled_fp4 else row * 4 + group
                 dst = group * 64 + (dest_row % 16) * 4 + dest_row // 16 if tiled_fp4 else dest_row * 4 + group

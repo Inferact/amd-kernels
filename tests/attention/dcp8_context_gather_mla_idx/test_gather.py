@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Eight-rank byte preservation across page boundaries and graph replay."""
 
-import statistics
+import time
 from unittest.mock import patch
 
 import torch
@@ -15,20 +15,34 @@ from amd_kernels.attention.dcp8_context_gather_mla_idx.reference import (
 from tests.multi_gpu8 import run_on_8_gpus
 
 
-def worker(rank, errors, benchmark=False):
+def worker(rank, errors, measure=None, requested_lengths=None, layouts=None):
     device = torch.device("cuda", rank)
-    for width, tiled in ((576, False), (656, False), (576, True)):
+    for size, dev in ((2**32, device), (4096, torch.device("cuda", (rank + 1) % 8))):
+        try:
+            DcpContextGather(size, dist.group.WORLD, rank, dev)
+        except ValueError:
+            pass
+        else:
+            errors.append(f"rank {rank}: invalid allocation accepted")
+    if layouts is None:
+        layouts = ((576, False), (656, False), (576, True))
+    for width, tiled in layouts:
         index_width = 64 if tiled else 128
-        lengths = torch.tensor([1, 63, 64, 65, 511, 512, 513, 2048], dtype=torch.int32)
-        queries = torch.tensor([0, 1, 3, 3, 4, 7, 8, 9, 17], dtype=torch.int32)
-        pages = 4
+        lengths = torch.tensor([1, 63, 64, 65, 511, 512, 513, 2048]
+                               if requested_lengths is None else requested_lengths, dtype=torch.int32)
+        if requested_lengths is None:
+            queries = torch.tensor([0, 1, 3, 3, 4, 7, 8, 9, 17], dtype=torch.int32)
+        else:
+            queries = torch.cat((torch.zeros(1, dtype=torch.int32), lengths.clamp(max=8).cumsum(0))).int()
+        pages = (int(lengths.max()) + 511) // 512
         blocks = lengths.numel() * pages
         gen = torch.Generator().manual_seed(19)
         mla = [torch.randint(256, (blocks, 64, width), dtype=torch.uint8, generator=gen) for _ in range(8)]
         index = [torch.randint(256, (blocks, 64, index_width + 4), dtype=torch.uint8, generator=gen) for _ in range(8)]
         tables = [torch.arange(blocks, dtype=torch.int32).flip(0).reshape(-1, pages) for _ in range(8)]
-        dst = (torch.arange(lengths.numel(), dtype=torch.int32) * 40 + 1).reshape(-1, 1)
-        total_pages = 40 * lengths.numel()
+        destination_stride = max(40, (int(lengths.max()) + 63) // 64 + 1)
+        dst = (torch.arange(lengths.numel(), dtype=torch.int32) * destination_stride + 1).reshape(-1, 1)
+        total_pages = destination_stride * lengths.numel()
         offset = total_pages * 64 * width
         nbytes = offset + total_pages * 64 * (index_width + 4)
         initial = torch.full((nbytes,), 0xA5, dtype=torch.uint8)
@@ -51,10 +65,12 @@ def worker(rank, errors, benchmark=False):
                 errors.append(f"rank {rank}: invalid input accepted: {list(invalid)}")
         comm.data.copy_(initial)
         comm.gather(**args)
+        observed = comm.data.clone()
+        torch.cuda.synchronize()
+        if not torch.equal(observed.cpu(), expected):
+            errors.append(f"rank {rank}, width {width}, tiled {tiled}: eager bytes differ")
         comm.barrier()
         torch.cuda.synchronize()
-        if not torch.equal(comm.data.cpu(), expected):
-            errors.append(f"rank {rank}, width {width}, tiled {tiled}: eager bytes differ")
         stream = torch.cuda.Stream(device)
         stream.wait_stream(torch.cuda.current_stream())
         dist.barrier()
@@ -62,31 +78,26 @@ def worker(rank, errors, benchmark=False):
         with patch("flydsl.compiler.compile", side_effect=AssertionError("compile after warmup")), \
                 torch.cuda.graph(graph, stream=stream):
             comm.gather(**args)
-            comm.barrier()
-        for _ in range(3):
+            observed.copy_(comm.data)
+        for epoch in range(1, 4):
             comm.data.copy_(initial)
             torch.cuda.synchronize()
             dist.barrier()
+            # Change the data every epoch; a stale workspace cannot satisfy the consumer.
+            args["mla_cache"].bitwise_xor_(epoch)
+            args["index_cache"].bitwise_xor_(epoch)
+            for tensor in mla + index:
+                tensor.bitwise_xor_(epoch)
+            expected = context_gather_reference(mla, index, tables, tables, lengths, queries,
+                                                 dst, initial, offset, index_width, tiled)
+            if rank == epoch:
+                time.sleep(0.01)
             graph.replay()
             torch.cuda.synchronize()
-            if not torch.equal(comm.data.cpu(), expected):
+            if not torch.equal(observed.cpu(), expected):
                 errors.append(f"rank {rank}, width {width}, tiled {tiled}: replay bytes differ")
-        if benchmark:
-            samples = []
-            for _ in range(20):
-                dist.barrier()
-                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                start.record()
-                for _ in range(10):
-                    graph.replay()
-                end.record()
-                end.synchronize()
-                samples.append(start.elapsed_time(end) * 100)
-            gathered = [None] * 8
-            dist.all_gather_object(gathered, samples)
-            if rank == 0:
-                maxima = [max(s[i] for s in gathered) for i in range(20)]
-                print(f"width={width} tiled={tiled} max_rank_p50_us={statistics.median(maxima):.2f}", flush=True)
+        if measure is not None:
+            measure(rank, errors, comm, args, lengths, queries, tables, dst, expected)
         del graph
         comm.close()
         comm.close()
