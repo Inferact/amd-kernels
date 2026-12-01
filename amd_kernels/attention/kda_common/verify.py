@@ -2,13 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Route post-convolution KDA verification by checkpoint head shape."""
 
-from amd_kernels.routes import Routes
+from amd_kernels.routes import Routes, renamed
 
-_VERIFY = Routes("kda_verify_rmsnorm", {(12, 128): "amd_kernels.attention.kda_verify_rmsnorm_h12_d128"})
-kda_verify_rmsnorm_shapes = _VERIFY.shapes
+_VERIFY = Routes(
+    "kda_verify_rmsnorm",
+    {(12, 128): "amd_kernels.attention.kda_verify_rmsnorm_h12_d128"},
+    ("heads", "head_dim"),
+)
+def kda_verify_rmsnorm_shapes() -> frozenset[tuple[int, int]]:
+    return _VERIFY.shapes()
 
 
-def kda_verify_rmsnorm_unsupported_reason(
+def kda_verify_rmsnorm_blocker(
     qkv,
     gate,
     beta,
@@ -46,6 +51,11 @@ def kda_verify_rmsnorm_unsupported_reason(
         lower_bound,
         eps,
     )
+
+
+kda_verify_rmsnorm_unsupported_reason = renamed(
+    kda_verify_rmsnorm_blocker, "kda_verify_rmsnorm_unsupported_reason"
+)
 
 
 def kda_verify_rmsnorm(
