@@ -23,7 +23,7 @@ def _cos(a, b):
             torch.nn.functional.cosine_similarity(a.double(), b.double(), dim=1).min().item())
 
 
-def worker(rank, errors, epr, cases, graph_cases):
+def worker(rank, errors, epr, cases, graph_cases, fp8=False):
     from flydsl.compiler.jit_function import MlirCompiler
 
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -31,7 +31,7 @@ def worker(rank, errors, epr, cases, graph_cases):
     w = ExpertWeights.from_row_major(*raws[rank])
     ns = wl.make_norm_scale(epr * WORLD, dev)
     ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr)
-    ep.warm_up(w)
+    ep.warm_up(w, fp8_return=fp8)
     orig = MlirCompiler.compile
 
     def unexpected(*a, **kw):
@@ -49,24 +49,24 @@ def worker(rank, errors, epr, cases, graph_cases):
             x, codes, scales = wl.make_tokens(max(m, 1), 77 * ci + rank, dev)
             x, codes, scales = x[:m], codes[:m], scales[:m]
             args = (x, None) if bf16 else (codes, scales)
-            out = ep(*args, w, tw, ids, ns, wl.EPS)
+            out = ep(*args, w, tw, ids, ns, wl.EPS, fp8_return=fp8)
             torch.cuda.synchronize()
-            again = ep(*args, w, tw, ids, ns, wl.EPS)
+            again = ep(*args, w, tw, ids, ns, wl.EPS, fp8_return=fp8)
             torch.cuda.synchronize()
             tag = f"rank {rank} case {ci} {kind} counts {counts} {'bf16' if bf16 else 'mxfp8'}"
             if not torch.equal(out, again):
                 errors.append(f"{tag}: two runs differ")
             # other tokens on the same routes (the same arena rows and slots), then the first tokens again
             x2, c2, s2 = wl.make_tokens(max(m, 1), 1000 + 77 * ci + rank, dev)
-            ep(*((x2[:m], None) if bf16 else (c2[:m], s2[:m])), w, tw, ids, ns, wl.EPS)
-            third = ep(*args, w, tw, ids, ns, wl.EPS)
+            ep(*((x2[:m], None) if bf16 else (c2[:m], s2[:m])), w, tw, ids, ns, wl.EPS, fp8_return=fp8)
+            third = ep(*args, w, tw, ids, ns, wl.EPS, fp8_return=fp8)
             torch.cuda.synchronize()
             if not torch.equal(out, third):
                 errors.append(f"{tag}: the run after other tokens on the same routes differs")
             k = min(m, CHECKED)
             if k:
                 q, s = ref.quantize_mxfp8(x[:k]) if bf16 else (codes[:k], scales[:k])
-                want = ref.ep_reference(q, s, raws, tw[:k], ids[:k], ns, wl.EPS)
+                want = ref.ep_reference(q, s, raws, tw[:k], ids[:k], ns, wl.EPS, fp8_return=fp8)
                 live = want.double().norm(dim=1) > 0
                 if (out[:k][~live] != 0).any():
                     errors.append(f"{tag}: unrouted tokens not zero")
@@ -83,7 +83,7 @@ def worker(rank, errors, epr, cases, graph_cases):
             sx, sids, stw = sx[:m], sids[:m], stw[:m]
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
-                gout = ep(sx, None, w, stw, sids, ns, wl.EPS)
+                gout = ep(sx, None, w, stw, sids, ns, wl.EPS, fp8_return=fp8)
             for seed in (1, 2, 3):
                 nx, _, _ = wl.make_tokens(max(m, 1), seed * 10 + rank, dev)
                 nids, ntw = wl.make_routes(max(m, 1), WORLD, "uniform", seed * 10 + rank, dev, epr)
@@ -92,7 +92,7 @@ def worker(rank, errors, epr, cases, graph_cases):
                 stw.copy_(ntw[:m])
                 g.replay()
                 torch.cuda.synchronize()
-                eager = ep(sx, None, w, stw, sids, ns, wl.EPS)
+                eager = ep(sx, None, w, stw, sids, ns, wl.EPS, fp8_return=fp8)
                 torch.cuda.synchronize()
                 if not torch.equal(gout, eager):
                     errors.append(f"rank {rank}: graph of {graph_counts} replay {seed} differs from eager")
@@ -118,3 +118,9 @@ def test_ranks8_experts32():
 def test_ranks8_experts33():
     cases = [("skew", [16] * WORLD, True, False), ("uniform", [48, 0, 17, 130, 1, 64, 300, 5], True, True)]
     run_on_8_gpus(worker, 33, cases, [[24] * WORLD], timeout=2400)
+
+
+def test_ranks8_fp8_return():
+    cases = [("uniform", [64] * WORLD, True, False), ("skew", [192] * WORLD, False, False),
+             ("hot", [0, 5, 300, 64, 1, 0, 128, 33], True, False), ("uniform", [1024] * WORLD, True, False)]
+    run_on_8_gpus(worker, 32, cases, [[64] * WORLD, [768, 1, 0, 33, 200, 64, 5, 128]], True, timeout=2400)

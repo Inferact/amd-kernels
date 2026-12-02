@@ -161,9 +161,9 @@ class ExpertParallel:
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
-    def warm_up(self, w: ExpertWeights) -> None:
+    def warm_up(self, w: ExpertWeights, fp8_return: bool = False) -> None:
         """A collective before graph capture: runs every variant (token-count tier x MXFP8 / bf16 rows) once on batches
-        nobody routes, so nothing compiles while serving."""
+        nobody routes, so nothing compiles while serving; ``fp8_return`` as the calls will use it."""
         dev = self.device
         first = {}
         for m in range(1, MAX_TOKENS + 1):
@@ -172,20 +172,24 @@ class ExpertParallel:
         for m in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
-            self(torch.zeros((m, H), dtype=torch.bfloat16, device=dev), None, w, tw, ids, scale, 1e-6)
+            self(torch.zeros((m, H), dtype=torch.bfloat16, device=dev), None, w, tw, ids, scale, 1e-6,
+                 fp8_return=fp8_return)
             self(torch.zeros((m, H), dtype=torch.float8_e4m3fn, device=dev),
-                 torch.zeros((m, H // 32), dtype=torch.uint8, device=dev), w, tw, ids, scale, 1e-6)
+                 torch.zeros((m, H // 32), dtype=torch.uint8, device=dev), w, tw, ids, scale, 1e-6,
+                 fp8_return=fp8_return)
         torch.cuda.synchronize(dev)
         dist.barrier(group=self.group)
 
     def __call__(self, x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_scale, eps, out=None,
-                 rows_hint=None):
+                 rows_hint=None, fp8_return=False):
         """The routed experts of this rank's ``m`` tokens over the experts of every rank, each normalized with its
         expert's scale and route-weighted: bf16 ``[m, 8192]``. ``x``: bf16 ``[m, 8192]`` (quantized in the dispatch) or
         MXFP8 e4m3 with its e8m0 ``x_scales`` ``[m, 256]``; ``topk_ids`` ``[m, 8]`` int32 physical expert ids,
         rank-major (an id outside [0, epr * world) is not routed), ``topk_weights`` FP32; ``norm_scale`` FP32
         ``[epr * world, 8192]``: every physical expert's output norm scale. Every rank calls it once per layer, idle
-        ranks with ``m`` = 0 included. ``rows_hint``: a token count the tiles are sized for at least."""
+        ranks with ``m`` = 0 included. ``rows_hint``: a token count the tiles are sized for at least.
+        ``fp8_return``: the expert outputs travel back as MXFP8 rather than bf16 (half the return bytes;
+        ``reference.ep_reference`` with ``fp8_return``); every rank of a call passes the same value."""
         m = x.shape[0]
         assert 0 <= m <= MAX_TOKENS and x.shape[1] == H
         dev = x.device
@@ -199,7 +203,7 @@ class ExpertParallel:
         assert w.w1.numel() == self.epr * I * (H // 2), (w.w1.shape, self.epr)
         assert norm_scale.shape == (self.epr * self.world, H) and norm_scale.dtype == torch.float32
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
-                           tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in)
+                           tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, fp8_ret=fp8_return)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w1.view(-1),
                       w.w1_scale.view(-1), self.q, self.s, w.w2.view(-1), w.w2_scale.view(-1), out,
                       norm_scale.contiguous().view(-1), self.loc, self.ready, self.rank, m, self._rows,

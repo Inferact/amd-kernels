@@ -39,6 +39,7 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.compiler.mlir_utils import convert_to_mlir_attr
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -74,7 +75,8 @@ NPART = H // 128  # square-sum partials per inbox row: one per GEMM2 column tile
 
 def pool_layout(world: int, epr: int = E) -> dict:
     """Byte offsets of a rank's pool: receive rows, their scales, route records, combine inbox and its rows'
-    square-sum partials."""
+    square-sum partials. The inbox holds bf16 rows, or MXFP8 rows (``fp8_ret``: e4m3 codes, then from
+    ``slots + TM * TOPK * H`` their e8m0 scales per 32 columns)."""
     rx = 0
     rxs = rx + world * TM * H
     meta = rxs + (world * TM * (H // 32) + 4095) // 4096 * 4096
@@ -535,7 +537,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
 
 
 @functools.cache
-def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
+def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False):
     """The GEMM2 tile body ``tile(base, mb, nb, expert, j0, cnt, multi, meta, Q, QS, W, WS, pools, rows, ready, done,
     nblk, ctls, me)`` of block ``mb`` (rows ``j0`` .. of ``expert``'s route records, ``cnt`` valid) and column tile
     ``nb``, and its LDS bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its
@@ -543,7 +545,8 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
     of whole rows into row ``slot`` of token ``token`` in the combine inbox of the row's source rank (``pools`` the
     ranks' pool addresses), and each row's square sum over the tile into its partial ``nb`` beside it. ``multi``:
     the expert has several blocks (``hot``: its weights are read from the cache).
-    ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256)."""
+    ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256). ``fp8_ret``: the rows go out as
+    MXFP8 (8 e4m3 codes and, per 32 columns, one e8m0 scale) and the square sums are of the dequantized values."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
@@ -636,7 +639,9 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
                 token_row, slot = w0 & 0xFFFFFF, w0.shrui(fx.Int32(24))
                 src = ok.select(token_row // TM, fx.Int32(0))
                 route = fx.Int64(token_row % TM) * TOPK + fx.Int64(slot)
-                epi_dst.append((ok, _sel(pools, src) + slots_off + (route * H) * 2,
+                inbox = _sel(pools, src) + slots_off
+                epi_dst.append((ok, inbox + route * (H if fp8_ret else H * 2),
+                                inbox + TM * TOPK * H + route * (H // 32),
                                 _sel(pools, src) + ssq_off + (route * NPART + fx.Int64(nb)) * 4))
             counter = ready + fx.Int64(mb) * READY_STRIDE
             got = _poll(counter)
@@ -707,19 +712,46 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
             fx.gpu.barrier()
             for rr in range_constexpr(bm // rpp):
                 row = rr * rpp + tx // tpr
-                ok, dst, ssq_dst = epi_dst[rr]
+                ok, dst, sdst, ssq_dst = epi_dst[rr]
                 col = tx % tpr * 8
                 v = llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16)
                 vv = Vec(v)
                 part = fx.Float32(0.0)
-                for jj in range_constexpr(4):
-                    dw = fx.Int32(vv[jj])
-                    for x in ((dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)):
-                        part = fx.math.fma(x, x, part)
+                if const_expr(fp8_ret):
+                    xs = []
+                    for jj in range_constexpr(4):
+                        dw = fx.Int32(vv[jj])
+                        xs += [(dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)]
+                    amax = fx.math.absf(xs[0])
+                    for jj in range_constexpr(1, 8):
+                        z = fx.math.absf(xs[jj])
+                        amax = (amax > z).select(amax, z)
+                    for sh in range_constexpr(2):  # four threads own one 32-column scale group
+                        z = amax.shuffle_xor(1 << sh, 64)
+                        amax = (amax > z).select(amax, z)
+                    e = _e8m0(amax)
+                    scale = (e << 23).bitcast(fx.Float32)
+                    lo = _fp8(_fp8(fx.Int32(0), xs[0], xs[1], scale, False), xs[2], xs[3], scale, True)
+                    hi = _fp8(_fp8(fx.Int32(0), xs[4], xs[5], scale, False), xs[6], xs[7], scale, True)
+                    for word in (lo, hi):
+                        for x in _fp8x4_to_f32(word):
+                            xd = x * scale
+                            part = fx.math.fma(xd, xd, part)
+                else:
+                    for jj in range_constexpr(4):
+                        dw = fx.Int32(vv[jj])
+                        for x in ((dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)):
+                            part = fx.math.fma(x, x, part)
                 for sh in range_constexpr(tpr.bit_length() - 1):
                     part = part + part.shuffle_xor(1 << sh, 64)
                 if ok:
-                    _store128_sys(dst + (nb * tn + col) * 2, v)
+                    if const_expr(fp8_ret):
+                        _store64_sys(dst + nb * tn + col,
+                                     (fx.Int64(hi) << 32) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF)))
+                        if tx % 4 == 0:
+                            _store8_sys(sdst + (nb * tn + col) // 32, e)
+                    else:
+                        _store128_sys(dst + (nb * tn + col) * 2, v)
                     if tx % tpr == 0:
                         _store32_sys(ssq_dst, part.bitcast(fx.Int32))
             fx.rocdl.s_waitcnt(vmcnt=0)
@@ -743,13 +775,13 @@ REDUCE_SPLIT = 4  # workgroups per token in the combine: one 8-column chunk per 
 
 
 @functools.cache
-def _reduce_tile(*, world, epr, tn2, nt):
+def _reduce_tile(*, world, epr, tn2, nt, fp8_ret=False):
     """The combine body ``tile(base, token, split, TID, TW, SCALE, slots, ssq, OUT, m, eps)``: columns
     ``split * 2048`` .. of the bf16 inbox rows of ``token``. Slot ``s`` (global expert ``e = TID[token, s]``) becomes
     ``bf16(y * rstd * SCALE[e])`` with ``rstd = rsq(sum of its row's square-sum partials / 8192 + eps)``, the partials
     summed in tile order; the slots are weighted by ``TW`` and summed in slot order in FP32, rounded once to
     ``OUT[token]``; a slot whose expert id is outside [0, epr * world) counts as zero. ``base``: LDS for the
-    partials."""
+    partials. ``fp8_ret``: the inbox rows are MXFP8 (``y`` their dequantized values)."""
     cols = 8  # bf16 per thread
     per = H // cols // REDUCE_SPLIT  # chunks per split
     npart = H // tn2
@@ -803,8 +835,17 @@ def _reduce_tile(*, world, epr, tn2, nt):
         ok = tx < per
         acc = [None] * cols
         for s in range_constexpr(TOPK):
-            v = unpack(Vec(buffer_ops.buffer_load(sr, ((token * TOPK + s) * H + c * cols) // 2, vec_width=4,
-                                                  dtype=fx.Int32, mask=ok & routed[s], cache_modifier=SYS)))
+            if const_expr(fp8_ret):
+                codes = Vec(buffer_ops.buffer_load(sr, ((token * TOPK + s) * H + c * cols) // 4, vec_width=2,
+                                                   dtype=fx.Int32, mask=ok & routed[s], cache_modifier=SYS))
+                sbyte = (TM * TOPK * H + (token * TOPK + s) * (H // 32) + c * cols // 32)
+                sword = fx.Int32(buffer_ops.buffer_load(sr, sbyte // 4, vec_width=1, dtype=fx.Int32,
+                                                        mask=ok & routed[s], cache_modifier=SYS))
+                xscale = (((sword >> ((sbyte % 4) * 8)) & 255) << 23).bitcast(fx.Float32)
+                v = [x * xscale for x in _fp8x4_to_f32(codes[0]) + _fp8x4_to_f32(codes[1])]
+            else:
+                v = unpack(Vec(buffer_ops.buffer_load(sr, ((token * TOPK + s) * H + c * cols) // 2, vec_width=4,
+                                                      dtype=fx.Int32, mask=ok & routed[s], cache_modifier=SYS)))
             sc_off = ids[s] * H + c * cols
             sc = [Vec(buffer_ops.buffer_load(scr, sc_off + h * 4, vec_width=4, dtype=fx.Float32,
                                              mask=ok & routed[s])) for h in range_constexpr(2)]
@@ -843,6 +884,20 @@ def _trace(loc, bid, event):
     if const_expr(TRACE):
         if fx.thread_idx.x == 0:
             fx.generic_store(_gptr(loc + (4096 + bid * TRACE_WORDS + event * 2) * 4, fx.Int64, 8), _rt())
+
+
+def _store8_sys(addr, value):
+    """System-scope write-through store of the low byte of an i32."""
+    llvm.InlineAsmOp(None, [_raw(fx.Int64(addr)), _raw(fx.Int32(value))], "global_store_byte $0, $1, off sc0 sc1",
+                     "v,v", has_side_effects=True)
+
+
+def _fp8x4_to_f32(word):
+    """4 e4m3 codes of an i32 -> 4 f32."""
+    wd = _raw(fx.Int32(word))
+    a = Vec(_rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), wd, False))
+    b = Vec(_rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), wd, True))
+    return [fx.Float32(a[0]), fx.Float32(a[1]), fx.Float32(b[0]), fx.Float32(b[1])]
 
 
 def _store32_sys(addr, value):
@@ -1000,21 +1055,22 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 
 @functools.cache
 @launcher
-def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True):
+def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, fp8_ret=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine."""
     nt = 64 * nwv
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot)
     c1 = I // tn1
-    g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv)
+    g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
+                           fp8_ret=fp8_ret)
     c2 = H // tn2
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in)
-    red = _reduce_tile(world=world, epr=epr, tn2=tn2, nt=nt)
+    red = _reduce_tile(world=world, epr=epr, tn2=tn2, nt=nt, fp8_ret=fp8_ret)
     layout = pool_layout(world, epr)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     lds = max(lds1, lds2)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_relu2_norm_h8192_i4096_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
-            f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in"))
+            f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in") + ("_fp8ret" if fp8_ret else ""))
 
     @fx.struct
     class Shared:

@@ -45,10 +45,11 @@ def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return codes.to(torch.float8_e4m3fn), e.to(torch.uint8)
 
 
-def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, norm_scale, eps) -> torch.Tensor:
+def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, norm_scale, eps, fp8_return=False) -> torch.Tensor:
     """bf16 ``[M, 8192]`` of a source rank's ``M`` tokens: ``weights`` holds one ``(w1, w1_scale, w2, w2_scale)``
     tuple of checkpoint-layout tensors per rank (equal expert counts), ``topk_ids`` are global expert ids (an id
-    outside [0, epr * len(weights)) is not routed and contributes zero)."""
+    outside [0, epr * len(weights)) is not routed and contributes zero). ``fp8_return``: ``y`` is rounded to MXFP8
+    (``quantize_mxfp8``) before the norm, as the rows travel back."""
     m = x_codes.shape[0]
     epr = weights[0][0].shape[0]
     x = dequant_mxfp8(x_codes, x_scales)
@@ -62,6 +63,8 @@ def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, norm_scale,
         g = x[t] @ dequant_mxfp4(w1[le], w1s[le]).t()
         q = dequant_mxfp8(*quantize_mxfp8(torch.relu(g).square()))
         y = (q @ dequant_mxfp4(w2[le], w2s[le]).t()).bfloat16().float()
+        if fp8_return:
+            y = dequant_mxfp8(*quantize_mxfp8(y))
         normed[t, s] = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[e].float()).bfloat16()
     routed = ((topk_ids >= 0) & (topk_ids < epr * len(weights))).float()
     acc = normed[:, 0].float() * (topk_weights[:, 0].float() * routed[:, 0]).unsqueeze(1)

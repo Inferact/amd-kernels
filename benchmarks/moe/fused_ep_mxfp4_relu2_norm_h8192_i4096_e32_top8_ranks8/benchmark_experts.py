@@ -130,6 +130,7 @@ def main():
     parser.add_argument("--hint-from", choices=("own", "mean", "max"), default="own",
                         help="the token count --hint scales: the rank's, or the mean / max over the ranks")
     parser.add_argument("--baseline", action="store_true", help="the staged all-gather / reduce-scatter path")
+    parser.add_argument("--fp8-return", action="store_true", help="expert outputs travel back as MXFP8")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     rank, world, local = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
@@ -182,11 +183,11 @@ def main():
                 q = [quantize_mxfp8(x) for x in xs]
 
                 def call(i, q=q, ws=ws, ids=ids, hint=hint):
-                    return ep(q[i][0], q[i][1], w, ws[i], ids[i], ns, EPS, rows_hint=hint)
+                    return ep(q[i][0], q[i][1], w, ws[i], ids[i], ns, EPS, rows_hint=hint, fp8_return=args.fp8_return)
             else:
 
                 def call(i, xs=xs, ws=ws, ids=ids, hint=hint):
-                    return ep(xs[i], None, w, ws[i], ids[i], ns, EPS, rows_hint=hint)
+                    return ep(xs[i], None, w, ws[i], ids[i], ns, EPS, rows_hint=hint, fp8_return=args.fp8_return)
             barrier()
             call(0)
             barrier()
