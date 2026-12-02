@@ -205,7 +205,8 @@ def _warm(spec: Entry, key, args, kwargs) -> None:
             return
         token = _in_warm_up.set(True)
         t0 = time.perf_counter()
-        sizes = list(spec.sizes(key[1]))
+        # largest first: each size's torch buffers then fit the blocks the first size left in the caching allocator
+        sizes = sorted(spec.sizes(key[1]), reverse=True)
         stats = {}
         # a process already in compile-only mode keeps no handles: they would launch after the warm-up
         load = not _flydsl_compile_only()
