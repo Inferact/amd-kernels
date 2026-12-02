@@ -110,6 +110,9 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
   experts, top 6, H 5120 I 2304.
 - [`moe/mxfp4_h5120_i2304_e16_top3`](moe/mxfp4_h5120_i2304_e16_top3/README.md): routed MXFP8 x MXFP4 experts, 16 local
   experts, top 3, H 5120 I 2304.
+- [`moe/mxfp4_relu2_norm_h8192_i4096_e32_top8`](moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/README.md): routed
+  MXFP8 x MXFP4 gate-only ReLU² experts, 32 local experts, top 8, H 8192 I 4096, with each expert's output
+  RMSNorm and the route weights in the combine.
 - [`moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/README.md):
   one-launch expert-parallel MoE on eight ranks: dispatch, experts, combine.
 - [`moe/router_sqrtsoftplus_top6_h5120_e384`](moe/router_sqrtsoftplus_top6_h5120_e384/README.md): router: gate GEMM
