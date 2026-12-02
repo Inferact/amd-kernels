@@ -87,9 +87,9 @@ def _activation(x, x_scales):
     return x.view(torch.uint8), x_scales.view(torch.uint8), False
 
 
-def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E):
-    """Rows sorted by expert in blocks of ``block_m``: (ids, weights, block experts, [padded row count]). With bf16
-    ``x`` the launch also quantizes its rows into ``xq`` / ``xs``."""
+def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, expert_offset=0):
+    """Rows sorted by expert in blocks of ``block_m``: (ids, weights, block experts, [padded row count]); local expert
+    ``topk_ids - expert_offset``. With bf16 ``x`` the launch also quantizes its rows into ``xq`` / ``xs``."""
     n = topk_ids.shape[0]
     tier = next(t for t in SORT_TIERS if n <= t)
     ms = max_blocks(tier, block_m, ne) * block_m
@@ -102,7 +102,8 @@ def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E):
     flat = topk_ids.contiguous().int().view(-1)
     _run_compiled(compile_sort(block_m=block_m, max_tokens=tier, quant=quant, ne=ne), flat,
                   topk_weights.contiguous().float().view(-1), ids, wts, eids, nv, x.view(-1) if quant else flat,
-                  xq.view(-1) if quant else flat, xs.view(-1) if quant else flat, n, torch.cuda.current_stream())
+                  xq.view(-1) if quant else flat, xs.view(-1) if quant else flat, n, expert_offset,
+                  torch.cuda.current_stream())
     return ids, wts, eids, nv
 
 
@@ -158,11 +159,12 @@ def ready_counters(device):
 
 
 def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_scale, eps, *, return_slots=False,
-                  out=None):
+                  out=None, expert_offset=0):
     """The 8 routed experts of each token, normalized per expert and route-weighted. ``x``: MXFP8 e4m3 ``[n, 8192]``
     with its e8m0 ``x_scales`` ``[n, 256]``, or bf16 ``[n, 8192]`` with ``x_scales`` None (quantized in the sort
-    launch); ``topk_ids`` ``[n, 8]`` local expert ids, an id outside [0, ne) (padding row, expert of another rank) is
-    not routed, ne = ``w.n_experts``; ``topk_weights`` FP32; ``norm_scale`` FP32 ``[ne, 8192]``. Returns bf16
+    launch); ``topk_ids`` ``[n, 8]`` expert ids, local expert ``topk_ids - expert_offset`` (the first global id of this
+    rank's experts, so the router's global ids serve as they are); one outside [0, ne) (padding row, expert of another
+    rank) is not routed, ne = ``w.n_experts``; ``topk_weights`` FP32; ``norm_scale`` FP32 ``[ne, 8192]``. Returns bf16
     ``[n, 8192]`` (into ``out`` when given, contiguous), or with ``return_slots`` the unnormalized slots
     ``[n, 8, 8192]`` (zero where not routed)."""
     n = x.shape[0]
@@ -172,7 +174,8 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     cfg = config_for(n)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
-    ids, wts, eids, nv = moe_sort(topk_ids, topk_weights, bm, *((x, xq, xs) if quant else ()), ne=ne)
+    ids, wts, eids, nv = moe_sort(topk_ids, topk_weights, bm, *((x, xq, xs) if quant else ()), ne=ne,
+                                  expert_offset=expert_offset)
     if return_slots:
         q, s = gemm1_relu2_quant(xq, xs, w, ids, eids, nv, bm=bm, kw=kw, pf=pf1, rows=ids.numel(), ni=ni, nbuf=nb1,
                                  nwv=nwv, hot=bool(hot & 2))
@@ -191,7 +194,8 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     _run_compiled(exe, xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), slots, out.view(-1), topk_ids.contiguous().int().view(-1),
                   topk_weights.contiguous().float().view(-1), norm_scale.view(-1), ids, wts, eids, nv,
-                  ready_counters(dev), n, rows, max_blocks(n, bm, ne), _eps_bits(eps), torch.cuda.current_stream())
+                  ready_counters(dev), n, rows, max_blocks(n, bm, ne), _eps_bits(eps), expert_offset,
+                  torch.cuda.current_stream())
     return out
 
 

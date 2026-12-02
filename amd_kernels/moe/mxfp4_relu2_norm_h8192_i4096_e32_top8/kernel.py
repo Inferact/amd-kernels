@@ -662,7 +662,8 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
 
 @functools.cache
 def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
-    """The combine body ``tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg)`` of the workgroup that
+    """The combine body ``tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg, e_off)`` of the
+    workgroup that
     owns tokens ``tok0``, ``tok0 + step``, ... (``per_wg`` of them; ``base``: ``threads // 64 * 8`` floats of LDS):
     bf16 slots ``[m, 8, 8192]`` -> ``[m, 8192]``. Slot ``s`` of local expert ``e = TID[t, s]`` becomes
     ``bf16(y * rstd * SCALE[e])`` with ``rstd = rsq(mean(y^2) + eps)`` over its row (a fixed reduction tree),
@@ -684,7 +685,7 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
         return out
 
     @flyc.jit
-    def tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg):
+    def tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg, e_off):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         if tok0 < m:
@@ -700,7 +701,7 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
                 tc = ok_t.select(token, tok0)
                 row, er, wr = [], [], []
                 for s in range_constexpr(TOPK):
-                    e_s = fx.Int32(TID[tc * TOPK + s])
+                    e_s = fx.Int32(TID[tc * TOPK + s]) - e_off
                     ok_s = (e_s >= 0) & (e_s < ne) & ok_t
                     row.append(ok_s)
                     er.append(ok_s.select(e_s, fx.Int32(0)))
@@ -832,7 +833,7 @@ def compile_combine(*, ne=E, threads=THREADS):
                eps_bits: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tile(fx.Int32(fx.ptrtoint(smem.raw.ptr)), fx.Int32(fx.block_idx.x), TID, TW, SCALE, SLOTS, OUT, m,
-             eps_bits.bitcast(fx.Float32), fx.Int64(0), fx.Int32(0), fx.Int32(0))
+             eps_bits.bitcast(fx.Float32), fx.Int64(0), fx.Int32(0), fx.Int32(0), fx.Int32(0))
 
     @flyc.jit
     def launch_combine(TID: fx.Tensor, TW: fx.Tensor, SCALE: fx.Tensor, SLOTS: fx.Tensor, OUT: fx.Tensor,
@@ -868,7 +869,7 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
     def kernel(A: fx.Tensor, AS: fx.Tensor, W13: fx.Tensor, WS13: fx.Tensor, Q: fx.Tensor, S: fx.Tensor,
                W2: fx.Tensor, WS2: fx.Tensor, SLOTS: fx.Tensor, OUT: fx.Tensor, TID: fx.Tensor, TW: fx.Tensor,
                SCALE: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor, READY: fx.Tensor,
-               m: fx.Int32, rows: fx.Int32, nmb: fx.Int32, eps_bits: fx.Int32):
+               m: fx.Int32, rows: fx.Int32, nmb: fx.Int32, eps_bits: fx.Int32, e_off: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         base = fx.Int32(fx.ptrtoint(smem.raw.ptr))
         bid = fx.Int32(fx.block_idx.x)
@@ -885,16 +886,16 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
             else:
                 if const_expr(not rows_out):
                     cm(base, bid - n1 - n2, TID, TW, SCALE, SLOTS, OUT, m, eps_bits.bitcast(fx.Float32), done,
-                       fx.Int32(NV[0]) // bm, (m < COMBINE_WGS).select(m, fx.Int32(COMBINE_WGS)))
+                       fx.Int32(NV[0]) // bm, (m < COMBINE_WGS).select(m, fx.Int32(COMBINE_WGS)), e_off)
 
     @flyc.jit
     def launch_experts(A: fx.Tensor, AS: fx.Tensor, W13: fx.Tensor, WS13: fx.Tensor, Q: fx.Tensor, S: fx.Tensor,
                        W2: fx.Tensor, WS2: fx.Tensor, SLOTS: fx.Tensor, OUT: fx.Tensor, TID: fx.Tensor, TW: fx.Tensor,
                        SCALE: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
                        READY: fx.Tensor, m: fx.Int32, rows: fx.Int32, nmb: fx.Int32, eps_bits: fx.Int32,
-                       stream: fx.Stream):
+                       e_off: fx.Int32, stream: fx.Stream):
         kernel(A, AS, W13, WS13, Q, S, W2, WS2, SLOTS, OUT, TID, TW, SCALE, IDS, WT, EIDS, NV, READY, m, rows, nmb,
-               eps_bits).launch(
+               eps_bits, e_off).launch(
             grid=(nmb * (c1 + c2) + (0 if rows_out else COMBINE_WGS), 1, 1), block=(threads, 1, 1), stream=stream)
     launch_experts.kernel_name = name
     return launch_experts
@@ -961,7 +962,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(TID: fx.Tensor, TW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
-               X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32):
+               X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, e_off: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tx = fx.thread_idx.x
         bid = fx.Int32(fx.block_idx.x)
@@ -977,7 +978,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
             for k in range_constexpr(ppt):
                 p = tx + k * THREADS
                 pc = (p < n_pairs).select(p, n_pairs - 1)
-                e_p = fx.Int32(TID[pc])
+                e_p = fx.Int32(TID[pc]) - e_off
                 valid = (p < n_pairs) & (e_p >= 0) & (e_p < ne)  # an id outside [0, ne) is not routed here
                 pr.append((p, valid, e_p, fx.Float32(TW[pc])))
             for j in range_constexpr((ms + 1 + THREADS - 1) // THREADS):
@@ -1020,8 +1021,8 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
 
     @flyc.jit
     def launch_sort(TID: fx.Tensor, TW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
-                    X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, stream: fx.Stream):
-        kernel(TID, TW, IDS, WT, EIDS, NV, X, XQ, XS, n_tok).launch(
+                    X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, e_off: fx.Int32, stream: fx.Stream):
+        kernel(TID, TW, IDS, WT, EIDS, NV, X, XQ, XS, n_tok, e_off).launch(
             grid=((1 + n_tok) if quant else 1, 1, 1), block=(THREADS, 1, 1), stream=stream)
     launch_sort.kernel_name = name
     return launch_sort

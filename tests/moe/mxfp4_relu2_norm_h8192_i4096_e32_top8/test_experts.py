@@ -96,3 +96,18 @@ def test_bf16_input_and_unrouted_tokens(experts):
     expected = ref.experts_reference(xc, xs, *raw, wt, ids, ns, EPS)
     assert cosine(got, expected) >= COS_MIN
     assert (got[::5] == 0).all()
+
+
+@pytest.mark.parametrize("n", [1, 9, 256, 1024])
+@torch.inference_mode()
+def test_expert_offset_takes_global_ids(experts, n):
+    """Global ids of rank 3 (experts 96..127 of 256) with ``expert_offset=96`` equal the local ids bit for bit, other
+    ranks' experts included."""
+    _, w, ns = experts
+    xc, xs = make_activation(n, seed=n + 7)
+    g = torch.Generator(device="cuda").manual_seed(n)
+    glob = torch.rand((n, 256), device="cuda", generator=g).topk(8, dim=1).indices.int()
+    wt = torch.rand((n, 8), device="cuda", generator=g) * 2
+    local = torch.where((glob >= 96) & (glob < 128), glob - 96, torch.full_like(glob, -1))
+    want = check(experts, xc, xs, local, wt)
+    assert torch.equal(mxfp4_experts(xc, xs, w, wt, glob, ns, EPS, expert_offset=96), want)
