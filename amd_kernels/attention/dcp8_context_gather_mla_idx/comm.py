@@ -76,54 +76,74 @@ class DcpContextGather:
         dst_index_offset: int,
         index_row_bytes: int,
         tiled_fp4: bool = False,
+        validate: bool = True,
     ) -> None:
+        """Gather one layer; trusted callers may validate at allocation/batch boundaries.
+
+        With ``validate=False``, the caller must guarantee the same device,
+        packed cache rows, int32 tables/vectors and sufficient table/workspace
+        capacity for this batch. This does not memoize tensor identities.
+        """
         if self._closed:
             raise RuntimeError("context gather communicator closed")
-        if self.device.index != torch.cuda.current_device():
-            raise ValueError("communicator device must match the current HIP device")
-        tensors = (mla_cache, index_cache, mla_block_table, index_block_table,
-                   seq_lens, query_start_loc, dst_block_table)
-        if any(t.device != self.device for t in tensors):
-            raise ValueError("all gather tensors must be on the communicator device")
-        num_requests = seq_lens.numel()
-        table_shapes = []
-        table_strides = []
-        for table in (mla_block_table, index_block_table, dst_block_table):
-            shape, strides = table.shape, table.stride()
-            if table.dtype != torch.int32 or len(shape) != 2 or strides[1] != 1:
-                raise ValueError("block tables must be int32 matrices with contiguous rows")
-            if shape[0] < num_requests:
-                raise ValueError("block table has fewer rows than requests")
-            table_shapes.append(shape)
-            table_strides.append(strides[0])
-        for vector in (seq_lens, query_start_loc):
-            if vector.dtype != torch.int32 or vector.ndim != 1 or not vector.is_contiguous():
-                raise ValueError("lengths and query offsets must be contiguous int32 vectors")
-        if query_start_loc.numel() != num_requests + 1:
-            raise ValueError("query offsets must have one more entry than sequence lengths")
-        if max_local_pages < 0 or not 0 < dst_index_offset < self.nbytes or dst_index_offset % 16:
-            raise ValueError("invalid page bound or workspace split")
-        # Block-major pools interleave layers between pages; kernels consume
-        # stride(0) explicitly, but each page's rows must remain packed.
-        cache_layouts = []
-        for cache in (mla_cache, index_cache):
-            shape, strides = cache.shape, cache.stride()
-            if (len(shape) != 3 or strides[2] != 1 or strides[1] != shape[2]
-                    or strides[0] < shape[1] * shape[2]):
-                raise ValueError("caches must have packed rows and non-overlapping page strides")
-            itemsize = cache.element_size()
-            cache_layouts.append((shape[1], shape[2] * itemsize, strides[0] * itemsize))
-        if not max_local_pages or not num_requests:
-            return
-        # Kernel addresses and strides are bytes; no dtype view is needed.
-        mla_rows, mla_row_bytes, mla_page_stride = cache_layouts[0]
-        index_rows, index_bytes, index_page_stride = cache_layouts[1]
-        if mla_rows == 0 or mla_rows % 64 or index_rows != 64:
-            raise ValueError("MLA blocks must contain whole 64-row pages; index blocks have 64 rows")
-        index_scale_bytes = index_bytes - index_row_bytes
-        if (table_shapes[0][1] * (mla_rows // 64) < max_local_pages or
-                table_shapes[1][1] < max_local_pages or table_shapes[2][1] < 1):
-            raise ValueError("block tables do not cover the requested page bound")
+        if validate:
+            if self.device.index != torch.cuda.current_device():
+                raise ValueError("communicator device must match the current HIP device")
+            tensors = (mla_cache, index_cache, mla_block_table, index_block_table,
+                       seq_lens, query_start_loc, dst_block_table)
+            if any(t.device != self.device for t in tensors):
+                raise ValueError("all gather tensors must be on the communicator device")
+            num_requests = seq_lens.numel()
+            table_shapes = []
+            table_strides = []
+            for table in (mla_block_table, index_block_table, dst_block_table):
+                shape, strides = table.shape, table.stride()
+                if table.dtype != torch.int32 or len(shape) != 2 or strides[1] != 1:
+                    raise ValueError("block tables must be int32 matrices with contiguous rows")
+                if shape[0] < num_requests:
+                    raise ValueError("block table has fewer rows than requests")
+                table_shapes.append(shape)
+                table_strides.append(strides[0])
+            for vector in (seq_lens, query_start_loc):
+                if vector.dtype != torch.int32 or vector.ndim != 1 or not vector.is_contiguous():
+                    raise ValueError("lengths and query offsets must be contiguous int32 vectors")
+            if query_start_loc.numel() != num_requests + 1:
+                raise ValueError("query offsets must have one more entry than sequence lengths")
+            if max_local_pages < 0 or not 0 < dst_index_offset < self.nbytes or dst_index_offset % 16:
+                raise ValueError("invalid page bound or workspace split")
+            # Block-major pools interleave layers between pages; kernels consume
+            # stride(0) explicitly, but each page's rows must remain packed.
+            cache_layouts = []
+            for cache in (mla_cache, index_cache):
+                shape, strides = cache.shape, cache.stride()
+                if (len(shape) != 3 or strides[2] != 1 or strides[1] != shape[2]
+                        or strides[0] < shape[1] * shape[2]):
+                    raise ValueError("caches must have packed rows and non-overlapping page strides")
+                itemsize = cache.element_size()
+                cache_layouts.append((shape[1], shape[2] * itemsize, strides[0] * itemsize))
+            if not max_local_pages or not num_requests:
+                return
+            # Kernel addresses and strides are bytes; no dtype view is needed.
+            mla_rows, mla_row_bytes, mla_page_stride = cache_layouts[0]
+            index_rows, index_bytes, index_page_stride = cache_layouts[1]
+            if mla_rows == 0 or mla_rows % 64 or index_rows != 64:
+                raise ValueError("MLA blocks must contain whole 64-row pages; index blocks have 64 rows")
+            index_scale_bytes = index_bytes - index_row_bytes
+            if (table_shapes[0][1] * (mla_rows // 64) < max_local_pages or
+                    table_shapes[1][1] < max_local_pages or table_shapes[2][1] < 1):
+                raise ValueError("block tables do not cover the requested page bound")
+        else:
+            num_requests = seq_lens.numel()
+            if not max_local_pages or not num_requests:
+                return
+            mla_size, index_size = mla_cache.element_size(), index_cache.element_size()
+            mla_rows = mla_cache.shape[1]
+            mla_row_bytes = mla_cache.shape[2] * mla_size
+            mla_page_stride = mla_cache.stride(0) * mla_size
+            index_page_stride = index_cache.stride(0) * index_size
+            index_scale_bytes = index_cache.shape[2] * index_size - index_row_bytes
+            table_strides = (mla_block_table.stride(0), index_block_table.stride(0),
+                             dst_block_table.stride(0))
         kernel = _push_kernel(
             mla_row_bytes, index_row_bytes, index_scale_bytes, tiled_fp4
         )

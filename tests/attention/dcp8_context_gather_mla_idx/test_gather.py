@@ -16,7 +16,7 @@ from tests.multi_gpu8 import run_on_8_gpus
 
 
 def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, query_lengths=None,
-           padded_pages=False):
+           padded_pages=False, validate=True):
     device = torch.device("cuda", rank)
     for size, dev in ((2**32, device), (4096, torch.device("cuda", (rank + 1) % 8))):
         try:
@@ -80,6 +80,7 @@ def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, que
                 pass
             else:
                 errors.append(f"rank {rank}: invalid input accepted: {list(invalid)}")
+        args["validate"] = validate
         comm.data.copy_(initial)
         comm.gather(**args)
         observed = comm.data.clone()
@@ -104,7 +105,7 @@ def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, que
                         {"max_local_pages": pages + 1},
                         {"mla_cache": args["mla_cache"][:, :, ::2]}):
             try:
-                comm.gather(**(args | invalid))
+                comm.gather(**(args | invalid | {"validate": True}))
             except ValueError:
                 pass
             else:
@@ -153,3 +154,11 @@ def test_context_gather():
 
 def test_context_gather_padded_pages():
     run_on_8_gpus(worker, None, None, None, None, True)
+
+
+def test_context_gather_prevalidated():
+    run_on_8_gpus(worker, None, None, None, None, False, False)
+
+
+def test_context_gather_prevalidated_padded_pages():
+    run_on_8_gpus(worker, None, None, None, None, True, False)
