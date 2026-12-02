@@ -11,6 +11,14 @@ The production variant uses device-resident epochs over uncached IPC memory:
 all ranks first announce that the previous workspace has been consumed, then
 push, and the last workgroup announces completion.  This is graph safe and
 does not require a host collective per layer.
+
+Peer storage must be uncached. System-coherent payload stores finish at the
+explicit VMEM wait in every thread; the CTA barrier precedes its completion
+ticket. The final ticket holder publishes READY only after all CTAs finish.
+Single-thread fences constrain compiler motion around this hardware protocol;
+they are not a substitute for inter-GPU synchronization or cache invalidation
+on a cached allocation. Keep the wait/barrier/ticket/publish order when changing
+the generated kernel.
 """
 
 import flydsl.compiler as flyc
@@ -99,11 +107,12 @@ def _gptr(addr):
 
 def _flag_store(addr, value):
     """System-scope write-through flag store to an IPC-mapped peer."""
+    _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="singlethread")
     _llvm.StoreOp(
         fx.Int32(value).ir_value(),
         _gptr(addr).llvm_ptr,
         alignment=4,
-        ordering=_llvm.AtomicOrdering.release,
+        ordering=_llvm.AtomicOrdering.monotonic,
         syncscope="",
     )
 
@@ -114,7 +123,7 @@ def _flag_load(addr):
             T.i32,
             _gptr(addr).llvm_ptr,
             alignment=4,
-            ordering=_llvm.AtomicOrdering.acquire,
+            ordering=_llvm.AtomicOrdering.monotonic,
             syncscope="",
         ).result
     )
@@ -125,6 +134,7 @@ def _spin(addr, expected):
     value = _flag_load(addr)
     while (value - expected) < 0:
         value = _flag_load(addr)
+    _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="singlethread")
 
 
 def _ticket_add(addr):
@@ -133,7 +143,7 @@ def _ticket_add(addr):
             _llvm.AtomicBinOp.add,
             _gptr(addr).llvm_ptr,
             fx.Int32(1).ir_value(),
-            _llvm.AtomicOrdering.acq_rel,
+            _llvm.AtomicOrdering.monotonic,
             syncscope="agent",
             alignment=4,
         ).result
@@ -397,7 +407,9 @@ def compile_context_push(
                     )
 
         if synchronize:
+            _llvm.FenceOp(_llvm.AtomicOrdering.acq_rel, syncscope="singlethread")
             fx.rocdl.s_waitcnt(vmcnt=0)
+            _llvm.FenceOp(_llvm.AtomicOrdering.acq_rel, syncscope="singlethread")
             fx.gpu.barrier()
             if tx == 0:
                 old = _ticket_add(state + 4)

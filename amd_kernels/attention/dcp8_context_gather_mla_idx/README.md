@@ -23,16 +23,17 @@ Gather and barrier calls must use one ordered stream per workspace. Warm each us
 
 ## Performance
 
-`python -m benchmarks.attention.dcp8_context_gather_mla_idx.benchmark_gather` compares direct gather with RCCL staging, using both torch and fused FlyDSL pack/scatter. All paths must match the byte reference in eager and graph execution. Metadata maps are prepared outside timing. Twenty paired samples alternate order; each graph contains ten calls. These are primitive timings, not model throughput gains.
+`python -m benchmarks.attention.dcp8_context_gather_mla_idx.benchmark_gather` times the installed gather against byte-exact eager and graph checks. Use the same fixture and runtime with each pinned source checkout for A/B. It does not construct a replacement gather implementation. Twenty samples each replay ten calls; buffers and metadata are hot and fixed. These are primitive timings, not model throughput gains.
 
-8x MI355X, max-rank graph p50 in microseconds; mixed = eight requests of lengths 1/63/64/65/511/512/513/2048:
+`--lengths 18432 --query-lengths 4096 --layout 576-fp4` specifies total sequence and new-token lengths separately. `656-fp4` selects the larger MLA record. Explicit lengths default to up to eight query tokens each.
 
-| Shape / layout | Direct | Fused staging | Staging / direct |
-|---|---:|---:|---:|
-| Mixed, 576B linear | 30.89 | 43.14 | 1.40 |
-| Mixed, 656B linear | 33.84 | 45.15 | 1.33 |
-| Mixed, 576B tiled FP4 | 33.85 | 43.50 | 1.29 |
-| 4 x 32768, 576B tiled FP4 | 385.46 | 276.06 | 0.72 |
-| 1 x 131072, 576B tiled FP4 | 384.97 | 276.44 | 0.72 |
+8x MI355X, max-rank p50 microseconds, sequential same-node A/B against the frozen production gather:
 
-Direct push loses to fused staging at the large payloads measured here. Reproduce those rows with `--lengths 32768 32768 32768 32768 --layout 576-fp4` or `--lengths 131072 --layout 576-fp4`.
+| Shape / layout | Production baseline | This kernel |
+|---|---:|---:|
+| 18432 / 4096 query, 576B FP4 | 52.51 | 51.83 |
+| Eight mixed requests, 576B FP4 | 21.35 | 20.48 |
+| 4 x 32768, 576B FP4 | 306.23 | 305.63 |
+| 1 x 131072, 576B FP4 | 305.98 | 305.76 |
+
+These sequential measurements show comparable primitive performance; they do not establish a model-level speedup.
