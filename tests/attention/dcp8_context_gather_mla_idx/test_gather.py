@@ -88,6 +88,27 @@ def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, que
             errors.append(f"rank {rank}, width {width}, tiled {tiled}: eager bytes differ")
         comm.barrier()
         torch.cuda.synchronize()
+        # The communicator passes byte strides even when callers expose typed
+        # storage. Reuse the warm specialization, including block-major padding.
+        comm.data.copy_(initial)
+        comm.gather(**(args | {"mla_cache": args["mla_cache"].view(torch.int32),
+                              "index_cache": args["index_cache"].view(torch.int32)}))
+        observed.copy_(comm.data)
+        torch.cuda.synchronize()
+        if not torch.equal(observed.cpu(), expected):
+            errors.append(f"rank {rank}, width {width}, tiled {tiled}: typed storage bytes differ")
+        comm.barrier()
+        torch.cuda.synchronize()
+        # Warm compilation must not bypass checks on changing call metadata.
+        for invalid in ({"seq_lens": args["seq_lens"].to(torch.int64)},
+                        {"max_local_pages": pages + 1},
+                        {"mla_cache": args["mla_cache"][:, :, ::2]}):
+            try:
+                comm.gather(**(args | invalid))
+            except ValueError:
+                pass
+            else:
+                errors.append(f"rank {rank}: invalid warm input accepted: {list(invalid)}")
         stream = torch.cuda.Stream(device)
         stream.wait_stream(torch.cuda.current_stream())
         dist.barrier()

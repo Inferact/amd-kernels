@@ -17,6 +17,12 @@ _exchange_barrier = functools.cache(compile_exchange_barrier)
 
 @functools.cache
 def _push_kernel(mla_row_bytes, index_row_bytes, index_scale_bytes, tiled_fp4):
+    # These are specialization constants. Validate at the existing compile
+    # boundary, rather than repeating the same format checks on every layer.
+    if (mla_row_bytes <= 0 or mla_row_bytes % 16 or
+            index_row_bytes <= 0 or index_row_bytes % 16 or index_scale_bytes != 4 or
+            (tiled_fp4 and index_row_bytes != 64)):
+        raise ValueError("unsupported MLA/index row layout")
     return compile_context_push(
         mla_row_bytes,
         index_row_bytes,
@@ -79,62 +85,69 @@ class DcpContextGather:
                    seq_lens, query_start_loc, dst_block_table)
         if any(t.device != self.device for t in tensors):
             raise ValueError("all gather tensors must be on the communicator device")
+        num_requests = seq_lens.numel()
+        table_shapes = []
+        table_strides = []
         for table in (mla_block_table, index_block_table, dst_block_table):
-            if table.dtype != torch.int32 or table.ndim != 2 or table.stride(1) != 1:
+            shape, strides = table.shape, table.stride()
+            if table.dtype != torch.int32 or len(shape) != 2 or strides[1] != 1:
                 raise ValueError("block tables must be int32 matrices with contiguous rows")
-            if table.shape[0] < seq_lens.numel():
+            if shape[0] < num_requests:
                 raise ValueError("block table has fewer rows than requests")
+            table_shapes.append(shape)
+            table_strides.append(strides[0])
         for vector in (seq_lens, query_start_loc):
             if vector.dtype != torch.int32 or vector.ndim != 1 or not vector.is_contiguous():
                 raise ValueError("lengths and query offsets must be contiguous int32 vectors")
-        if query_start_loc.numel() != seq_lens.numel() + 1:
+        if query_start_loc.numel() != num_requests + 1:
             raise ValueError("query offsets must have one more entry than sequence lengths")
         if max_local_pages < 0 or not 0 < dst_index_offset < self.nbytes or dst_index_offset % 16:
             raise ValueError("invalid page bound or workspace split")
         # Block-major pools interleave layers between pages; kernels consume
         # stride(0) explicitly, but each page's rows must remain packed.
-        if any(t.ndim != 3 or t.stride(2) != 1 or t.stride(1) != t.shape[2]
-               or t.stride(0) < t.shape[1] * t.shape[2]
-               for t in (mla_cache, index_cache)):
-            raise ValueError("caches must have packed rows and non-overlapping page strides")
-        if not max_local_pages or not seq_lens.numel():
+        cache_layouts = []
+        for cache in (mla_cache, index_cache):
+            shape, strides = cache.shape, cache.stride()
+            if (len(shape) != 3 or strides[2] != 1 or strides[1] != shape[2]
+                    or strides[0] < shape[1] * shape[2]):
+                raise ValueError("caches must have packed rows and non-overlapping page strides")
+            itemsize = cache.element_size()
+            cache_layouts.append((shape[1], shape[2] * itemsize, strides[0] * itemsize))
+        if not max_local_pages or not num_requests:
             return
-        mla_u8 = mla_cache.view(torch.uint8)
-        index_u8 = index_cache.view(torch.uint8)
-        if mla_u8.shape[1] == 0 or mla_u8.shape[1] % 64 or index_u8.shape[1] != 64:
+        # Kernel addresses and strides are bytes; no dtype view is needed.
+        mla_rows, mla_row_bytes, mla_page_stride = cache_layouts[0]
+        index_rows, index_bytes, index_page_stride = cache_layouts[1]
+        if mla_rows == 0 or mla_rows % 64 or index_rows != 64:
             raise ValueError("MLA blocks must contain whole 64-row pages; index blocks have 64 rows")
-        index_scale_bytes = index_u8.shape[-1] - index_row_bytes
-        if (mla_u8.shape[-1] <= 0 or mla_u8.shape[-1] % 16 or
-                index_row_bytes <= 0 or index_row_bytes % 16 or index_scale_bytes != 4 or
-                (tiled_fp4 and index_row_bytes != 64)):
-            raise ValueError("unsupported MLA/index row layout")
-        if (mla_block_table.shape[1] * (mla_u8.shape[1] // 64) < max_local_pages or
-                index_block_table.shape[1] < max_local_pages or dst_block_table.shape[1] < 1):
+        index_scale_bytes = index_bytes - index_row_bytes
+        if (table_shapes[0][1] * (mla_rows // 64) < max_local_pages or
+                table_shapes[1][1] < max_local_pages or table_shapes[2][1] < 1):
             raise ValueError("block tables do not cover the requested page bound")
         kernel = _push_kernel(
-            mla_u8.shape[-1], index_row_bytes, index_scale_bytes, tiled_fp4
+            mla_row_bytes, index_row_bytes, index_scale_bytes, tiled_fp4
         )
         _run_compiled(
             kernel,
-            mla_u8.data_ptr(),
-            mla_u8.stride(0),
-            mla_u8.shape[1] // 64,
+            mla_cache.data_ptr(),
+            mla_page_stride,
+            mla_rows // 64,
             mla_block_table.data_ptr(),
-            mla_block_table.stride(0),
-            index_u8.data_ptr(),
-            index_u8.stride(0),
+            table_strides[0],
+            index_cache.data_ptr(),
+            index_page_stride,
             index_block_table.data_ptr(),
-            index_block_table.stride(0),
+            table_strides[1],
             seq_lens.data_ptr(),
             query_start_loc.data_ptr(),
             dst_block_table.data_ptr(),
-            dst_block_table.stride(0),
+            table_strides[2],
             *self.peer.host_addresses,
             self.nbytes,
             dst_index_offset,
             self.rank,
             max_local_pages,
-            seq_lens.numel(),
+            num_requests,
             self.state.data_ptr(),
             torch.cuda.current_stream(self.device),
         )
