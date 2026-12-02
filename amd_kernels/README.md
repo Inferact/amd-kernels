@@ -117,6 +117,8 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
   one-launch expert-parallel MoE on eight ranks: dispatch, experts, combine.
 - [`moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8/README.md):
   the same for the 128-expert top-3 draft layers: dispatch, experts, combine in one launch on eight ranks.
+- [`moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8`](moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/README.md):
+  the same for gate-only ReLU² experts with each expert's output RMSNorm in the combine (Amazon Ergo).
 - [`moe/router_sqrtsoftplus_top6_h5120_e384`](moe/router_sqrtsoftplus_top6_h5120_e384/README.md): router: gate GEMM
   and biased sqrt-softplus top-6 of 384 experts.
 - [`moe/router_sqrtsoftplus_top3_h5120_e128`](moe/router_sqrtsoftplus_top3_h5120_e128/README.md): router: gate GEMM
