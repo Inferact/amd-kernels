@@ -146,11 +146,12 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     h = moe.prepare_router_topk(meta(384, 5120), meta(384, dtype=torch.float32), 6)
     assert h.weight == "shuffled" and h(meta(4, 5120)) == {"weight_shuffled": True}
     assert "no kernel" in moe.prepare_router_topk(meta(256, 7168), meta(256, dtype=torch.float32), 8)
-    ep = SimpleNamespace(host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024),
+    ep = SimpleNamespace(host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024, TM_MAX=2048, validate=lambda *a: None),
                          ExpertParallel=lambda *a, **kw: ("ep", a, kw))
     monkeypatch.setattr(experts._FUSED_EP, "package", lambda key: ep)
     kw = dict(hidden=5120, inter=2304, top_k=6)
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=49)[0] == "ep"
     assert "experts per rank" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=64)
-    assert "tokens per rank" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, max_tokens=2048)
+    assert "tokens per rank" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, max_tokens=4096)
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, max_tokens=2048)[0] == "ep"
     assert moe.expert_parallel_blocker(0, 8, "g", "d", **kw) is None

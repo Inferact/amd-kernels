@@ -8,7 +8,7 @@ rows as given), dispatch to the owner ranks (one row per distinct destination), 
 `silu(min(g, 10)) * clamp(u, -10, 10)` and MXFP8 requant in the epilogue, GEMM2 with route weights and a return of each
 weighted row to the token's rank as its tile finishes, deterministic combine. Out: bf16 `[rows, 5120]`. Weights MXFP4 in
 AITER's shuffle layouts. No output atomics or fences, bitwise repeatable, graph capturable, counters reset by the kernel.
-Per-rank row counts may differ (0 = idle rank .. 1024). `topk_ids` are physical rank-major ids (owner = `id // epr`,
+Per-rank row counts may differ (0 = idle rank .. the capacity `tm`, 1024 by default, up to 16384). `topk_ids` are physical rank-major ids (owner = `id // epr`,
 -1 pads contribute zero), so an EPLB placement only renumbers ids. Contract: `reference.py` over all ranks (cosine >=
 0.99999). Assumptions: one `epr` for all ranks, one node (xGMI, IPC pools), one call in flight per device, every rank
 calls every layer (idle ranks with 0 rows); a call returns only after every rank's GEMM2 finished.
@@ -16,12 +16,14 @@ calls every layer (idle ranks with 0 rows); a call returns only after every rank
 ## Entry points
 
 - `ExpertWeights.from_row_major`: one layer's local experts in the kernel layouts, once, before graph capture.
-- `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
-  process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows.
-- `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
+- `ExpertParallel(tm=1024)`: one rank's IPC pool, control words and scratch (a collective, created before capture, one
+  per process for every layer); `tm` (same on all ranks, <= 16384) is the most rows one call takes; calling it runs the
+  layer on the rank's bf16 or MXFP8 rows, `shared=` adds the shared expert's bf16 output in the combine.
+- `warm_up(w, shared=False)`: compiles every token-count tier (a collective, before capture).
+- `host.chunk_plan(m, rows_max, cap)`: a rank's calls for a step above `tm`, from the data-parallel max `rows_max`.
 
-`host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count: tiles are sized for twice the rank's tokens
-(a rank owning hot experts receives more), 32-row blocks from 9 tokens, 8-wave 64-row blocks from 49.
+`host.DISPATCH` / `host.sized_tokens` pick the tile tier: sized for twice the rank's tokens (a rank owning hot experts
+receives more), 32-row blocks from 9 tokens, 8-wave 64-row blocks from 49; the last tier is the 128-row tile above 448.
 
 ## Performance
 
@@ -39,22 +41,20 @@ routes (ROCm/aiter#7788, `mega_moe_small_m.py`).
 | fused hot | 109.9 | 154.6 | 206.7 | 239.5 | 410.2 | 570.9 | 1033.6 | 1246.5 | 1813.0 |
 | #7788 hot | 112.7 | 167.8 | 227.4 | 311.8 | 513.5 | 621.5 | 1131 | 1495 | 2200 |
 
-No loss at any T and routing (uniform T 1 / 64 / 128 tie, 1.01-1.02x). Unequal rows per rank (one full rank + 1/8
-elsewhere, ramp, 192 / 384 tokens): 1.10-1.22x.
+No loss at any T and routing (uniform T 1 / 64 / 128 tie, 1.01-1.02x). Unequal rows per rank: 1.10-1.22x.
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
 T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 44-62 % of HBM).
-Overlapping dispatch / return with the weight stream (expert-group dispatch, weight prefetch, GEMM2 mixed into GEMM1)
-did not pay off.
+Overlapping dispatch / return with the weight stream did not pay off to T 768. Above `tm` 1024 (dispatch: 256 workgroups,
+8-token chunks above 2560) calls above 448 tokens let GEMM2 trail GEMM1 by 32 blocks, the combine 3 items/pass; `tm` 16384,
+epr 49, eager, T 2048 / 8192 / 16384, ms: uniform 0.79 / 2.48 / 4.83 (49 ns per received row), zipf 1.52 / 5.17 / 10.2.
 
 ## Tests
 
-```bash
-python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
-AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
-```
+`python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q`;
+`torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py`.
 
-Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`; skipped with fewer, `AKR_OVERSUBSCRIBE=1` runs a
-plumbing check only); the test takes 37 s warm. `benchmark_timeline.py` prints the per-rank phase timeline.
+Needs 8 GPUs (`tests/multi_gpu8.py`; skipped with fewer, `AKR_OVERSUBSCRIBE=1`: plumbing only); 37 s warm; the `tm` 2048 /
+16384 cases need `AKR_LARGE_M=1`; `test_layout`, `test_host_capacity`, `test_compile_capacity` need no GPU.
+`benchmark_experts.py --tm 16384` reports ms and ns per row; `AKR_EP_TRACE=1 benchmark_timeline.py` the phase timeline.

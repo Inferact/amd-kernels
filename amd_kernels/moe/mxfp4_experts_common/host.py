@@ -99,9 +99,26 @@ def _ep_static(world: int, hidden: int, inter: int, top_k: int, experts_per_rank
     return first(
         None if 1 <= experts_per_rank <= host.NE_MAX else f"expert_parallel: {experts_per_rank} experts per rank "
         f"outside 1..{host.NE_MAX}",
-        None if max_tokens <= host.MAX_TOKENS else f"expert_parallel: {max_tokens} tokens per rank above "
-        f"{host.MAX_TOKENS}",
+        None if 1 <= max_tokens <= host.TM_MAX else f"expert_parallel: {max_tokens} tokens per rank outside "
+        f"1..{host.TM_MAX}",
+        _capacity_blocker(host, world, experts_per_rank, max_tokens),
     )
+
+
+def _capacity(host, max_tokens: int) -> int:
+    """The arena capacity (``tm``) for up to ``max_tokens`` rows per rank: at least the default (1024), a multiple of
+    256 above it (every rank derives the same from the same ``max_tokens``)."""
+    return max(host.MAX_TOKENS, -(-max_tokens // 256) * 256)
+
+
+def _capacity_blocker(host, world: int, epr: int, max_tokens: int) -> str | None:
+    if not 1 <= max_tokens <= host.TM_MAX or not 1 <= epr <= host.NE_MAX:
+        return None  # reported by the checks before it
+    try:
+        host.validate(world, epr, _capacity(host, max_tokens))
+    except AssertionError as e:
+        return f"expert_parallel: {max_tokens} tokens per rank, {epr} experts per rank: {e}"
+    return None
 
 
 @previous_form(_ep_static, arity(6))
@@ -118,9 +135,10 @@ def expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter:
     """One rank's fused EP MoE (IPC pool, control words, scratch): a collective, created on every rank before graph
     capture, one per process for every layer. ``ep(x, x_scales, w, topk_weights, topk_ids, out=None,
     rows_hint=None)`` runs a layer; every rank calls every layer (an idle rank with 0 rows), one call in flight per
-    device; ``ep.warm_up(w)`` compiles every token tier (a collective)."""
+    device; ``max_tokens`` (1..2048, the same on every rank) sizes the arenas; ``ep.warm_up(w)`` compiles every token tier (a collective)."""
     key = (world, hidden, inter, top_k)
-    return _FUSED_EP.package(key).ExpertParallel(rank, world, group, device, epr=experts_per_rank)
+    pkg = _FUSED_EP.package(key)
+    return pkg.ExpertParallel(rank, world, group, device, epr=experts_per_rank, tm=_capacity(pkg.host, max_tokens))
 
 
 def prepare_expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,

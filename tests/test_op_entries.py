@@ -53,7 +53,8 @@ class Stub(SimpleNamespace):
 @pytest.fixture
 def stub(monkeypatch):
     """Every registry's packages replaced by one ``Stub`` (keys unchanged)."""
-    s = Stub(calls=[], MAX_ROWS=768, MAX_M=1024, host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024),
+    s = Stub(calls=[], MAX_ROWS=768, MAX_M=1024, host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024, TM_MAX=2048,
+                                                                validate=lambda *a: None),
              kernel=SimpleNamespace(MAX_REQS=1024, SWIGLU=(), SWIGLU_PREQUANT=()))
     for routes in ROUTES.values():
         monkeypatch.setattr(routes, "package", lambda key, _r=routes: s if key in _r.hosts else Routes.package(_r, key))
@@ -110,6 +111,8 @@ def test_limits_decline(stub):
     assert "rows" in norm.mhc_post_pre_rmsnorm_blocker(meta(norm.MHC_MAX_ROWS + 1, 4, 5120))
     assert "requests" in sampling.rejection_sample_blocker(meta(1025, 5, 129280), 1025)
     assert moe.expert_parallel_blocker(8, 5120, 2304, 6, 48, 1024) is None
+    assert moe.expert_parallel_blocker(8, 5120, 2304, 6, 48, 2048) is None
+    assert "tokens" in moe.expert_parallel_blocker(8, 5120, 2304, 6, 48, 2049)
     assert gemm.mxfp8_postmix_blocker(768, 5120, 2304, routed=True) is None
 
 

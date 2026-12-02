@@ -30,6 +30,8 @@ def routes(n, world, seed, dev, kind):
 
 
 def worker(rank, world, port, args):
+    global EPR
+    EPR = args.epr
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
@@ -45,8 +47,8 @@ def worker(rank, world, port, args):
         torch.randint(118, 124, (EPR, 2 * I, H // 32), dtype=torch.uint8, device=dev, generator=g),
         torch.randint(0, 256, (EPR, H, I // 2), dtype=torch.uint8, device=dev, generator=g),
         torch.randint(118, 124, (EPR, H, I // 32), dtype=torch.uint8, device=dev, generator=g))
-    ep = ExpertParallel(rank, world, dist.group.WORLD, dev)
     n = args.tokens
+    ep = ExpertParallel(rank, world, dist.group.WORLD, dev, epr=EPR, tm=max(1024, -(-n // 256) * 256))  # capacity above 1024
     ins = []
     for i in range(8):
         ids, tw = routes(n, world, 5 * i + 1000 * rank, dev, args.route)
@@ -66,7 +68,7 @@ def worker(rank, world, port, args):
         for graph in graphs:
             graph.replay()
     torch.cuda.synchronize()
-    nw = config_for(sized_tokens(n, args.hint or None))[10]
+    nw = config_for(sized_tokens(n, args.hint or None, ep.tm), ep.tm)[10]
     stamps = ep.loc[4096:4096 + nw * 32].view(torch.int64).view(nw, 16).cpu()
     t0 = stamps[:, 0].min()
     rel = (stamps[:, :7] - t0).float() * 10 / 1000.0
@@ -87,6 +89,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=64)
     parser.add_argument("--replays", type=int, default=5)
     parser.add_argument("--hint", type=int, default=0)
+    parser.add_argument("--epr", type=int, default=48)
     parser.add_argument("--route", default="uniform", choices=["uniform", "zipf", "hot"])
     args = parser.parse_args()
     import socket
