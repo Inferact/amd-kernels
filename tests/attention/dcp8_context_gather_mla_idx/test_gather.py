@@ -15,7 +15,8 @@ from amd_kernels.attention.dcp8_context_gather_mla_idx.reference import (
 from tests.multi_gpu8 import run_on_8_gpus
 
 
-def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, query_lengths=None):
+def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, query_lengths=None,
+           padded_pages=False):
     device = torch.device("cuda", rank)
     for size, dev in ((2**32, device), (4096, torch.device("cuda", (rank + 1) % 8))):
         try:
@@ -55,14 +56,24 @@ def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, que
         expected = context_gather_reference(mla, index, tables, tables, lengths, queries,
                                              dst, initial, offset, index_width, tiled)
         comm = DcpContextGather(nbytes, dist.group.WORLD, rank, device)
-        args = {"mla_cache": mla[rank].to(device), "index_cache": index[rank].to(device),
+        def cache_view(source):
+            if not padded_pages:
+                return source.to(device)
+            shape = source.shape
+            cache = torch.empty_strided(shape, (shape[1] * shape[2] + 256, shape[2], 1),
+                                       dtype=source.dtype, device=device)
+            return cache.copy_(source)
+
+        args = {"mla_cache": cache_view(mla[rank]), "index_cache": cache_view(index[rank]),
                     "mla_block_table": tables[rank].to(device), "index_block_table": tables[rank].to(device),
                     "seq_lens": lengths.to(device), "query_start_loc": queries.to(device),
                     "dst_block_table": dst.to(device), "max_local_pages": pages, "dst_index_offset": offset,
                     "index_row_bytes": index_width, "tiled_fp4": tiled}
         for invalid in ({"seq_lens": args["seq_lens"].to(torch.int64)},
                         {"index_row_bytes": 17}, {"dst_index_offset": nbytes},
-                        {"max_local_pages": pages + 1}):
+                        {"max_local_pages": pages + 1},
+                        {"mla_cache": args["mla_cache"][:, :, ::2]},
+                        {"index_cache": args["index_cache"][:, ::2, :]}):
             try:
                 comm.gather(**(args | invalid))
             except ValueError:
@@ -117,3 +128,7 @@ def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, que
 
 def test_context_gather():
     run_on_8_gpus(worker)
+
+
+def test_context_gather_padded_pages():
+    run_on_8_gpus(worker, None, None, None, None, True)

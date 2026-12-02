@@ -91,8 +91,12 @@ class DcpContextGather:
             raise ValueError("query offsets must have one more entry than sequence lengths")
         if max_local_pages < 0 or not 0 < dst_index_offset < self.nbytes or dst_index_offset % 16:
             raise ValueError("invalid page bound or workspace split")
-        if any(t.ndim != 3 or not t.is_contiguous() for t in (mla_cache, index_cache)):
-            raise ValueError("caches must be contiguous three-dimensional tensors")
+        # Block-major pools interleave layers between pages; kernels consume
+        # stride(0) explicitly, but each page's rows must remain packed.
+        if any(t.ndim != 3 or t.stride(2) != 1 or t.stride(1) != t.shape[2]
+               or t.stride(0) < t.shape[1] * t.shape[2]
+               for t in (mla_cache, index_cache)):
+            raise ValueError("caches must have packed rows and non-overlapping page strides")
         if not max_local_pages or not seq_lens.numel():
             return
         mla_u8 = mla_cache.view(torch.uint8)
