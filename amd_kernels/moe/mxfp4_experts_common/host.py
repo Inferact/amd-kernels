@@ -16,8 +16,14 @@ _ROUTES = Routes(
     },
     ("hidden", "inter", "top_k"),
 )
-_FUSED_EP = Routes("expert_parallel", {(8, 5120, 2304, 6): "amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8"},
-                   ("ranks", "hidden", "inter", "top_k"))
+_FUSED_EP = Routes(
+    "expert_parallel",
+    {
+        (8, 5120, 2304, 6): "amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8",
+        (8, 5120, 2304, 3): "amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8",
+    },
+    ("ranks", "hidden", "inter", "top_k"),
+)
 
 
 def mxfp4_experts_shapes() -> frozenset:
