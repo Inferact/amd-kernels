@@ -385,3 +385,7 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
 - [`compile_watch.py`](compile_watch.py): reports a compile after the warm-ups.
 - [`common/`](common/): buffer ops, launch helpers, the AITER GEMM's XCD swizzle, the HIP runtime binding, the
   eight-rank flag helpers (`rank8_signal.py`, `rank8_comm.py`) and the persistent-kernel building blocks (`mono/`).
+
+## Using these kernels in another project
+
+Calling, copying or adapting a kernel from here: [DOWNSTREAM.md](DOWNSTREAM.md).
