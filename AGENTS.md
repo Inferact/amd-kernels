@@ -59,13 +59,15 @@ from one:
    # SPDX-License-Identifier: Apache-2.0
    # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
    ```
-2. Open one issue here per project with the "Downstream use" template
+2. Open one issue here per project with the "Downstream use or copy" template
    (`gh issue create -R Inferact/amd-kernels --template downstream-use.md`): the project and a link, the kernel
-   packages and the commit you took them at, how you use them (library call, copied or adapted code, idea only), your
-   GPU and shapes, and what you found (a slow shape, a wrong result, a hazard, a missing entry point, a change we
+   packages and the commit you took them at, how you use them (library call, copied or adapted code, idea only), for
+   a copy the file or PR that holds it and the entry point a caller imports, your GPU and shapes, and what you found (a slow shape, a wrong result, a hazard, a missing entry point, a change we
    should take back). Later findings go into the same issue as comments.
 3. Ask your user before you open it, and put nothing in it that their project keeps private.
 
-We use these issues to learn who depends on which kernel, to collect feedback, and to tell you when a kernel moves
-upstream and its copy here is removed. The tracking issue
+A copy matters as much as a call. This library is a staging area: when a library that vLLM can call (AITER, for
+example) holds a copy of a kernel and serves our shapes with it, vLLM calls that library and the copy here is
+removed. Your issue is how we learn that the copy exists. We also use these issues to learn who depends on which
+kernel, to collect feedback, and to tell you when a copy here is removed. The tracking issue
 [#33](https://github.com/Inferact/amd-kernels/issues/33) lists them.
