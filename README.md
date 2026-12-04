@@ -98,21 +98,12 @@ Writing rules for code and docs: [AGENTS.md](AGENTS.md).
 
 ## Citation
 
-If your project copies or adapts a kernel from here, or builds on an idea from one, please name this repository the
-way [AGENTS.md](AGENTS.md) asks us to name our own sources: a `# Portions adapted from` line with the file's path and
-commit, then this repository's SPDX lines, and one sentence in the module docstring on what came from here. A borrowed
-idea without copied code gets the sentence only.
-
-```python
-# Portions adapted from Inferact/amd-kernels (https://github.com/Inferact/amd-kernels),
-# amd_kernels/<category>/<name>/<file>.py at <commit>:
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-```
-
-Then leave a comment on the tracking issue [#33](https://github.com/Inferact/amd-kernels/issues/33) with your
-project, the kernels you use and what you found: we use it to learn who depends on which kernel and to collect
-feedback. In a paper or a write-up, cite the repository ([CITATION.cff](CITATION.cff)):
+If your project calls, copies or adapts a kernel from here, or builds on an idea from one, please name this
+repository in your code and open a "Downstream use" issue here; your coding agent can do both from
+[AGENTS.md](AGENTS.md#using-these-kernels-in-another-project), which has the header format and the issue's fields.
+The tracking issue [#33](https://github.com/Inferact/amd-kernels/issues/33) lists the downstream projects: we use it
+to learn who depends on which kernel and to collect feedback. In a paper or a write-up, cite the repository
+([CITATION.cff](CITATION.cff)):
 
 ```bibtex
 @misc{amd-kernels,
