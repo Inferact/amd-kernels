@@ -116,4 +116,4 @@ to learn who depends on which kernel and to collect feedback. In a paper or a wr
 
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
