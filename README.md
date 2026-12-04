@@ -96,6 +96,33 @@ Writing rules for code and docs: [AGENTS.md](AGENTS.md).
   library follows, a PyTorch reference as the ground truth that tests compare against, standalone graph-replay
   benchmarks and a check for compiles while serving.
 
+## Citation
+
+If your project copies or adapts a kernel from here, or builds on an idea from one, please name this repository the
+way [AGENTS.md](AGENTS.md) asks us to name our own sources: a `# Portions adapted from` line with the file's path and
+commit, then this repository's SPDX lines, and one sentence in the module docstring on what came from here. A borrowed
+idea without copied code gets the sentence only.
+
+```python
+# Portions adapted from Inferact/amd-kernels (https://github.com/Inferact/amd-kernels),
+# amd_kernels/<category>/<name>/<file>.py at <commit>:
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+```
+
+Then leave a comment on the tracking issue [#33](https://github.com/Inferact/amd-kernels/issues/33) with your
+project, the kernels you use and what you found: we use it to learn who depends on which kernel and to collect
+feedback. In a paper or a write-up, cite the repository ([CITATION.cff](CITATION.cff)):
+
+```bibtex
+@misc{amd-kernels,
+  title        = {amd-kernels: {FlyDSL} kernels for {vLLM} day-0 model support on {AMD} {GPUs}},
+  author       = {{The amd-kernels contributors}},
+  howpublished = {\url{https://github.com/Inferact/amd-kernels}},
+  year         = {2026}
+}
+```
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).

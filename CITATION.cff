@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use or adapt these kernels, please cite this repository."
+title: "amd-kernels: FlyDSL kernels for vLLM day-0 model support on AMD GPUs"
+type: software
+authors:
+  - name: "The amd-kernels contributors"
+repository-code: "https://github.com/Inferact/amd-kernels"
+license: Apache-2.0
