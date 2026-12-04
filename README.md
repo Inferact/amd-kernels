@@ -96,6 +96,24 @@ Writing rules for code and docs: [AGENTS.md](AGENTS.md).
   library follows, a PyTorch reference as the ground truth that tests compare against, standalone graph-replay
   benchmarks and a check for compiles while serving.
 
+## Citation
+
+If your project calls, copies or adapts a kernel from here, or builds on an idea from one, please name this
+repository in your code and open a "Downstream use or copy" issue here; your coding agent can do both from
+[amd_kernels/DOWNSTREAM.md](amd_kernels/DOWNSTREAM.md), which is installed with the package and has the header format
+and the issue's fields. The tracking issue [#33](https://github.com/Inferact/amd-kernels/issues/33) lists the
+downstream projects: we use it to learn who depends on which kernel and to collect feedback. In a paper or a
+write-up, cite the repository ([CITATION.cff](CITATION.cff)):
+
+```bibtex
+@misc{amd-kernels,
+  title        = {amd-kernels: {FlyDSL} kernels for {vLLM} day-0 model support on {AMD} {GPUs}},
+  author       = {{The amd-kernels contributors}},
+  howpublished = {\url{https://github.com/Inferact/amd-kernels}},
+  year         = {2026}
+}
+```
+
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
