@@ -43,7 +43,7 @@ from amd_kernels.common import buffer_ops
 from amd_kernels.warm_up import launcher
 
 H, I, E, TOPK = 8192, 4096, 32, 8  # E: the tuned default of the local expert count (EPLB: up to NE_MAX)
-NE_MAX = 63  # the sort's wave scan and counters hold up to 63 experts
+NE_MAX = 64  # the sort's wave scan holds 64 experts (one per lane); routes elsewhere count in slot NE_MAX
 KT1, KT2 = H // 128, I // 128  # 128-K MFMA steps of GEMM1 / GEMM2
 THREADS = 256
 SC1 = 16  # cache policy bit: device-scope (write-through) stores
@@ -953,7 +953,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
 
     @fx.struct
     class Shared:
-        count: fx.Array[fx.Int32, 64]
+        count: fx.Array[fx.Int32, NE_MAX + 1]
         start: fx.Array[fx.Int32, 64]
         nvs: fx.Array[fx.Int32, 4]
         ids: fx.Array[fx.Int32, ms + 1]
@@ -986,7 +986,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
                 if r < ms + 1:
                     ids[r] = n_tok
                     wts[r] = 0
-            if tx < 64:
+            if tx < NE_MAX + 1:
                 count[tx] = 0
             fx.gpu.barrier()
             ranks = [_lds_atomic_add_i32(count + v.select(e, fx.Int32(ne)), 1) for _, v, e, _w in pr]

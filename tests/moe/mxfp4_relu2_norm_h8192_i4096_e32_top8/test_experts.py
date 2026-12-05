@@ -111,3 +111,20 @@ def test_expert_offset_takes_global_ids(experts, n):
     local = torch.where((glob >= 96) & (glob < 128), glob - 96, torch.full_like(glob, -1))
     want = check(experts, xc, xs, local, wt)
     assert torch.equal(mxfp4_experts(xc, xs, w, wt, glob, ns, EPS, expert_offset=96), want)
+
+
+@pytest.fixture(scope="module")
+def experts64():
+    require_gfx950()
+    raw = make_experts(seed=3, e=64)
+    return raw, ExpertWeights.from_row_major(*raw), make_norm_scale(seed=3, e=64)
+
+
+@pytest.mark.parametrize("dist", ["uniform", "local"])
+@pytest.mark.parametrize("n", [1, 16, 448, 1024])
+@torch.inference_mode()
+def test_sixty_four_local_experts(experts64, n, dist):
+    """TP4 + EP4: 64 of 256 experts per rank, the sort's full wave of counters."""
+    xc, xs = make_activation(n, seed=n + 64)
+    ids, wt = make_routes(n, dist, seed=n + 64, e=64)
+    check(experts64, xc, xs, ids, wt)
