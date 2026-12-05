@@ -1,6 +1,8 @@
 # Agent instructions
 
 Writing rules for code and docs in this repository. The kernel rules are in [README.md](README.md) ("Kernel rules").
+To add a kernel (a new shape for an existing op, or a new op), follow the
+[`add-kernel`](.agents/skills/add-kernel/SKILL.md) skill.
 
 - Minimize comments. Delete comments that restate the code; keep one only for a reason the code cannot show (a
   hardware hazard, a measured crossover, an ordering a caller relies on).
