@@ -936,6 +936,23 @@ def _quant_tile(row, X, XQ, XS, m):
 
 @functools.cache
 @launcher
+def compile_quant():
+    """One workgroup per bf16 row of ``X``: e4m3 codes ``XQ`` and row-major e8m0 ``XS`` (``_quant_tile``), for calls
+    above the sort launch's token tiers."""
+
+    @flyc.kernel(name="mxfp8_quant_rows_h8192", known_block_size=[THREADS, 1, 1])
+    def kernel(X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32):
+        _quant_tile(fx.Int32(fx.block_idx.x), X, XQ, XS, n_tok)
+
+    @flyc.jit
+    def launch_quant(X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, stream: fx.Stream):
+        kernel(X, XQ, XS, n_tok).launch(grid=(n_tok, 1, 1), block=(THREADS, 1, 1), stream=stream)
+    launch_quant.kernel_name = "mxfp8_quant_rows_h8192"
+    return launch_quant
+
+
+@functools.cache
+@launcher
 def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
     """Workgroup 0: histogram, padded-count scan and placement of at most ``max_tokens * 8`` pairs into blocks of
     ``block_m`` rows. Outputs: ``ids[row] = token | slot << 24`` (padding rows: token ``n_tokens``), ``w[row]``
