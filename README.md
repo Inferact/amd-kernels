@@ -7,8 +7,7 @@ and each file names the **AITER** file or PR it came from. We thank the **AITER*
 The kernels stay here only for day-0 model support. After upstream prs merged, vLLM calls **AITER** directly and the copy here is deleted. Today the
 library serves vLLM only, and its Python API follows what vLLM's model code needs, so it may change without notice: do
 not depend on it directly. Every kernel package and its entry points: [amd_kernels/README.md](amd_kernels/README.md).
-How callers use the op entries and how to add a kernel: [docs/op_entries.md](docs/op_entries.md)
-([中文](docs/op_entries.zh-CN.md)).
+How callers use the op entries and how to add a kernel: [docs/op_entries.md](docs/op_entries.md).
 
 ## Requirements
 

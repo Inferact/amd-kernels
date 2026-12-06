@@ -1,7 +1,5 @@
 # Op entries: how callers reach a kernel
 
-[中文版](op_entries.zh-CN.md)
-
 Callers (vLLM) never import a kernel package. They import an **op entry** from `amd_kernels.<category>`, ask it
 whether it serves a call, and either run it or keep their own path. This page explains that contract and walks
 through adding a kernel: a new shape for an existing op, or a new op.
