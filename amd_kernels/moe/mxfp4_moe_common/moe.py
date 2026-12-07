@@ -14,6 +14,7 @@ _NAMES = ("hidden", "intermediate", "experts", "top_k")
 _ROUTES = Routes("mxfp4_moe", {
     (6144, 768, 128, 4): "amd_kernels.moe.mxfp4_h6144_i768_e128_top4",
     (6144, 1536, 128, 4): "amd_kernels.moe.mxfp4_h6144_i1536_e128_top4",
+    (6144, 3072, 128, 4): "amd_kernels.moe.mxfp4_h6144_i3072_e128_top4",
 }, _NAMES)
 _WEIGHTS = Routes("mxfp4_moe_weights", _ROUTES.hosts, _NAMES)
 _OP = _ROUTES.op
