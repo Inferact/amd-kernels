@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Shared test inputs of the fused expert-parallel MoE: per-rank MXFP4 experts, MXFP8 / bf16 tokens, global routes."""
+"""Shared test inputs of the fused expert-parallel MoE: per-rank MXFP4 experts, an FP8 shared expert, MXFP8 / bf16
+tokens, global routes."""
 
 import torch
 from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8.reference import H, I, TOPK, quantize_mxfp8
@@ -16,6 +17,21 @@ def make_experts(seed: int, device, epr: int = 48):
 
     return (rnd(0, 256, (epr, 2 * I, H // 2)), rnd(118, 124, (epr, 2 * I, H // 32)), rnd(0, 256, (epr, H, I // 2)),
             rnd(118, 124, (epr, H, I // 32)))
+
+
+def make_fp8_shared(seed: int, device):
+    """A random FP8 shared expert as the checkpoint holds it: e4m3 ``w13 [4608, 5120]`` (gate rows, then up rows), ``w2
+    [5120, 2304]`` (no NaN codes) and e8m0 scales per 32 x 32 block ``[144, 160]``, ``[160, 72]``."""
+    g = torch.Generator(device=device).manual_seed(seed)
+
+    def codes(shape):
+        c = torch.randint(0, 255, shape, dtype=torch.uint8, device=device, generator=g)
+        return torch.where((c & 0x7F) == 0x7F, c ^ 1, c).view(torch.float8_e4m3fn)
+
+    def scales(shape):
+        return torch.randint(110, 116, shape, dtype=torch.uint8, device=device, generator=g)
+
+    return codes((2 * I, H)), scales((2 * I // 32, H // 32)), codes((H, I)), scales((H // 32, I // 32))
 
 
 def make_routes(n: int, world: int, kind: str, seed: int, device, epr: int = 48):

@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """``ExpertParallel`` on 8 GPUs: the fused dispatch / experts / combine of every rank's tokens equals ``reference.py``
 (cosine >= 0.99999 over the output, each row >= 0.9999) for uniform, skewed and all-to-rank-0 routing, MXFP8 and bf16
-rows, unequal and empty ranks, ids that are not routed, 48, 49, 56 and 63 experts per rank; two runs and a CUDA graph
-replay with new inputs are bitwise identical to the eager run; nothing compiles after the warm-up. Skipped with fewer
-than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
+rows, unequal and empty ranks, ids that are not routed, 48, 49, 56 and 63 experts per rank, an FP8 shared expert in
+the launch (and the routed experts alone above its token bound); two runs and a CUDA graph replay with new inputs are
+bitwise identical to the eager run; nothing compiles after the warm-up. Skipped with fewer than 8 GPUs
+(``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
 
 import torch
 import torch.distributed as dist
@@ -130,3 +131,75 @@ def test_ranks8_experts56():
 def test_ranks8_experts63():
     cases = [("uniform", [48, 0, 17, 130, 1, 64, 300, 5], True, True)]
     run_on_8_gpus(worker, 63, cases, [[24] * WORLD], timeout=1800)
+
+
+def shared_worker(rank, errors, epr, cases, graph_counts):
+    """The FP8 shared expert in the same launch (MXFP8 rows): ``ep_reference(shared=...)`` where
+    ``ExpertParallel.shares`` holds for the group's largest count, else the routed experts alone (``w.routed()``);
+    two runs and a graph replay bit for bit; nothing compiles after the warm-up."""
+    from flydsl.compiler.jit_function import MlirCompiler
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
+    shared = wl.make_fp8_shared(500 + rank, dev)
+    w = ExpertWeights.from_row_major(*raws[rank], shared=shared)
+    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, shared=True)
+    ep.warm_up(w)
+    orig = MlirCompiler.compile
+
+    def unexpected(*a, **kw):
+        raise AssertionError("compile after warm-up")
+
+    MlirCompiler.compile = unexpected
+    try:
+        for ci, (kind, counts) in enumerate(cases):
+            m = counts[rank]
+            ids, tw = wl.make_routes(max(m, 1), WORLD, kind, 31 * ci + rank, dev, epr)
+            _, codes, scales = wl.make_tokens(max(m, 1), 77 * ci + rank, dev)
+            ids, tw, codes, scales = ids[:m], tw[:m], codes[:m], scales[:m]
+            hint = max(counts)
+            sh = ep.shares(w, m, hint)
+            wc = w if sh else w.routed()
+            out = ep(codes, scales, wc, tw, ids, rows_hint=hint)
+            again = ep(codes, scales, wc, tw, ids, rows_hint=hint)
+            torch.cuda.synchronize()
+            tag = f"rank {rank} shared case {ci} {kind} counts {counts}"
+            if not torch.equal(out, again):
+                errors.append(f"{tag}: two runs differ")
+            k = min(m, CHECKED)
+            if k:
+                want = ref.ep_reference(codes[:k], scales[:k], raws, tw[:k], ids[:k], shared if sh else None)
+                cos, row = _cos(out[:k], want)
+                if not (cos >= 0.99999 and row >= 0.9999):
+                    errors.append(f"{tag}: cosine {cos:.7f}, worst row {row:.6f}")
+        m = graph_counts[rank]
+        sids, stw = wl.make_routes(max(m, 1), WORLD, "uniform", 9 + rank, dev, epr)
+        _, sc, ss = wl.make_tokens(max(m, 1), 5 + rank, dev)
+        sids, stw, sc, ss = sids[:m], stw[:m], sc[:m], ss[:m]
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            gout = ep(sc, ss, w, stw, sids)
+        for seed in (1, 2):
+            nids, ntw = wl.make_routes(max(m, 1), WORLD, "skew", seed * 10 + rank, dev, epr)
+            _, nc, ns = wl.make_tokens(max(m, 1), seed * 10 + rank, dev)
+            sids.copy_(nids[:m])
+            stw.copy_(ntw[:m])
+            sc.copy_(nc[:m])
+            ss.copy_(ns[:m])
+            g.replay()
+            torch.cuda.synchronize()
+            eager = ep(sc, ss, w, stw, sids)
+            torch.cuda.synchronize()
+            if not torch.equal(gout, eager):
+                errors.append(f"rank {rank}: shared graph replay {seed} differs from eager")
+    finally:
+        MlirCompiler.compile = orig
+
+
+def test_ranks8_shared_expert():
+    # the group's largest count as the hint: 16-row tiers (largest 8), 16- / 32-row (48), 64-row (up to 448), idle
+    # ranks, and a call above that (the routed experts alone on every rank)
+    cases = [("uniform", [1, 8, 2, 0, 5, 8, 3, 4]), ("skew", [16, 48, 9, 0, 33, 24, 48, 3]),
+             ("uniform", [5, 16, 48, 49, 0, 130, 300, 224]), ("skew", [96] * WORLD),
+             ("hot", [1, 0, 33, 64, 9, 0, 8, 192]), ("uniform", [600, 3, 64, 0, 200, 448, 17, 96])]
+    run_on_8_gpus(shared_worker, 49, cases, [24, 64, 0, 7, 200, 48, 160, 96], timeout=1800)
