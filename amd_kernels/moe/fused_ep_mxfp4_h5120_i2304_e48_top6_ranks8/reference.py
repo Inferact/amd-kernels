@@ -19,6 +19,12 @@ saturating) of ``act * 2^(127 - e8m0)``; ``slot = bf16(w_route * (q @ w2[e].T))`
 slots in slot order, fp32)``. The kernels accumulate in another order, so a bf16 slot or a code of ``act`` may differ
 near a rounding tie (4 % of the slots differ in one bf16 ulp): the tests bound the cosine over the output >= 0.99999
 (each row >= 0.9999) and check two runs, and a graph replay, bit for bit.
+
+Shared expert (``ep_reference(shared=...)``): FP8 e4m3 ``w13 [4608, 5120]`` (gate rows, then up rows), ``w2 [5120,
+2304]`` with e8m0 scales per 32 x 32 block (or per row and 32 K), as the checkpoint holds it, run on every token of the
+source rank with weight 1 (a routed scaling factor belongs in ``topk_weights`` only), same numerics as a routed slot;
+its bf16 slot is added after the routed slots, ``out[t] = bf16(sum of the 6 slots in slot order + the shared slot,
+fp32)``.
 """
 
 import torch
@@ -129,13 +135,28 @@ def unpack_rows(q: torch.Tensor, s: torch.Tensor, rows: int, k: int = I) -> tupl
     return c, s.view(rows, k // 32)
 
 
-def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids) -> torch.Tensor:
+def dequant_fp8_weight(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """e4m3 ``[N, K]`` (u8 view) with e8m0 scales per 32 x 32 block ``[N/32, K/32]`` or per row ``[N, K/32]`` -> f32."""
+    n, k = codes.shape
+    s = scales.view(torch.uint8)
+    if s.shape == (n // 32, k // 32):
+        s = s.repeat_interleave(32, dim=0)
+    return codes.view(torch.float8_e4m3fn).float() * torch.exp2(s.float() - 127.0).repeat_interleave(32, dim=1)
+
+
+def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, shared=None) -> torch.Tensor:
     """bf16 ``[M, 5120]`` of a source rank's ``M`` tokens: ``weights`` is one ``(w13, w13_scale, w2, w2_scale)`` tuple of
     checkpoint-layout tensors per rank (equal expert counts), ``topk_ids`` are global expert ids (an id outside [0, experts * len(weights)) is
-    not routed and contributes zero)."""
+    not routed and contributes zero). ``shared``: the source rank's FP8 shared expert ``(w13, w13_scale, w2,
+    w2_scale)`` (module docstring)."""
     slots = None
     for owner, w in enumerate(weights):
         local = topk_ids - owner * w[0].shape[0]
         part = experts_reference(x_codes, x_scales, *w, topk_weights, local, return_slots=True)
         slots = part if slots is None else slots + part
+    if shared is not None:
+        gu = dequant_mxfp8(x_codes, x_scales) @ dequant_fp8_weight(shared[0], shared[1]).t()
+        q = dequant_mxfp8(*quantize_mxfp8(clamp_silu_mul(gu[:, :I], gu[:, I:])))
+        y = (q @ dequant_fp8_weight(shared[2], shared[3]).t()).bfloat16()
+        slots = torch.cat([slots, y[:, None]], dim=1)
     return _ordered_sum(slots)
