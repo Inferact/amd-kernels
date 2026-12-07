@@ -22,6 +22,7 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
   (`renamed`, `previous_form`); they are not in `__all__`.
 
 [`tests/test_entry_convention.py`](../tests/test_entry_convention.py) checks the convention for every category.
+A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../docs/op_entries.md).
 
 ## GEMM
 
