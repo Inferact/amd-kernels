@@ -22,6 +22,7 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
   (`renamed`, `previous_form`); they are not in `__all__`.
 
 [`tests/test_entry_convention.py`](../tests/test_entry_convention.py) checks the convention for every category.
+A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../docs/op_entries.md).
 
 ## GEMM
 
@@ -115,6 +116,8 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
   RMSNorm and the route weights in the combine.
 - [`moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/README.md):
   one-launch expert-parallel MoE on eight ranks: dispatch, experts, combine.
+- [`moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8/README.md):
+  the same for the 128-expert top-3 draft layers: dispatch, experts, combine in one launch on eight ranks.
 - [`moe/router_sqrtsoftplus_top6_h5120_e384`](moe/router_sqrtsoftplus_top6_h5120_e384/README.md): router: gate GEMM
   and biased sqrt-softplus top-6 of 384 experts.
 - [`moe/router_sqrtsoftplus_top3_h5120_e128`](moe/router_sqrtsoftplus_top3_h5120_e128/README.md): router: gate GEMM
@@ -386,3 +389,7 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
 - [`compile_watch.py`](compile_watch.py): reports a compile after the warm-ups.
 - [`common/`](common/): buffer ops, launch helpers, the AITER GEMM's XCD swizzle, the HIP runtime binding, the
   eight-rank flag helpers (`rank8_signal.py`, `rank8_comm.py`) and the persistent-kernel building blocks (`mono/`).
+
+## Using these kernels in another project
+
+Calling, copying or adapting a kernel from here: [DOWNSTREAM.md](DOWNSTREAM.md).

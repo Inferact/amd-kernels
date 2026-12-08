@@ -129,7 +129,7 @@ def _mfma_fp8_16x16x128(a8, b8, acc4):
     """``v_mfma_f32_16x16x128_f8f6f4`` (e4m3 x e4m3, f32 accumulate) through the ROCDL scaled op with zero block
     scales (an intrinsic, so LLVM sees the MFMA -> VALU hazard). Lane L gets D[4 * (L // 16) + i][L % 16]."""
     zero = fx.as_ir_value(fx.Int32(0))
-    e4m3 = _mlir_ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
+    e4m3 = _mlir_ir.Attribute.parse("#rocdl.matrix_format<fp8_e4m3>")
     opsel0 = _mlir_ir.IntegerAttr.get(_mlir_ir.IntegerType.get_signless(32), 0)
     res = _rocdl_ops.mfma_scale_f32_16x16x128_f8f6f4(
         Vec.make_type(4, fx.Float32),

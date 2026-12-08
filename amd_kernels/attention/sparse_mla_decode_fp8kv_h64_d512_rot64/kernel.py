@@ -243,7 +243,7 @@ def _mfma16(a8, b8, acc4):
     """v_mfma_scale_f32_16x16x128_f8f6f4, e4m3 x e4m3, unit scales. Lane (i, q) holds A[i][32 q + e], B[32 q + e][i],
     e = 0..31 (8 dwords), and gets D[4 q + r][i]."""
     zero = fx.as_ir_value(fx.Int32(0))
-    e4m3 = _ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
+    e4m3 = _ir.Attribute.parse("#rocdl.matrix_format<fp8_e4m3>")
     sel = _ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0)
     return Vec(
         _rocdl_ods.mfma_scale_f32_16x16x128_f8f6f4(
@@ -258,7 +258,7 @@ def _mfma32(a8, b8, acc16):
     """v_mfma_scale_f32_32x32x64_f8f6f4: lane (i, h) holds A[i][32 h + e], B[32 h + e][i] (8 dwords) and gets
     D[8 (r // 4) + 4 h + r % 4][i] in register r."""
     zero = fx.as_ir_value(fx.Int32(0))
-    e4m3 = _ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
+    e4m3 = _ir.Attribute.parse("#rocdl.matrix_format<fp8_e4m3>")
     sel = _ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0)
     return Vec(
         _rocdl_ods.mfma_scale_f32_32x32x64_f8f6f4(
@@ -273,7 +273,7 @@ def _mfma32s(a8, b8, acc16, sc_b):
     """``_mfma32`` with the E8M0 scale of the B operand's K block: lane (j, h) gives the scale (low byte of ``sc_b``)
     of block h of column j; a block is bytes 16 h' .. 16 h' + 15 of the lanes' 32 operand bytes (both lane halves).
     A has unit scales."""
-    e4m3 = _ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
+    e4m3 = _ir.Attribute.parse("#rocdl.matrix_format<fp8_e4m3>")
     sel = _ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0)
     return Vec(
         _rocdl_ods.mfma_scale_f32_32x32x64_f8f6f4(
