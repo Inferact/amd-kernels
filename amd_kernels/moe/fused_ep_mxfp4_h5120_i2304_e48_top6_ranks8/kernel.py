@@ -75,7 +75,8 @@ RETIRE_GROUPS = 16
 PF_WIN = 2  # 8-wave tiers, arrival wait: K steps of weight prefetch loads in flight per wave
 PF_STEPS = 8  # K steps of the first GEMM1 tile the prefetch may read
 W_CM, WHOT_CM = 2, 0  # cache policy of a single-block / multi-block expert's weight loads (2: nt)
-WS_CM, WSHOT_CM = 2, 0  # cache policy of their weight-scale loads
+WS_CM, WSHOT_CM = 2, 0  # cache policy of their weight-scale loads (WS_CM from WS_NT_BM rows)
+WS_NT_BM = 64  # below, single-block experts load weight scales cached (16- / 32-row tiers: 2-4 % faster)
 ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every rank's rows
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
 ROW_SKIP = 128  # tiles of at least this many rows skip the MFMAs of their 16-row tiles without rows (no gain below)
@@ -638,9 +639,9 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
             if multi:
                 run(WHOT_CM, WSHOT_CM)
             else:
-                run(W_CM, WS_CM)
+                run(W_CM, WS_CM if bm >= WS_NT_BM else WSHOT_CM)
         else:
-            run(W_CM, WS_CM)
+            run(W_CM, WS_CM if bm >= WS_NT_BM else WSHOT_CM)
         _signal(ready + fx.Int64(mb) * READY_STRIDE)
 
     return tile, tn, lds
@@ -848,9 +849,9 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
             if multi:
                 run(WHOT_CM, WSHOT_CM)
             else:
-                run(W_CM, WS_CM)
+                run(W_CM, WS_CM if bm >= WS_NT_BM else WSHOT_CM)
         else:
-            run(W_CM, WS_CM)
+            run(W_CM, WS_CM if bm >= WS_NT_BM else WSHOT_CM)
 
     return tile, lds
 
