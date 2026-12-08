@@ -25,19 +25,20 @@ calls every layer (idle ranks with 0 rows); a call returns only after every rank
 
 ## Performance
 
-8 x MI355X, graph replay of 100 distinct inputs, us per call (max over ranks), median of 4 A B B A samples in one
-session (spread under 2 % except T 512-768 and single outliers); zipf = Zipf 1.2 expert popularity, hot = every route
-on rank 0.
+8 x MI355X, bf16 rows, graph replay of 32 distinct calls over 4 weight sets (3.6 GB per rank, read cold), us per
+call (max over ranks), median of 18 rounds from two same-process A/B batches with the arm order swapped; zipf = Zipf
+1.2 expert popularity, hot = every route on rank 0. Cells: the baseline (this package's kernel on amd-kernels
+main before these changes) / this kernel; outputs bit-identical.
 
 | T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 512 | 768 |
 |---|---|---|---|---|---|---|---|---|---|
-| uniform | 46.9 | 145.0 | 155.2 | 168.2 | 178.8 | 187.8 | 228.3 | 306.0 | 354.8 |
-| zipf | 41.7 | 104.4 | 135.1 | 169.1 | 227.9 | 279.6 | 425.8 | 570.2 | 768.7 |
-| hot | 109.9 | 154.6 | 206.7 | 239.5 | 410.2 | 570.9 | 1033.6 | 1246.5 | 1813.0 |
+| uniform | 46.9 / 47.3 | 144.8 / 147.7 | 157.2 / 161.0 | 169.1 / 168.7 | 180.3 / 178.8 | 190.1 / 188.0 | 233.8 / 224.6 | 326.5 / 265.8 | 382.7 / 327.8 |
+| zipf | 41.1 / 40.2 | 107.6 / 107.8 | 137.4 / 136.2 | 172.7 / 161.7 | 232.5 / 213.7 | 286.2 / 249.1 | 441.1 / 367.8 | 611.5 / 461.3 | 813.8 / 623.6 |
+| hot | 112.2 / 114.9 | 156.5 / 160.0 | 207.6 / 205.5 | 239.6 / 219.4 | 413.1 / 362.5 | 582.2 / 495.5 | 1049.1 / 912.6 | 1334.4 / 1131.8 | 1967.7 / 1680.3 |
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
-T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 44-62 % of HBM).
+T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 48-63 % of HBM).
 Overlapping dispatch / return with the weight stream (expert-group dispatch, GEMM2 mixed into GEMM1) did not pay off.
 
 ## Tests
@@ -49,4 +50,4 @@ AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8
 ```
 
 Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`; skipped with fewer, `AKR_OVERSUBSCRIBE=1` runs a
-plumbing check only); the test takes 37 s warm. `benchmark_timeline.py` prints the per-rank phase timeline.
+plumbing check only); the tests take 30 s warm. `benchmark_timeline.py` prints the per-rank phase timeline.
