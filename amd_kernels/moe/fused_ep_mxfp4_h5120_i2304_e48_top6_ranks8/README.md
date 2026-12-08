@@ -27,26 +27,18 @@ calls every layer (idle ranks with 0 rows); a call returns only after every rank
 
 8 x MI355X, graph replay of 100 distinct inputs, us per call (max over ranks), median of 4 A B B A samples in one
 session (spread under 2 % except T 512-768 and single outliers); zipf = Zipf 1.2 expert popularity, hot = every route
-on rank 0. Baselines: staged = AITER MegaMoE dispatch + experts + combine (as in CI); #7788 = AITER MegaMoEV2's fused
-routes (ROCm/aiter#7788, `mega_moe_small_m.py`).
+on rank 0.
 
 | T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 512 | 768 |
 |---|---|---|---|---|---|---|---|---|---|
-| fused uniform | 46.9 | 145.0 | 155.2 | 168.2 | 178.8 | 187.8 | 228.3 | 306.0 | 354.8 |
-| staged / #7788 | 88 / 47.3 | 316 / 162 | 209 / 166 | 229 / 169 | 232 / 182 | 345 / 221 | 385 / 266 | 453 / 356 | 566 / 560 |
-| fused zipf | 41.7 | 104.4 | 135.1 | 169.1 | 227.9 | 279.6 | 425.8 | 570.2 | 768.7 |
-| #7788 zipf | 44.2 | 114.4 | 150.2 | 204.5 | 283.8 | 334.7 | 492.5 | 624.5 | 932.5 |
-| fused hot | 109.9 | 154.6 | 206.7 | 239.5 | 410.2 | 570.9 | 1033.6 | 1246.5 | 1813.0 |
-| #7788 hot | 112.7 | 167.8 | 227.4 | 311.8 | 513.5 | 621.5 | 1131 | 1495 | 2200 |
-
-No loss at any T and routing (uniform T 1 / 64 / 128 tie, 1.01-1.02x). Unequal rows per rank (one full rank + 1/8
-elsewhere, ramp, 192 / 384 tokens): 1.10-1.22x.
+| uniform | 46.9 | 145.0 | 155.2 | 168.2 | 178.8 | 187.8 | 228.3 | 306.0 | 354.8 |
+| zipf | 41.7 | 104.4 | 135.1 | 169.1 | 227.9 | 279.6 | 425.8 | 570.2 | 768.7 |
+| hot | 109.9 | 154.6 | 206.7 | 239.5 | 410.2 | 570.9 | 1033.6 | 1246.5 | 1813.0 |
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
 T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 44-62 % of HBM).
-Overlapping dispatch / return with the weight stream (expert-group dispatch, weight prefetch, GEMM2 mixed into GEMM1)
-did not pay off.
+Overlapping dispatch / return with the weight stream (expert-group dispatch, GEMM2 mixed into GEMM1) did not pay off.
 
 ## Tests
 
