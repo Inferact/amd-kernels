@@ -23,5 +23,6 @@ The entry adds only the dispatch in front of the package's call; the package's R
 
 ```bash
 HIP_VISIBLE_DEVICES= python3 -m pytest tests/test_entry_convention.py tests/test_op_entries.py -q   # host only
+python3 -m pytest tests/norm/ergo_boundary_common -q                                               # 8 GPUs (8 and 4 ranks)
 python3 -m pytest tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8 -q                         # 8 GPUs
 ```
