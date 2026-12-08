@@ -4,7 +4,7 @@
 
 One expert-parallel rank's routed experts of a 256-expert top-8 MoE whose experts are gate-only ReLU² and whose every
 expert output gets an RMSNorm with that expert's scale before the weighted top-k sum (Amazon Ergo): 32 local experts
-(the count is the weights' first dimension, up to 63), hidden 8192, intermediate 4096, FlyDSL only. Weights MXFP4
+(the count is the weights' first dimension, up to 64), hidden 8192, intermediate 4096, FlyDSL only. Weights MXFP4
 (e2m1 + e8m0 per 32 K) in the layouts of AITER's `shuffle_weight_a16w4` / `shuffle_scale_a16w4` with `gate_up=False`
 (the MXFP4 MoE weights a serving stack already shuffled for AITER serve as they are); activations MXFP8 (e4m3 + e8m0 per 32) or bf16 (quantized in the
 routing launch). Per route: GEMM1 on the scaled FP4 x FP8 MFMA (fp32), `relu(g)^2` in fp32, requantized to MXFP8 in

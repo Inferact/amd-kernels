@@ -96,3 +96,71 @@ def test_bf16_input_and_unrouted_tokens(experts):
     expected = ref.experts_reference(xc, xs, *raw, wt, ids, ns, EPS)
     assert cosine(got, expected) >= COS_MIN
     assert (got[::5] == 0).all()
+
+
+@pytest.mark.parametrize("n", [1, 9, 256, 1024])
+@torch.inference_mode()
+def test_expert_offset_takes_global_ids(experts, n):
+    """Global ids of rank 3 (experts 96..127 of 256) with ``expert_offset=96`` equal the local ids bit for bit, other
+    ranks' experts included."""
+    _, w, ns = experts
+    xc, xs = make_activation(n, seed=n + 7)
+    g = torch.Generator(device="cuda").manual_seed(n)
+    glob = torch.rand((n, 256), device="cuda", generator=g).topk(8, dim=1).indices.int()
+    wt = torch.rand((n, 8), device="cuda", generator=g) * 2
+    local = torch.where((glob >= 96) & (glob < 128), glob - 96, torch.full_like(glob, -1))
+    want = check(experts, xc, xs, local, wt)
+    assert torch.equal(mxfp4_experts(xc, xs, w, wt, glob, ns, EPS, expert_offset=96), want)
+
+
+@pytest.fixture(scope="module")
+def experts64():
+    require_gfx950()
+    raw = make_experts(seed=3, e=64)
+    return raw, ExpertWeights.from_row_major(*raw), make_norm_scale(seed=3, e=64)
+
+
+@pytest.mark.parametrize("dist", ["uniform", "local"])
+@pytest.mark.parametrize("n", [1, 16, 448, 1024])
+@torch.inference_mode()
+def test_sixty_four_local_experts(experts64, n, dist):
+    """TP4 + EP4: 64 of 256 experts per rank, the sort's full wave of counters."""
+    xc, xs = make_activation(n, seed=n + 64)
+    ids, wt = make_routes(n, dist, seed=n + 64, e=64)
+    check(experts64, xc, xs, ids, wt)
+
+
+@pytest.mark.parametrize("dist", ["uniform", "skew"])
+@pytest.mark.parametrize("n", [1025, 2048, 4096])
+@torch.inference_mode()
+def test_prefill_size_calls(experts, n, dist):
+    """Above ``MAX_TOKENS`` (separate launches, device-side sort): against the reference, with bf16 rows quantized by
+    the kernel equal to MXFP8 rows passed in, and the router's global ids with ``expert_offset``."""
+    raw, w, ns = experts
+    g = torch.Generator(device="cuda").manual_seed(n)
+    x = torch.randn((n, 8192), device="cuda", generator=g).bfloat16()
+    xc, xs = ref.quantize_mxfp8(x)
+    ids, wt = make_routes(n, dist, seed=n)
+    got = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS)
+    expected = ref.experts_reference(xc, xs, *raw, wt, ids, ns, EPS)
+    live = expected.double().norm(dim=1) > 0
+    assert torch.isfinite(got.float()).all() and (got[~live] == 0).all()
+    assert cosine(got, expected) >= COS_MIN
+    # the per-row floor of the 1,024-token tests, one decade lower: thousands of rows reach further into the tail
+    row = torch.nn.functional.cosine_similarity(got.double(), expected.double(), dim=1)
+    assert row[live].min() >= 0.9998
+    assert torch.equal(mxfp4_experts(x, None, w, wt, ids, ns, EPS), got)
+    glob = torch.where(ids >= 0, ids + 96, torch.full_like(ids, 7))  # rank 3's experts, others on rank 0
+    assert torch.equal(mxfp4_experts(xc, xs, w, wt, glob, ns, EPS, expert_offset=96), got)
+
+
+@torch.inference_mode()
+def test_prefill_path_equals_fused_launch(experts):
+    """The separate launches of prefill-size calls give the fused launch's bits at 1,024 tokens."""
+    _, w, ns = experts
+    n = 1024
+    xc, xs = make_activation(n, seed=11)
+    ids, wt = make_routes(n, "skew", seed=11)
+    out = torch.empty((n, 8192), dtype=torch.bfloat16, device="cuda")
+    host._experts_large(xc, xs, w, wt, ids, ns, EPS, out, 0)
+    assert torch.equal(out, mxfp4_experts(xc, xs, w, wt, ids, ns, EPS))

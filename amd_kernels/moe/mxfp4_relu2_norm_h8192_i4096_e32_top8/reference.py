@@ -5,7 +5,7 @@
 Operands. Activations MXFP8: e4m3 codes ``[M, 8192]`` with one e8m0 byte per 32 columns (row-major ``[M, 256]``).
 Weights MXFP4: e2m1 codes packed two per byte along K (low nibble first) with one e8m0 per 32 K; checkpoint layouts
 ``w1 [E, 4096, 4096]`` (gate-only), ``w1_scale [E, 4096, 256]``, ``w2 [E, 8192, 2048]``, ``w2_scale [E, 8192, 128]``,
-E = 32 local experts by default (EPLB: up to 63; E is the first dimension of the weights). Per-expert output norm
+E = 32 local experts by default (EPLB or EP4: up to 64; E is the first dimension of the weights). Per-expert output norm
 scales ``norm_scale [E, 8192]`` fp32. The kernels read the weights in the layouts of AITER's ``shuffle_weight_a16w4`` /
 ``shuffle_scale_a16w4`` with ``gate_up=False`` (``w1_layout`` and ``w2_layout`` here are the weight permutations).
 

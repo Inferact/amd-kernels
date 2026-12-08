@@ -1,6 +1,8 @@
 # Agent instructions
 
 Writing rules for code and docs in this repository. The kernel rules are in [README.md](README.md) ("Kernel rules").
+To add a kernel (a new shape for an existing op, or a new op), follow the
+[`add-kernel`](.agents/skills/add-kernel/SKILL.md) skill.
 
 - Minimize comments. Delete comments that restate the code; keep one only for a reason the code cannot show (a
   hardware hazard, a measured crossover, an ordering a caller relies on).
@@ -41,3 +43,9 @@ Writing rules for code and docs in this repository. The kernel rules are in [REA
   replay, M -> us, vs the baseline), tests (the commands). Signatures and the shape -> kernel dispatch live in the
   code; a design fact the code cannot show (a hand-off protocol, a hazard, why a tile) goes into the module docstring
   of the kernel file it describes. A new result replaces its table.
+
+## Using these kernels in another project
+
+An agent that works in another repository and calls, copies or adapts a kernel from here follows
+[amd_kernels/DOWNSTREAM.md](amd_kernels/DOWNSTREAM.md), which is installed with the package: what the license
+requires of a copy, and how to tell us about it.

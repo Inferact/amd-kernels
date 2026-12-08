@@ -43,7 +43,7 @@ from amd_kernels.common import buffer_ops
 from amd_kernels.warm_up import launcher
 
 H, I, E, TOPK = 8192, 4096, 32, 8  # E: the tuned default of the local expert count (EPLB: up to NE_MAX)
-NE_MAX = 63  # the sort's wave scan and counters hold up to 63 experts
+NE_MAX = 64  # the sort's wave scan holds 64 experts (one per lane); routes elsewhere count in slot NE_MAX
 KT1, KT2 = H // 128, I // 128  # 128-K MFMA steps of GEMM1 / GEMM2
 THREADS = 256
 SC1 = 16  # cache policy bit: device-scope (write-through) stores
@@ -61,35 +61,28 @@ def _raw(x):
     return x.ir_value() if hasattr(x, "ir_value") else x
 
 
+_ALU_CROSSES = 0x406  # sched_barrier mask: VALU, SALU, transcendental may cross (VMEM, LDS, MFMA keep source order)
+
+
 def _mfma(a, b, acc, sa, sb, byte, *, w_first):
-    """Scaled 16x16x128 MFMA into AGPRs, FP4 weights x FP8 activations. ``w_first``: the weights are operand A
-    (GEMM1, output ``[weight column, row]``); ``byte`` picks the weight scale's byte (op_sel)."""
-    ty = T.vec(4, T.f32)
-    if w_first:
-        fmt, ob = "cbsz:4 blgp:0", f"op_sel:[{byte % 2},0,0] op_sel_hi:[{byte // 2},0,0]"
-    else:
-        fmt, ob = "cbsz:0 blgp:4", f"op_sel:[0,{byte % 2},0] op_sel_hi:[0,{byte // 2},0]"
-    # s_nop: LLVM inserts no wait states before an inline-asm MFMA (a register an MFMA reads right after a VALU or
-    # accumulator-copy write returned stale data without it)
-    src_c = "$0" if acc is not None else "0"
-    asm = f"s_nop 1\nv_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {src_c}, $3, $4 {ob} {fmt}"
-    ops = [_raw(a), _raw(b), _raw(sa), _raw(sb)]
-    cons = "=a,v,v,v,v"
-    if acc is not None:
-        ops.append(_raw(acc))
-        cons += ",0"
-    return llvm.inline_asm(ty, ops, asm, cons, has_side_effects=True)
+    """Scaled 16x16x128 MFMA, FP4 weights x FP8 activations. ``w_first``: the weights are operand A
+    (output ``[weight column, row]``); ``byte`` picks the weight scale's byte (op_sel)."""
+    c = Vec.filled(4, 0.0, fx.Float32) if acc is None else acc
+    cbsz, blgp = (4, 0) if w_first else (0, 4)
+    op_a, op_b = (byte, 0) if w_first else (0, byte)
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    r = fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+        T.vec(4, T.f32),
+        [_raw(a), _raw(b), _raw(c), cbsz, blgp, op_a, _raw(sa), op_b, _raw(sb)],
+    )
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    return r
 
 
 def _hold(xs):
-    """Keep the required inline-MFMA latency before any accumulator reads."""
-    if len(xs) == 1:  # one output cannot be an LLVM inline-asm struct
-        return [llvm.inline_asm(T.vec(4, T.f32), [_raw(xs[0])], "s_nop 7\ns_nop 7\ns_nop 7", "=a,0",
-                                has_side_effects=True)]
-    ty = ir.Type.parse("!llvm.struct<(" + ", ".join(["vector<4xf32>"] * len(xs)) + ")>")
-    cons = ",".join(["=a"] * len(xs) + [str(i) for i in range(len(xs))])
-    v = llvm.inline_asm(ty, [_raw(x) for x in xs], "s_nop 7\ns_nop 7\ns_nop 7", cons, has_side_effects=True)
-    return [llvm.extractvalue(T.vec(4, T.f32), v, [i]) for i in range(len(xs))]
+    """Scheduling fence between the last MFMA and the epilogue that reads the accumulators."""
+    fx.rocdl.sched_barrier(0)
+    return list(xs)
 
 
 def _lds_ptr(base, off):
@@ -386,7 +379,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
                                 if const_expr(k + nbuf < kt):
                                     issue(k + nbuf)
                             for j in range_constexpr(ni):
-                                if pcs and n_mfma % gap == 0:  # the next step's loads, spread over the MFMAs
+                                if len(pcs) > 0 and n_mfma % gap == 0:  # the next step's loads, spread over the MFMAs
                                     pcs.pop(0)()
                                 n_mfma += 1
                                 acc[mi][j] = _mfma(bb[j], cur, acc[mi][j], sb[j], sa[mi], (k % 2) * 2 + j % 2,
@@ -662,7 +655,8 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
 
 @functools.cache
 def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
-    """The combine body ``tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg)`` of the workgroup that
+    """The combine body ``tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg, e_off)`` of the
+    workgroup that
     owns tokens ``tok0``, ``tok0 + step``, ... (``per_wg`` of them; ``base``: ``threads // 64 * 8`` floats of LDS):
     bf16 slots ``[m, 8, 8192]`` -> ``[m, 8192]``. Slot ``s`` of local expert ``e = TID[t, s]`` becomes
     ``bf16(y * rstd * SCALE[e])`` with ``rstd = rsq(mean(y^2) + eps)`` over its row (a fixed reduction tree),
@@ -684,7 +678,7 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
         return out
 
     @flyc.jit
-    def tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg):
+    def tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg, e_off):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         if tok0 < m:
@@ -700,7 +694,7 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
                 tc = ok_t.select(token, tok0)
                 row, er, wr = [], [], []
                 for s in range_constexpr(TOPK):
-                    e_s = fx.Int32(TID[tc * TOPK + s])
+                    e_s = fx.Int32(TID[tc * TOPK + s]) - e_off
                     ok_s = (e_s >= 0) & (e_s < ne) & ok_t
                     row.append(ok_s)
                     er.append(ok_s.select(e_s, fx.Int32(0)))
@@ -832,7 +826,7 @@ def compile_combine(*, ne=E, threads=THREADS):
                eps_bits: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tile(fx.Int32(fx.ptrtoint(smem.raw.ptr)), fx.Int32(fx.block_idx.x), TID, TW, SCALE, SLOTS, OUT, m,
-             eps_bits.bitcast(fx.Float32), fx.Int64(0), fx.Int32(0), fx.Int32(0))
+             eps_bits.bitcast(fx.Float32), fx.Int64(0), fx.Int32(0), fx.Int32(0), fx.Int32(0))
 
     @flyc.jit
     def launch_combine(TID: fx.Tensor, TW: fx.Tensor, SCALE: fx.Tensor, SLOTS: fx.Tensor, OUT: fx.Tensor,
@@ -868,7 +862,7 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
     def kernel(A: fx.Tensor, AS: fx.Tensor, W13: fx.Tensor, WS13: fx.Tensor, Q: fx.Tensor, S: fx.Tensor,
                W2: fx.Tensor, WS2: fx.Tensor, SLOTS: fx.Tensor, OUT: fx.Tensor, TID: fx.Tensor, TW: fx.Tensor,
                SCALE: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor, READY: fx.Tensor,
-               m: fx.Int32, rows: fx.Int32, nmb: fx.Int32, eps_bits: fx.Int32):
+               m: fx.Int32, rows: fx.Int32, nmb: fx.Int32, eps_bits: fx.Int32, e_off: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         base = fx.Int32(fx.ptrtoint(smem.raw.ptr))
         bid = fx.Int32(fx.block_idx.x)
@@ -885,16 +879,16 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
             else:
                 if const_expr(not rows_out):
                     cm(base, bid - n1 - n2, TID, TW, SCALE, SLOTS, OUT, m, eps_bits.bitcast(fx.Float32), done,
-                       fx.Int32(NV[0]) // bm, (m < COMBINE_WGS).select(m, fx.Int32(COMBINE_WGS)))
+                       fx.Int32(NV[0]) // bm, (m < COMBINE_WGS).select(m, fx.Int32(COMBINE_WGS)), e_off)
 
     @flyc.jit
     def launch_experts(A: fx.Tensor, AS: fx.Tensor, W13: fx.Tensor, WS13: fx.Tensor, Q: fx.Tensor, S: fx.Tensor,
                        W2: fx.Tensor, WS2: fx.Tensor, SLOTS: fx.Tensor, OUT: fx.Tensor, TID: fx.Tensor, TW: fx.Tensor,
                        SCALE: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
                        READY: fx.Tensor, m: fx.Int32, rows: fx.Int32, nmb: fx.Int32, eps_bits: fx.Int32,
-                       stream: fx.Stream):
+                       e_off: fx.Int32, stream: fx.Stream):
         kernel(A, AS, W13, WS13, Q, S, W2, WS2, SLOTS, OUT, TID, TW, SCALE, IDS, WT, EIDS, NV, READY, m, rows, nmb,
-               eps_bits).launch(
+               eps_bits, e_off).launch(
             grid=(nmb * (c1 + c2) + (0 if rows_out else COMBINE_WGS), 1, 1), block=(threads, 1, 1), stream=stream)
     launch_experts.kernel_name = name
     return launch_experts
@@ -935,6 +929,23 @@ def _quant_tile(row, X, XQ, XS, m):
 
 @functools.cache
 @launcher
+def compile_quant():
+    """One workgroup per bf16 row of ``X``: e4m3 codes ``XQ`` and row-major e8m0 ``XS`` (``_quant_tile``), for calls
+    above the sort launch's token tiers."""
+
+    @flyc.kernel(name="mxfp8_quant_rows_h8192", known_block_size=[THREADS, 1, 1])
+    def kernel(X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32):
+        _quant_tile(fx.Int32(fx.block_idx.x), X, XQ, XS, n_tok)
+
+    @flyc.jit
+    def launch_quant(X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, stream: fx.Stream):
+        kernel(X, XQ, XS, n_tok).launch(grid=(n_tok, 1, 1), block=(THREADS, 1, 1), stream=stream)
+    launch_quant.kernel_name = "mxfp8_quant_rows_h8192"
+    return launch_quant
+
+
+@functools.cache
+@launcher
 def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
     """Workgroup 0: histogram, padded-count scan and placement of at most ``max_tokens * 8`` pairs into blocks of
     ``block_m`` rows. Outputs: ``ids[row] = token | slot << 24`` (padding rows: token ``n_tokens``), ``w[row]``
@@ -952,7 +963,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
 
     @fx.struct
     class Shared:
-        count: fx.Array[fx.Int32, 64]
+        count: fx.Array[fx.Int32, NE_MAX + 1]
         start: fx.Array[fx.Int32, 64]
         nvs: fx.Array[fx.Int32, 4]
         ids: fx.Array[fx.Int32, ms + 1]
@@ -961,7 +972,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(TID: fx.Tensor, TW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
-               X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32):
+               X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, e_off: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tx = fx.thread_idx.x
         bid = fx.Int32(fx.block_idx.x)
@@ -977,7 +988,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
             for k in range_constexpr(ppt):
                 p = tx + k * THREADS
                 pc = (p < n_pairs).select(p, n_pairs - 1)
-                e_p = fx.Int32(TID[pc])
+                e_p = fx.Int32(TID[pc]) - e_off
                 valid = (p < n_pairs) & (e_p >= 0) & (e_p < ne)  # an id outside [0, ne) is not routed here
                 pr.append((p, valid, e_p, fx.Float32(TW[pc])))
             for j in range_constexpr((ms + 1 + THREADS - 1) // THREADS):
@@ -985,7 +996,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
                 if r < ms + 1:
                     ids[r] = n_tok
                     wts[r] = 0
-            if tx < 64:
+            if tx < NE_MAX + 1:
                 count[tx] = 0
             fx.gpu.barrier()
             ranks = [_lds_atomic_add_i32(count + v.select(e, fx.Int32(ne)), 1) for _, v, e, _w in pr]
@@ -1020,8 +1031,8 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
 
     @flyc.jit
     def launch_sort(TID: fx.Tensor, TW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
-                    X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, stream: fx.Stream):
-        kernel(TID, TW, IDS, WT, EIDS, NV, X, XQ, XS, n_tok).launch(
+                    X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, e_off: fx.Int32, stream: fx.Stream):
+        kernel(TID, TW, IDS, WT, EIDS, NV, X, XQ, XS, n_tok, e_off).launch(
             grid=((1 + n_tok) if quant else 1, 1, 1), block=(THREADS, 1, 1), stream=stream)
     launch_sort.kernel_name = name
     return launch_sort
