@@ -73,7 +73,7 @@ def worker(rank, errors, m, shared, rounds):
             b.record()
             b.synchronize()
             ts[k].append(a.elapsed_time(b) * 1e3 / (10 * n))
-    every = [None] * 8
+    every = [None] * dist.get_world_size()
     dist.all_gather_object(every, ts)
     if rank == 0:
         vals = [[max(v[k][r] for v in every) for r in range(rounds)] for k in range(len(graphs))]
@@ -90,8 +90,9 @@ if __name__ == "__main__":
     p.add_argument("--rows", nargs="+", type=int, default=[1, 9, 18, 36, 72, 144, 288, 576, 1024])
     p.add_argument("--shared", action="store_true")
     p.add_argument("--rounds", type=int, default=5)
+    p.add_argument("--ranks", type=int, default=8, choices=(4, 8))
     a = p.parse_args()
-    from tests.multi_gpu8 import run_on_8_gpus
+    from tests.multi_gpu import run_on_gpus
 
     for m in a.rows:
-        run_on_8_gpus(worker, m, a.shared, a.rounds)
+        run_on_gpus(worker, m, a.shared, a.rounds, world=a.ranks)
