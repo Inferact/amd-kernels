@@ -28,5 +28,6 @@ call; no new measurement. The package's README holds its kernel times.
 
 ```bash
 HIP_VISIBLE_DEVICES= python3 -m pytest tests/test_entry_convention.py tests/test_op_entries.py -q   # host only
+python3 -m pytest tests/moe/relu2_norm_experts_common -q
 python3 -m pytest tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8 -q
 ```
