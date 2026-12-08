@@ -92,22 +92,23 @@ def fp8_shared_layout(w13, w13_scale, w2, w2_scale) -> tuple[torch.Tensor, ...]:
 
 @dataclass
 class ExpertWeights:
-    """One layer's local experts (48, or ``epr`` <= 63 with redundant experts) in the kernel layouts (a pure
-    permutation of the checkpoint bytes); ``shared``: followed by the layer's FP8 shared expert
-    (``fp8_shared_layout``)."""
+    """One layer's local experts (48, or ``epr`` <= 63 with redundant experts, <= 62 with the shared expert) in the
+    kernel layouts (a pure permutation of the checkpoint bytes); ``shared_expert``: followed by the layer's FP8 shared
+    expert (``fp8_shared_layout``)."""
 
     w13: torch.Tensor
     w13_scale: torch.Tensor
     w2: torch.Tensor
     w2_scale: torch.Tensor
-    shared: bool = False
+    shared_expert: bool = False
 
     @classmethod
-    def from_row_major(cls, w13, w13_scale, w2, w2_scale, shared=None) -> "ExpertWeights":
+    def from_row_major(cls, w13, w13_scale, w2, w2_scale, shared_expert=None) -> "ExpertWeights":
         """From the checkpoint layouts of ``reference`` (uint8 views of the packed FP4 and e8m0 tensors); once, before
-        graph capture. Same bytes as AITER's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4``. ``shared``: the
-        layer's FP8 shared expert ``(w13, w13_scale, w2, w2_scale)`` as ``fp8_shared_layout`` takes it, which calls of
-        an ``ExpertParallel(shared=True)`` add to every token where ``ExpertParallel.shares`` holds."""
+        graph capture. Same bytes as AITER's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4``. ``shared_expert``:
+        the layer's FP8 shared expert ``(w13, w13_scale, w2, w2_scale)`` as ``fp8_shared_layout`` takes it, which calls
+        of an ``ExpertParallel(shared_expert=True)`` add to every token where ``ExpertParallel.shares`` holds (new
+        tensors: the load holds a transient copy of the local experts, ``with_shared_expert``)."""
         from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
         n = w13.shape[0]
@@ -119,18 +120,19 @@ class ExpertWeights:
             shuffle_weight_a16w4(w2.view(u8), 16, False).view(u8).contiguous(),
             shuffle_scale_a16w4(w2_scale.view(u8).reshape(-1, I // 32), n, False).view(u8).contiguous(),
         )
-        return w if shared is None else w.with_shared(*shared)
+        return w if shared_expert is None else w.with_shared_expert(*shared_expert)
 
-    def with_shared(self, w13, w13_scale, w2, w2_scale) -> "ExpertWeights":
-        """These local experts followed by the FP8 shared expert (``fp8_shared_layout``'s inputs), in new tensors."""
-        assert not self.shared
+    def with_shared_expert(self, w13, w13_scale, w2, w2_scale) -> "ExpertWeights":
+        """These local experts followed by the FP8 shared expert (``fp8_shared_layout``'s inputs) in new tensors (a copy
+        of the local experts; ``self`` can be freed after)."""
+        assert not self.shared_expert and self.w13.numel() <= (NE_MAX - 1) * 2 * I * (H // 2)
         parts = (self.w13, self.w13_scale, self.w2, self.w2_scale)
         extra = fp8_shared_layout(w13, w13_scale, w2, w2_scale)
         return ExpertWeights(*(torch.cat([t.view(-1), x]) for t, x in zip(parts, extra)), True)
 
     def routed(self) -> "ExpertWeights":
         """Views of the local experts alone (a call that does not run the shared expert)."""
-        if not self.shared:
+        if not self.shared_expert:
             return self
         n = self.w13_scale.numel() // (2 * I * (H // 32)) - 1
         sizes = (2 * I * (H // 2), 2 * I * (H // 32), H * (I // 2), H * (I // 32))
@@ -187,14 +189,17 @@ def _exchange(obj, rank: int, world: int, group) -> list:
 class ExpertParallel:
     """One rank's pool, control words and scratch (a collective: every rank of the group creates it, before graph
     capture). One per process serves every layer; two calls must not run concurrently on one device. Rank ``r`` owns
-    the global experts ``48 r`` .. ``48 r + 47``. ``shared``: calls may also run the layer's shared expert (weights
-    with ``ExpertWeights.shared``)."""
+    the global experts ``48 r`` .. ``48 r + 47``. ``shared_expert``: calls may also run the layer's shared expert
+    (weights with ``ExpertWeights.shared_expert``, at most ``NE_MAX - 1`` local experts); the pool then holds one more
+    inbox row per token in every call and takes MXFP8 rows only."""
 
-    def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E, shared: bool = False):
-        assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared)
+    def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
+                 shared_expert: bool = False):
+        assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
-        self.shared = shared
-        self.layout = pool_layout(world, epr, shared)
+        self.shared_expert = shared_expert
+        self.nslot = TOPK + int(shared_expert)
+        self.layout = pool_layout(world, epr, self.nslot)
         ptr, handle = _alloc_pool(self.layout["total"], device)
         ctl_ptr, ctl_handle = ops.allocate_shared_buffer_and_handle(CTL_BYTES)
         with torch.cuda.device(device):
@@ -206,7 +211,7 @@ class ExpertParallel:
         self.pool_addrs = pools + [0] * (8 - world)
         self.ctl_addrs = ctls + [0] * (8 - world)
         self.loc = torch.zeros(24576, dtype=torch.int32, device=device)
-        rows, counters = scratch_sizes(world, epr, shared)
+        rows, counters = scratch_sizes(world, epr, shared_expert)
         self.ready = torch.zeros(counters * READY_STRIDE // 4, dtype=torch.int32, device=device)
         self.q = torch.empty(rows * I, dtype=torch.uint8, device=device)
         self.s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=device)
@@ -217,9 +222,8 @@ class ExpertParallel:
     def shares(self, w: ExpertWeights, m: int, rows_hint=None) -> bool:
         """Whether a call on ``m`` tokens runs ``w``'s shared expert: in the tiers of at most ``SHARED_MAX_BM`` rows
         (``SHARED_TOKENS`` sized tokens); else the caller runs the shared expert itself and calls with ``w.routed()``.
-        Every rank must decide alike (the inbox row it waits for depends on it): with ``rows_hint`` the group's
-        largest ``m`` they do."""
-        return w.shared and config_for(sized_tokens(m, rows_hint))[0] <= SHARED_MAX_BM
+        The ranks may decide differently (every call keeps the pool's inbox rows)."""
+        return w.shared_expert and config_for(sized_tokens(m, rows_hint))[0] <= SHARED_MAX_BM
 
     def warm_up(self, w: ExpertWeights) -> None:
         """A collective before graph capture: runs every variant (token-count tier x MXFP8 / bf16 rows; with a shared
@@ -232,7 +236,7 @@ class ExpertParallel:
         for m in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
-            if not w.shared:
+            if not self.shared_expert:
                 self(torch.zeros((m, H), dtype=torch.bfloat16, device=dev), None, w, tw, ids)
             self(torch.zeros((m, H), dtype=torch.float8_e4m3fn, device=dev),
                  torch.zeros((m, H // 32), dtype=torch.uint8, device=dev), w if self.shares(w, m) else w.routed(), tw,
@@ -246,24 +250,30 @@ class ExpertParallel:
         ``topk_ids`` ``[m, 6]`` int32 physical expert ids, rank-major (an id outside [0, epr * world) is not routed),
         ``topk_weights`` FP32. Every rank calls it once per layer, idle ranks with ``m`` = 0 included. ``rows_hint``: a
         token count the tiles are sized for at least (a rank receives about ``6 x`` the mean count over the ranks).
-        ``w.shared`` (``shared=True``, MXFP8 ``x``, where ``shares`` holds): the output also holds the shared expert of
-        every token."""
+        ``w.shared_expert`` (``shared_expert=True``, MXFP8 ``x``, where ``shares`` holds): the output also holds the
+        shared expert of every token."""
         m = x.shape[0]
         assert 0 <= m <= MAX_TOKENS and x.shape[1] == H
+        quant_in = x.dtype == torch.bfloat16
+        if quant_in and self.shared_expert:
+            raise ValueError("a shared-expert pool takes MXFP8 rows only; use a pool without the shared expert for "
+                             "bf16 input")
         dev = x.device
         bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = config_for(sized_tokens(m, rows_hint))
-        quant_in = x.dtype == torch.bfloat16
         if out is None:
             out = torch.empty((max(m, 1), H), dtype=torch.bfloat16, device=dev)
         tid = topk_ids.contiguous().int().view(-1)
         tw = topk_weights.contiguous().float().view(-1)
         xs = x_scales.view(torch.uint8).view(-1) if x_scales is not None else tid
-        assert w.w13.numel() == (self.epr + 2 * int(w.shared)) * 2 * I * (H // 2), (w.w13.shape, self.epr)
-        assert not w.shared or (self.shared and not quant_in), "a shared expert needs shared=True and MXFP8 rows"
-        assert not w.shared or bm <= SHARED_MAX_BM, "the shared expert runs up to SHARED_TOKENS sized tokens (shares)"
-        sh = {"shared": True} if w.shared else {}
+        sh = w.shared_expert
+        assert w.w13.numel() == (self.epr + 2 * int(sh)) * 2 * I * (H // 2), (w.w13.shape, self.epr)
+        assert not sh or self.shared_expert, "a shared expert needs ExpertParallel(shared_expert=True)"
+        assert not sh or bm <= SHARED_MAX_BM, "the shared expert runs up to SHARED_TOKENS sized tokens (shares)"
+        kwargs = {"nslot": self.nslot} if self.shared_expert else {}
+        if sh:
+            kwargs["shared_expert"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
-                           tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **sh)
+                           tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w13.view(-1),
                       w.w13_scale.view(-1), self.q, self.s, w.w2.view(-1), w.w2_scale.view(-1), out, self.loc,
                       self.ready, self.rank, m, self._rows, *self.pool_addrs, *self.ctl_addrs,
