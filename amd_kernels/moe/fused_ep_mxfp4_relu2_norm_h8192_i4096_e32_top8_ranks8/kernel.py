@@ -95,35 +95,28 @@ def _raw(x):
     return x.ir_value() if hasattr(x, "ir_value") else x
 
 
+_ALU_CROSSES = 0x406  # sched_barrier mask: VALU, SALU, transcendental may cross (VMEM, LDS, MFMA keep source order)
+
+
 def _mfma(a, b, acc, sa, sb, byte, *, w_first):
-    """Scaled 16x16x128 MFMA into AGPRs, FP4 weights x FP8 activations. ``w_first``: the weights are operand A
-    (GEMM1, output ``[weight column, row]``); ``byte`` picks the weight scale's byte (op_sel)."""
-    ty = T.vec(4, T.f32)
-    if w_first:
-        fmt, ob = "cbsz:4 blgp:0", f"op_sel:[{byte % 2},0,0] op_sel_hi:[{byte // 2},0,0]"
-    else:
-        fmt, ob = "cbsz:0 blgp:4", f"op_sel:[0,{byte % 2},0] op_sel_hi:[0,{byte // 2},0]"
-    # s_nop: LLVM inserts no wait states before an inline-asm MFMA (a register an MFMA reads right after a VALU or
-    # accumulator-copy write returned stale data without it)
-    src_c = "$0" if acc is not None else "0"
-    asm = f"s_nop 1\nv_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {src_c}, $3, $4 {ob} {fmt}"
-    ops = [_raw(a), _raw(b), _raw(sa), _raw(sb)]
-    cons = "=a,v,v,v,v"
-    if acc is not None:
-        ops.append(_raw(acc))
-        cons += ",0"
-    return llvm.inline_asm(ty, ops, asm, cons, has_side_effects=True)
+    """Scaled 16x16x128 MFMA, FP4 weights x FP8 activations. ``w_first``: the weights are operand A
+    (output ``[weight column, row]``); ``byte`` picks the weight scale's byte (op_sel)."""
+    c = Vec.filled(4, 0.0, fx.Float32) if acc is None else acc
+    cbsz, blgp = (4, 0) if w_first else (0, 4)
+    op_a, op_b = (byte, 0) if w_first else (0, byte)
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    r = fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+        T.vec(4, T.f32),
+        [_raw(a), _raw(b), _raw(c), cbsz, blgp, op_a, _raw(sa), op_b, _raw(sb)],
+    )
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    return r
 
 
 def _hold(xs):
-    """Keep the required inline-MFMA latency before any accumulator reads."""
-    if len(xs) == 1:  # one output cannot be an LLVM inline-asm struct
-        return [llvm.inline_asm(T.vec(4, T.f32), [_raw(xs[0])], "s_nop 7\ns_nop 7\ns_nop 7", "=a,0",
-                                has_side_effects=True)]
-    ty = ir.Type.parse("!llvm.struct<(" + ", ".join(["vector<4xf32>"] * len(xs)) + ")>")
-    cons = ",".join(["=a"] * len(xs) + [str(i) for i in range(len(xs))])
-    v = llvm.inline_asm(ty, [_raw(x) for x in xs], "s_nop 7\ns_nop 7\ns_nop 7", cons, has_side_effects=True)
-    return [llvm.extractvalue(T.vec(4, T.f32), v, [i]) for i in range(len(xs))]
+    """Scheduling fence between the last MFMA and the epilogue that reads the accumulators."""
+    fx.rocdl.sched_barrier(0)
+    return list(xs)
 
 
 def _lds_ptr(base, off):
@@ -452,7 +445,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                             if const_expr(k + nbuf < kt):
                                 issue(k + nbuf)
                         for j in range_constexpr(ni):
-                            if pcs and n_mfma % gap == 0:  # the next step's loads, spread over the MFMAs
+                            if len(pcs) > 0 and n_mfma % gap == 0:  # the next step's loads, spread over the MFMAs
                                 pcs.pop(0)()
                             n_mfma += 1
                             acc[mi][j] = _mfma(bb[j], cur, acc[mi][j], sb[j], sa[mi], (k % 2) * 2 + j % 2,
