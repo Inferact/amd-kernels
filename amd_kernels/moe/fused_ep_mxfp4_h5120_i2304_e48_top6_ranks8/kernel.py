@@ -218,8 +218,9 @@ _NNAN = None
 
 
 def _fminmax(a, b, hi):
-    """min (max if ``hi``) of two f32 values: ``select(a < b, a, b)`` for every input but a signaling NaN, as one
-    v_min / v_max (no NaN quieting of the inputs)."""
+    """min (max if ``hi``) of two f32 values as one v_min / v_max (minnum / maxnum, nnan: no NaN quieting). Equal to
+    ``select(a < b, a, b)`` for non-NaN inputs; NaN inputs (only from non-finite activations or weights) are outside the
+    contract."""
     global _NNAN
     if _NNAN is None:
         _NNAN = ir.Attribute.parse("#arith.fastmath<nnan>")
@@ -967,6 +968,17 @@ def _store32_sys(addr, value):
                      syncscope=fx.rocdl.SyncScope.OneAs)
 
 
+# The plan region of LDS (PLAN_BYTES after the tile bodies' LDS), byte offsets:
+#   0-255      per plan expert: its row count
+#   256-511    per plan expert: the inclusive end of its blocks
+#   512        the next work item (before the arrival wait: the first pop)
+#   516        1 in the last workgroup to retire
+#   520        1 in the dispatch workgroup that stores the arrival flags
+#   528        ARRV
+#   768-1023   NEXP (per-XCD queues)
+#   1024-1279  PLAN_IDS (dispatch only)
+#   1280-1535  ACKED (dispatch only)
+#   1284       TAIL_LIM (64-row tier): in ACKED's space, written after the dispatch phase's last barrier
 PLAN_IDS = 1024  # byte offset of the dispatch's route ids in the plan region of LDS
 PLAN_BYTES = 2048
 ACKED = 1280  # byte offset in the plan region of LDS: per (token, route) the dispatch waves that saw its rows acked
@@ -1319,13 +1331,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         def q_addr(y):
             return loc + (LOC_QH + 16 * y) * 4
 
-        def next_item(q, popped, cur=-1):
+        def next_item(q, popped, cur=None, recheck=False):
             """Thread 0: item ``q`` of the own XCD's queue (``q << 3 | xcd``), else one of the other queue with the most
-            items left, else -1."""
+            items left, else -1. ``recheck`` (64-row tier): claim ``q`` again when the current item ``cur``
+            was one of the own queue's last."""
             res = fx.Int32(-1)
             if tx == 0:
                 if xm:
-                    if const_expr(late_pop and not isinstance(cur, int)):
+                    if const_expr(recheck):
                         # the current item was one of the own queue's last: its early claim went to a scratch word
                         if (cur >= 0) & (cur >= _plan_u(plan, TAIL_LIM)):
                             q = _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
@@ -1437,7 +1450,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 else:
                     tg2 = tg2 + (t_b - t_a)
             if const_expr(xs):
-                nxt = next_item(nxt, True, item if late_pop else -1)
+                nxt = next_item(nxt, True, cur=item, recheck=late_pop)
             if tx == 0:
                 llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
