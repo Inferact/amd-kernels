@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Gate-only ReLU² MXFP4 routed experts with each expert's output RMSNorm before the top-k sum (Amazon Ergo): one
-rank's experts, routed by (hidden, per-rank intermediate, top_k) (``_ROUTES``)."""
+rank's experts, routed by (hidden, per-rank intermediate, top_k) (``_ROUTES``), and the fused expert-parallel MoE
+(dispatch, both GEMMs and the normalizing combine in one launch per rank), routed by (ranks, hidden, intermediate,
+top_k) (``_FUSED_EP``)."""
 
 import torch
 
@@ -12,7 +14,13 @@ _ROUTES = Routes(
     {(8192, 4096, 8): "amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8"},
     ("hidden", "inter", "top_k"),
 )
+_FUSED_EP = Routes(
+    "relu2_norm_expert_parallel",
+    {(r, 8192, 4096, 8): "amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8" for r in (2, 4, 8)},
+    ("ranks", "hidden", "inter", "top_k"),
+)
 _OP = _ROUTES.op
+_EP_OP = _FUSED_EP.op
 
 
 def relu2_norm_experts_shapes() -> frozenset:
@@ -84,3 +92,42 @@ def relu2_norm_experts(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, 
     if key is None:
         raise ValueError(f"{_OP}: weights {type(w).__name__} not built by relu2_norm_expert_weights")
     return _ROUTES.package(key).mxfp4_experts(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, **kwargs)
+
+
+def relu2_norm_expert_parallel_shapes() -> frozenset:
+    """(world, hidden, per-expert intermediate, top_k) keys."""
+    return _FUSED_EP.shapes()
+
+
+def relu2_norm_expert_parallel_blocker(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
+                                       experts_per_rank: int = 32, max_tokens: int = 1024) -> str | None:  # fmt: skip
+    """None when the fused EP MoE serves this layer on one node for up to ``max_tokens`` rows per rank. A collective:
+    decide it the same on every rank (from the global maximum of tokens per rank)."""
+    key = (world, hidden, inter, top_k)
+    reason = _FUSED_EP.blocker(key)
+    if reason is not None:
+        return reason
+    host = _FUSED_EP.package(key).host
+    return first(
+        None if 1 <= experts_per_rank <= host.NE_MAX else f"{_EP_OP}: {experts_per_rank} experts per rank outside "
+        f"1..{host.NE_MAX}",
+        None if max_tokens <= host.MAX_TOKENS else f"{_EP_OP}: {max_tokens} tokens per rank above {host.MAX_TOKENS}",
+    )
+
+
+def relu2_norm_expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
+                               experts_per_rank: int = 32, max_tokens: int = 1024):  # fmt: skip
+    """One rank's fused EP MoE (IPC pool, control words, scratch): a collective, created on every rank before graph
+    capture, one per process for every layer. ``ep(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out=None,
+    rows_hint=None, fp8_return=False)`` runs a layer (``w`` from ``relu2_norm_expert_weights``); ``ep.warm_up(w)``
+    compiles every token tier (a collective)."""
+    key = (world, hidden, inter, top_k)
+    return _FUSED_EP.package(key).ExpertParallel(rank, world, group, device, epr=experts_per_rank)
+
+
+def prepare_relu2_norm_expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
+                                       experts_per_rank: int = 32, max_tokens: int = 1024):  # fmt: skip
+    """``relu2_norm_expert_parallel``'s object, or the reason the fused EP MoE does not serve this layer."""
+    kw = dict(hidden=hidden, inter=inter, top_k=top_k, experts_per_rank=experts_per_rank, max_tokens=max_tokens)
+    return prepare(relu2_norm_expert_parallel_blocker(rank, world, group, device, **kw),
+                   lambda: relu2_norm_expert_parallel(rank, world, group, device, **kw))
