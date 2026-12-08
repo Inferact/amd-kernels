@@ -14,7 +14,7 @@ from amd_kernels.common import hip_runtime as ops
 
 from . import kernel as K
 from .ipc import _f32_bits, _run_compiled, exchange
-from .kernel import BUF_BYTES, H, MAX_ROWS, WORLD
+from .kernel import BUF_BYTES, H, MAX_ROWS, WORLDS
 
 NAME = "norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8"
 
@@ -55,20 +55,21 @@ def _inputs(mode, n, comm, partial, residual, post_weight, branch_coef, residual
 @warm_up.entry(NAME, mode=_mode, sizes=_sizes, inputs=_inputs)
 def allreduce_residual_norm(comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps,
                             shared=None, shared_scale=None, residual_out=None, next_input=None):
-    """Reduce ``partial`` (and ``shared``) over the eight ranks and run the Ergo sublayer boundary (reference.py).
+    """Reduce ``partial`` (and ``shared``) over the ranks and run the Ergo sublayer boundary (reference.py).
     Returns (residual_out fp32, next_input bf16), into ``residual_out`` / ``next_input`` when given."""
     return comm._launch(partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared,
                         shared_scale, residual_out, next_input)
 
 
 class ErgoBoundaryComm:
-    """One communicator per stream, created collectively on eight ranks (``dist`` group with a CPU backend).
+    """One communicator per stream, created collectively on four or eight ranks (``dist`` group with a CPU backend).
     Every call runs on the current stream, in the same order on every rank, with the same row count (1 .. 1024).
     Nothing is registered for graph capture; 128 MiB of mailboxes per rank."""
 
     def __init__(self, rank, group, device):
-        if dist.get_world_size(group) != WORLD:
-            raise ValueError("eight ranks required")
+        self.world = dist.get_world_size(group)
+        if self.world not in WORLDS:
+            raise ValueError(f"{WORLDS} ranks supported")
         device = torch.device(device)
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
@@ -76,8 +77,8 @@ class ErgoBoundaryComm:
             raise ValueError("select this rank device before creating the communicator")
         self.rank, self.group, self.device = rank, group, device
         ptr, handle = ops.allocate_shared_buffer_and_handle(BUF_BYTES)
-        peers = exchange(handle, rank, group)
-        self.bufs = [ptr if r == rank else ops.open_mem_handle(peers[r]) for r in range(WORLD)]
+        peers = exchange(handle, rank, group, self.world)
+        self.bufs = [ptr if r == rank else ops.open_mem_handle(peers[r]) for r in range(self.world)]
         torch.as_tensor(_DevicePointer(ptr, BUF_BYTES), device=device).fill_(255)
         self.buf_table = torch.tensor(self.bufs, dtype=torch.int64, device=device)
         self.counts = torch.zeros(MAX_ROWS, dtype=torch.int32, device=device)
@@ -112,7 +113,7 @@ class ErgoBoundaryComm:
                 and next_input.dtype == torch.bfloat16 and next_input.is_contiguous()):
             raise ValueError("residual_out fp32 and next_input bf16, contiguous [rows, 8192]")
         _run_compiled(
-            K.compile_allreduce_ergo_residual_rmsnorm(shared is not None), m, self.rank, x.data_ptr(),
+            K.compile_allreduce_ergo_residual_rmsnorm(shared is not None, self.world), m, self.rank, x.data_ptr(),
             shared.data_ptr() if shared is not None else 0, self.buf_table.data_ptr(), self.counts.data_ptr(),
             residual.data_ptr(), residual_out.data_ptr(), post_weight.data_ptr(), branch_coef.data_ptr(),
             residual_coef.data_ptr(), next_weight.data_ptr(), shared_scale.data_ptr() if shared is not None else 0,

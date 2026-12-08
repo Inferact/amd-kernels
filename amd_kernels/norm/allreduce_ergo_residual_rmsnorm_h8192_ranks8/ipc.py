@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Handle exchange between the eight ranks and the launch of a compiled launcher.
+"""Handle exchange between the ranks and the launch of a compiled launcher.
 
 Adapted from norm/allreduce_attnres_rmsnorm_h7168_ranks8/ipc.py of this repository.
 """
@@ -8,7 +8,6 @@ import struct
 
 import torch.distributed as dist
 
-from .norm_math import WORLD
 
 
 def _run_compiled(exe, *args):
@@ -26,9 +25,9 @@ def _f32_bits(v: float) -> int:
     return struct.unpack("<i", struct.pack("<f", v))[0]
 
 
-def exchange(obj, rank: int, group) -> list:
+def exchange(obj, rank: int, group, world: int) -> list:
     """Every rank's ``obj`` (broadcasts on the CPU group: all_gather_object fails on gloo under inference mode)."""
-    out = [[None] for _ in range(WORLD)]
+    out = [[None] for _ in range(world)]
     out[rank][0] = obj
     ranks = sorted(dist.get_process_group_ranks(group=group))
     for i, r in enumerate(ranks):

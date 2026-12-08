@@ -15,11 +15,11 @@ def rand(shape, seed, dev, scale=1.0, dtype=torch.bfloat16):
     return (torch.randn(shape, generator=g) * scale).to(dev, dtype)
 
 
-def make(m, seed, dev):
+def make(m, seed, dev, world=WORLD):
     """(branch partials, shared partials, residual, post_weight, branch_coef, residual_coef, next_weight,
     shared_scale)."""
-    parts = [rand((m, H), seed * 100 + r, dev, 0.7) for r in range(WORLD)]
-    shared = [rand((m, H), seed * 100 + 10 + r, dev, 0.4) for r in range(WORLD)]
+    parts = [rand((m, H), seed * 100 + r, dev, 0.7) for r in range(world)]
+    shared = [rand((m, H), seed * 100 + 10 + r, dev, 0.4) for r in range(world)]
     residual = rand((m, H), seed * 100 + 20, dev, 3.0, torch.float32)
     f32 = torch.float32
     post_w = 1.0 + rand((H,), seed * 100 + 21, dev, 0.2, f32)

@@ -23,7 +23,7 @@ from flydsl.expr.typing import T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
 
 from .norm_math import (
-    H, PRELOAD_HINTS, SYS, WORLD, compiler_barrier, lds_load16, lds_store16, load_ptrs, pk_bf16, rsq, sel8, vstore,
+    H, PRELOAD_HINTS, SYS, WORLD, compiler_barrier, lds_load16, lds_store16, load_ptrs, pk_bf16, rsq, sel, vstore,
     wave_sum_lane63,
 )
 
@@ -31,14 +31,13 @@ NC = H // 16  # compute threads: thread t owns the 16 B packs of columns 8t and 
 NW = NC // 64
 PACKS = 2
 POS = H // 8  # 16 B packs of a row
-SLICE_T = POS // WORLD  # packs of one rank's slice
-SLICE_B = H * 2 // WORLD
 ROW_B = H * 2
 MAX_INPUTS = 2
-SLOT_B = MAX_INPUTS * SLICE_B  # one (row, source) mailbox slot: the slices of both inputs
 MAX_ROWS = 1024
-MAILBOX_SET = MAX_ROWS * WORLD * SLOT_B  # one phase, one parity: [row][source rank][input][slice]
-BUF_BYTES = 4 * MAILBOX_SET
+# One phase and parity of mailboxes holds [row][source rank][input][slice]: H * 2 * MAX_INPUTS bytes a row whatever
+# the rank count.
+BUF_BYTES = 4 * MAX_ROWS * ROW_B * MAX_INPUTS
+WORLDS = (4, 8)
 EMPTY = -1
 PROBES = 7  # probe packets per peer slice
 NORMS = 3  # shared, branch, residual
@@ -82,16 +81,23 @@ def _sendable(v):
 
 @functools.cache
 @launcher
-def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
-    """``shared``: a second input (the shared expert's partial) is reduced and normalized into the branch."""
+def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD):
+    """``shared``: a second input (the shared expert's partial) is reduced and normalized into the branch.
+    ``world``: the rank count (4 or 8)."""
+    assert world in WORLDS
     nin = 2 if shared else 1
-    name = "allreduce_ergo_residual_rmsnorm_h8192_ranks8" + ("_shared" if shared else "")
+    name = f"allreduce_ergo_residual_rmsnorm_h8192_ranks{world}" + ("_shared" if shared else "")
     block = NC + 64
+    slice_t = POS // world  # packs of one rank's slice
+    slice_b = H * 2 // world
+    slot_b = MAX_INPUTS * slice_b  # one (row, source) mailbox slot: the slices of both inputs
+    own_n = slice_t // 64  # packs of this rank's slice a lane of the exchange wave reduces
+    pack_step = NC // slice_t  # slices between a compute thread's two packs
 
     @fx.struct
     class Shared:
         part: fx.Array[fx.Float32, NORMS * 8, 16]
-        own: fx.Array[fx.Int32, nin * SLICE_T * 4, 16]
+        own: fx.Array[fx.Int32, nin * slice_t * 4, 16]
 
     @flyc.kernel(name=name, known_block_size=[block, 1, 1])
     def kernel(
@@ -123,17 +129,17 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
         def at(addr, nbytes):
             return buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=nbytes)
 
-        bs = load_ptrs(arg_bufs)
+        bs = load_ptrs(arg_bufs, world)
         cr = at(arg_cnt, MAX_ROWS * 4)
         e = fx.Int32(buffer_ops.buffer_load(cr, row, vec_width=1, dtype=fx.Int32, is_scalar=True))
         par = e & 1
-        mine = sel8(i32_me, bs)
+        mine = sel(i32_me, bs)
         rs_mine = at(mine, BUF_BYTES)
         inputs = [arg_x, arg_s][:nin]
 
         def slot32(phase, src, inp):
             """Byte offset of the (row, src, input) slice in a mailbox set of ``phase`` (0, 1)."""
-            return (((phase * 2 + par) * MAX_ROWS + row) * WORLD + src) * SLOT_B + inp * SLICE_B
+            return (((phase * 2 + par) * MAX_ROWS + row) * world + src) * slot_b + inp * slice_b
 
         def mbox_load(off_bytes, ok):
             return pack(rs_mine, off_bytes // 4, ok, SYS)
@@ -154,8 +160,8 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
                 big = Vec.from_elements([fx.Int32(v[k]) for v in news for k in range(4)], fx.Int32)
             return [Vec.from_elements([fx.Int32(big[4 * i + k]) for k in range(4)], fx.Int32) for i in range(n)]
 
-        sl = tx // SLICE_T  # compute thread: slice of its pack 0 (pack 1 lies in slice sl + 4)
-        idx = tx - sl * SLICE_T
+        sl = tx // slice_t  # compute thread: slice of its pack 0 (pack 1 lies in slice sl + pack_step)
+        idx = tx - sl * slice_t
 
         def block_sum(value, slot):
             """Sum over the row of the per-thread ``value``: wave sums in LDS, added in wave order (one barrier)."""
@@ -174,37 +180,37 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
             """The ninth wave: phase 1 in, reduce this rank's slices, phase 2 out, own slices into LDS."""
             cl = tx - NC
             fx.rocdl.s_setprio(3)
-            own_idx = [cl, cl + 64]
+            own_idx = [cl + 64 * j for j in range(own_n)]
             mine_parts = []
             for i in range_constexpr(nin):
                 xrow = at(inputs[i] + fx.Int64(row) * ROW_B, ROW_B)
-                mine_parts.append([pack(xrow, (i32_me * SLICE_T + own_idx[j]) * 4) for j in range_constexpr(2)])
-            pr_ok = cl < (WORLD - 1) * PROBES
+                mine_parts.append([pack(xrow, (i32_me * slice_t + own_idx[j]) * 4) for j in range_constexpr(own_n)])
+            pr_ok = cl < (world - 1) * PROBES
             sp = cl // PROBES
             pr_rank = sp + (sp >= i32_me).select(fx.Int32(1), fx.Int32(0))
-            pr_addr = slot32(0, pr_rank, 0) + ((cl - sp * PROBES + 1) * (SLICE_T // PROBES) - 1) * 16
+            pr_addr = slot32(0, pr_rank, 0) + ((cl - sp * PROBES + 1) * (slice_t // PROBES) - 1) * 16
             probe = mbox_load(pr_addr, pr_ok)
             while pr_ok & _empty(probe):
                 compiler_barrier()
                 probe = mbox_load(pr_addr, pr_ok)
             for i in range_constexpr(nin):  # one input at a time: the template's register footprint
-                flat = [(s, j) for j in range(2) for s in range(WORLD)]
+                flat = [(s, j) for j in range(own_n) for s in range(world)]
                 addrs = [slot32(0, s, i) + own_idx[j] * 16 for s, j in flat]
                 oks = [i32_me != s for s, j in flat]
                 got = poll_all(addrs, oks, [mbox_load(a, ok) for a, ok in zip(addrs, oks)])
-                for j in range_constexpr(2):
-                    srcs = [(i32_me == r_).select(mine_parts[i][j], got[flat.index((r_, j))]) for r_ in range(WORLD)]
+                for j in range_constexpr(own_n):
+                    srcs = [(i32_me == r_).select(mine_parts[i][j], got[flat.index((r_, j))]) for r_ in range(world)]
                     lo = (srcs[0] << 16).bitcast(fx.Float32)
                     hi = (srcs[0] & -65536).bitcast(fx.Float32)
-                    for r_ in range_constexpr(1, WORLD):
+                    for r_ in range_constexpr(1, world):
                         lo = lo + (srcs[r_] << 16).bitcast(fx.Float32)
                         hi = hi + (srcs[r_] & -65536).bitcast(fx.Float32)
                     red = Vec.from_elements([pk_bf16(lo[k], hi[k]) for k in range_constexpr(4)], fx.Int32)
                     send = _sendable(red)
-                    for d in range_constexpr(WORLD):
+                    for d in range_constexpr(world):
                         if i32_me != d:
                             vstore(bs[d] + fx.Int64(slot32(1, i32_me, i) + own_idx[j] * 16), send)
-                    lds_store16(l_own + (i * SLICE_T + own_idx[j]) * 16, red)
+                    lds_store16(l_own + (i * slice_t + own_idx[j]) * 16, red)
                 for q in range_constexpr(len(flat)):
                     mbox_store(addrs[q], empty, oks[q])
             fx.rocdl.s_waitcnt(lgkmcnt=0)
@@ -219,9 +225,9 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
                 xrow = at(inputs[i] + fx.Int64(row) * ROW_B, ROW_B)
                 xp.append([pack(xrow, off[p]) for p in range_constexpr(PACKS)])
                 for p in range_constexpr(PACKS):
-                    k = sl + 4 * p
+                    k = sl + pack_step * p
                     if k != i32_me:
-                        vstore(sel8(k, bs) + fx.Int64(slot32(0, i32_me, i) + idx * 16), _sendable(xp[i][p]))
+                        vstore(sel(k, bs) + fx.Int64(slot32(0, i32_me, i) + idx * 16), _sendable(xp[i][p]))
             # weights and the residual while the packets travel (fp32: two 16 B loads per pack)
             wr = [at(a, H * 4) for a in (arg_pw, arg_bc, arg_rc, arg_nw)]
             rrow = at(arg_res + fx.Int64(row) * (H * 4), H * 4)
@@ -236,7 +242,7 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
             if const_expr(shared):
                 ssr = at(arg_ss, H * 4)
                 sscale = [f32x8(ssr, p) for p in range_constexpr(PACKS)]
-            ks = [sl + 4 * p for p in range(PACKS)]
+            ks = [sl + pack_step * p for p in range(PACKS)]
             recv = []
             for i in range_constexpr(nin):
                 addrs = [slot32(1, k, i) + idx * 16 for k in ks]
@@ -248,7 +254,7 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
             fx.gpu.barrier()  # the reduced own slices are in LDS
             u = []
             for i in range_constexpr(nin):
-                own_d = lds_load16(l_own + (i * SLICE_T + idx) * 16)
+                own_d = lds_load16(l_own + (i * slice_t + idx) * 16)
                 u.append([_unpack8(Vec.from_elements([(ks[p] == i32_me).select(fx.Int32(own_d[k]),
                                                                                fx.Int32(recv[i][p][k]))
                                                       for k in range_constexpr(4)], fx.Int32))

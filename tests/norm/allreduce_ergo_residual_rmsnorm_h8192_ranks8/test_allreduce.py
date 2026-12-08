@@ -10,6 +10,7 @@ from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.reference imp
     reduce_reference,
 )
 
+from tests.multi_gpu import run_on_gpus
 from tests.multi_gpu8 import run_on_8_gpus
 from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import EPS, SERVED_ROWS, make
 
@@ -41,7 +42,7 @@ def worker(rank, errors):
     c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
     for m in SERVED_ROWS:
         for with_shared in (False, True):
-            parts, shared, residual, pw, bc, rc, nw, ss = make(m, m * 2 + with_shared, dev)
+            parts, shared, residual, pw, bc, rc, nw, ss = make(m, m * 2 + with_shared, dev, dist.get_world_size())
 
             def call(x, sh):
                 return c.allreduce_residual_norm(x, residual, pw, bc, rc, nw, EPS, sh if with_shared else None,
@@ -74,6 +75,10 @@ def worker(rank, errors):
 
 def test_allreduce_contract():
     run_on_8_gpus(worker, timeout=900)
+
+
+def test_allreduce_contract_ranks4():
+    run_on_gpus(worker, world=4, timeout=900)
 
 
 def worker_skew(rank, errors):

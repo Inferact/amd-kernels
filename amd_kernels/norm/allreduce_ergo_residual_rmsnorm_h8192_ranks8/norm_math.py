@@ -60,19 +60,19 @@ def exp2(x):
     return fx.Float32(_rocdl_ops.exp2(T.f32, as_ir_value(x)))
 
 
-def sel8(p, a):
-    """a[p] for a runtime p in [0, 8) over a list of eight values."""
-    out = a[7]
-    for i in range(6, -1, -1):
+def sel(p, a):
+    """a[p] for a runtime p in [0, len(a))."""
+    out = a[-1]
+    for i in range(len(a) - 2, -1, -1):
         out = (p == i).select(a[i], out)
     return out
 
 
-def load_ptrs(addr):
-    """The 8 int64 at ``addr`` (scalar loads)."""
-    tr = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=WORLD * 8)
+def load_ptrs(addr, world=WORLD):
+    """The ``world`` int64 at ``addr`` (scalar loads)."""
+    tr = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=world * 8)
     out = []
-    for h in range_constexpr(4):
+    for h in range_constexpr(world // 2):
         v = Vec(buffer_ops.buffer_load(tr, h * 4, vec_width=4, is_scalar=True))
         for i in range_constexpr(2):
             lo = fx.Int64(fx.Int32(v[2 * i])) & fx.Int64(0xFFFFFFFF)
