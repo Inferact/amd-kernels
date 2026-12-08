@@ -7,7 +7,7 @@ keep the raw weights' shapes, so no check can tell them apart: pass ``dense_mlp_
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 OP = "bf16_dense_mlp"
 _DIMS = ("hidden", "inter")
@@ -115,7 +115,3 @@ def bf16_dense_mlp_blocker(ws, x_packed: torch.Tensor, gate_up: torch.Tensor, do
                             or not out.is_contiguous() or out.device != dev):
         return f"{OP}: out must be contiguous bf16 [{rows}, {hidden}] on down's device"
     return None
-
-
-dense_mlp_workspace_unsupported_reason = renamed(dense_mlp_workspace_blocker, "dense_mlp_workspace_unsupported_reason")
-bf16_dense_mlp_unsupported_reason = renamed(bf16_dense_mlp_blocker, "bf16_dense_mlp_unsupported_reason")

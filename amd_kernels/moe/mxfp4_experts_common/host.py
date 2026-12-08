@@ -6,7 +6,7 @@ hidden, intermediate, top_k) (``_FUSED_EP``)."""
 
 import torch
 
-from amd_kernels.routes import Routes, arity, first, prepare, previous_form
+from amd_kernels.routes import Routes, first, prepare
 
 _ROUTES = Routes(
     "mxfp4_experts",
@@ -55,7 +55,6 @@ def _weights_key(w):
     return _ROUTES.owner(type(w))
 
 
-@previous_form(_experts_static)
 def mxfp4_experts_blocker(x, x_scales, w, topk_weights, topk_ids, **kwargs) -> str | None:
     """None when a package serves this call of one rank's routed experts (``w`` from ``mxfp4_expert_weights``)."""
     key = _weights_key(w)
@@ -110,7 +109,6 @@ def _ep_static(world: int, hidden: int, inter: int, top_k: int, experts_per_rank
     )
 
 
-@previous_form(_ep_static, arity(6))
 def expert_parallel_blocker(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
                             experts_per_rank: int = 48, max_tokens: int = 1024) -> str | None:  # fmt: skip
     """None when the fused EP MoE serves this layer on one node for up to ``max_tokens`` rows per rank. A collective:

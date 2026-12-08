@@ -3,7 +3,7 @@
 """The mHC seam (post-mix, gates, collapse, RMSNorm), its finisher from the post-mix GEMM's tile records and the
 step-end tail: each routed by (residual streams, hidden) (``_SEAM``, ``_FINISH``, ``_TAIL``)."""
 
-from amd_kernels.routes import Routes, Rows, arity, check, first, previous_form
+from amd_kernels.routes import Routes, Rows, check, first
 
 from ..rmsnorm_mxfp8_common.host import bf16
 
@@ -36,7 +36,6 @@ def _seam(residual) -> str | None:
     return _residual("mhc_post_pre_rmsnorm", _SEAM, residual)
 
 
-@previous_form(_seam, arity(1))
 def mhc_post_pre_rmsnorm_blocker(residual, fn_packed=None, hc_scale=None, hc_base=None, norm_weight=None, *,
                                  aux_mean: bool = False, **kwargs) -> str | None:  # fmt: skip
     """None when a package serves the mHC seam of ``residual`` [rows, streams, hidden] bf16 and beats AITER's seam at

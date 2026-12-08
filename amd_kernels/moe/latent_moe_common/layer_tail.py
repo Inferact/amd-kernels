@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 from . import dispatch
 
@@ -129,7 +129,3 @@ def layer_tail_launch_blocker(runner, build: Mapping, *, core, w_o, prefix, bloc
                                              bias=bias, w_ld=w_ld, w_sgu=w_sgu, w_sd=w_sd, w13=w13, w13s=w13s, w2=w2,
                                              w2s=w2s, ln_w=ln_w, w_up=w_up)
     return None if reason is None else f"{_OP}: {reason}"
-
-
-layer_tail_runner_unsupported_reason = renamed(layer_tail_runner_blocker, "layer_tail_runner_unsupported_reason")
-layer_tail_launch_unsupported_reason = renamed(layer_tail_launch_blocker, "layer_tail_launch_unsupported_reason")

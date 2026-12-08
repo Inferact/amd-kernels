@@ -3,7 +3,7 @@
 """Engram entries: the n-gram row pull over the owner ranks, routed by (ranks, layers, hashed columns)
 (``_NGRAM_ROWS``), and the gated update, routed by (residual streams, hidden) (``_GATED_POST``)."""
 
-from amd_kernels.routes import Routes, check, first, prepare, previous_form
+from amd_kernels.routes import Routes, check, first, prepare
 
 _NGRAM_ROWS = Routes("ngram_rows", {(8, 2, 24): "amd_kernels.engram.ngram_rows_mxfp8_d256_c24_ranks8"},
                      ("ranks", "layers", "columns"))
@@ -19,11 +19,6 @@ def _ngram_key(primes, weight_ptrs):
     return (len(weight_ptrs[0]), primes.shape[0], primes.shape[1])
 
 
-def _integer_form(world: int, layers: int, columns: int) -> str | None:
-    return _NGRAM_ROWS.blocker((world, layers, columns))
-
-
-@previous_form(_integer_form)
 def ngram_rows_blocker(token_map, multipliers, primes, offsets, pad_id, peer_rows, weight_ptrs, scale_ptrs,
                        **kwargs) -> str | None:  # fmt: skip
     """None when a package serves the n-gram hash + MXFP8 row pull of these Engram layers over the ranks of one node

@@ -13,7 +13,6 @@ import pytest
 import torch
 
 from amd_kernels import routes
-from amd_kernels.indexer import mxfp4_indexer_common as E
 from amd_kernels.indexer.mxfp4_indexer_common import paged, prefill
 
 META = "meta"
@@ -250,12 +249,3 @@ def test_import_loads_no_shape_package():
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300, check=True)
     assert out.stdout.strip().splitlines()[-1] == "[]", out.stdout
-
-
-@pytest.mark.parametrize("name", ["mxfp4_paged_score_topk", "mxfp4_prefill_score", "mxfp4_prefill_topk"])
-def test_renamed_aliases(on_gfx950, name):
-    alias = getattr(E, name + "_unsupported_reason")
-    assert alias.renamed_to == name + "_blocker" and alias.__name__ not in E.__all__
-    args = {"mxfp4_paged_score_topk": paged_args, "mxfp4_prefill_score": score_args,
-            "mxfp4_prefill_topk": topk_args}[name](**({"heads": 16} if name != "mxfp4_prefill_topk" else {"topk": 512}))
-    assert alias(**args) == getattr(E, name + "_blocker")(**args) is not None

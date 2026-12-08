@@ -8,7 +8,6 @@ from .host import (
     markov_gumbel_fused,
     markov_gumbel_fused_blocker,
     markov_gumbel_fused_shapes,
-    markov_gumbel_fused_unsupported_reason,
     markov_max_rows,
     markov_scratch_dwords,
 )

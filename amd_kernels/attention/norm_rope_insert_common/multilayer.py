@@ -7,7 +7,7 @@ key)."""
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _ROUTES = Routes("kv_norm_rope_insert_multilayer", {(64, 64): "amd_kernels.attention.norm_rope_insert_d64_rot64"},
                  ("head_dim", "rotary_dim"))
@@ -80,7 +80,3 @@ def kv_norm_rope_insert_multilayer_blocker(kv, positions, k_norm_weight, cos_sin
         return f"{_OP}: slot mappings of {sorted({s.shape[0] for s in slot_mappings})} rows (every layer the same)"
     blocker = _op_module(key).capture_blocker(kv, kv_caches, k_scales, v_scales)
     return None if blocker is None else f"{_OP}: {blocker}"
-
-
-kv_norm_rope_insert_multilayer_unsupported_reason = renamed(kv_norm_rope_insert_multilayer_blocker,
-                                                            "kv_norm_rope_insert_multilayer_unsupported_reason")

@@ -3,7 +3,7 @@
 """Compressor pool + RMSNorm + RoPE + latent insert and the indexer key store: routes a call by (latent dim, index key
 dim, rotary dim) of the main cache, ``wk`` and the main cos / sin cache to the shape package (``_ROUTES``)."""
 
-from amd_kernels.routes import Routes, arity, check, previous_form
+from amd_kernels.routes import Routes, check
 
 _ROUTES = Routes("compressor_insert", {(512, 128, 64): "amd_kernels.attention.compressor_insert_d512_idx128_rot64"},
                  ("dim", "index_dim", "rotary_dim"))
@@ -33,7 +33,6 @@ def _unsupported(raw, ratio, main_cache, idx_cache, wk, cos_sin_main, cos_sin_id
     return None
 
 
-@previous_form(_unsupported, arity(7))
 def compressor_insert_blocker(raw, positions, ring, ring_slots, query_start_loc, token_to_req, norm_weight, eps,
                               main_cache, main_slots, cos_sin_main, kv_scale, wk, k_norm_weight, k_eps, idx_cache,
                               idx_slots, cos_sin_idx, ratio) -> str | None:  # fmt: skip

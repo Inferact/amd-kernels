@@ -145,14 +145,3 @@ def test_entry_import_imports_no_shape_package():
             "print(sorted(m for m in sys.modules if m.startswith('amd_kernels.sampling.markov_gumbel_fused')))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "[]"
-
-
-def test_old_name_aliases_the_blocker():
-    from amd_kernels.sampling.markov_gumbel_common import markov_gumbel_fused_unsupported_reason
-    assert markov_gumbel_fused_unsupported_reason.renamed_to == "markov_gumbel_fused_blocker"
-
-
-def test_old_name_aliases_the_blocker():
-    from amd_kernels.sampling.markov_gumbel_common import markov_gumbel_fused_unsupported_reason
-
-    assert markov_gumbel_fused_unsupported_reason.renamed_to == "markov_gumbel_fused_blocker"

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Route post-convolution KDA verification by checkpoint head shape."""
 
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _VERIFY = Routes(
     "kda_verify_rmsnorm",
@@ -53,9 +53,6 @@ def kda_verify_rmsnorm_blocker(
     )
 
 
-kda_verify_rmsnorm_unsupported_reason = renamed(
-    kda_verify_rmsnorm_blocker, "kda_verify_rmsnorm_unsupported_reason"
-)
 
 
 def kda_verify_rmsnorm(

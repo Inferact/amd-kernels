@@ -6,7 +6,7 @@ run-time argument the kernels compile for (any value), not a key dim."""
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _ROUTES = Routes("fp8_dense_mla_decode", {(96, 576): "amd_kernels.attention.fp8_dense_mla_decode_h96_kv512.host"},
                  ("heads", "d_qk"))
@@ -53,7 +53,3 @@ def fp8_dense_mla_decode_blocker(q, kv_cache, kv_indptr, kv_indices, g_kv_indptr
     if lse is not None and (lse.dtype != torch.float32 or lse.shape != (rows, key[0]) or lse.stride(1) != 1):
         return f"{op}: operand layout (lse fp32 [rows, {key[0]}], unit column stride)"
     return None
-
-
-fp8_dense_mla_decode_unsupported_reason = renamed(fp8_dense_mla_decode_blocker,
-                                                  "fp8_dense_mla_decode_unsupported_reason")

@@ -13,7 +13,6 @@ imported on first use.
 import functools
 import importlib
 import importlib.util
-import warnings
 
 
 @functools.cache
@@ -130,50 +129,3 @@ def check(reason: str | None) -> None:
 def prepare(reason: str | None, build):
     """``reason`` when it is set, else ``build()``: the body of a ``prepare_<op>`` over a blocker and a constructor."""
     return reason if reason is not None else build()
-
-
-def renamed(fn, old: str, use: str | None = None):
-    """``fn`` under its previous name ``old``, warning once per process that callers should switch to ``use``
-    (default: ``fn``'s name)."""
-    use = use or fn.__name__
-
-    @functools.wraps(fn)
-    def alias(*args, **kwargs):
-        _warn_once(f"amd_kernels: {old} is deprecated, use {use}")
-        return fn(*args, **kwargs)
-
-    alias.__name__ = alias.__qualname__ = old
-    alias.renamed_to = use
-    return alias
-
-
-def _leading_int(args, kwargs) -> bool:
-    return bool(args) and type(args[0]) is int
-
-
-def previous_form(legacy, when=_leading_int):
-    """Let a blocker that now takes its op's arguments also answer a call in its previous form (``when(args,
-    kwargs)``, by default a leading int), through ``legacy``, warning once per process."""
-
-    def wrap(fn):
-        @functools.wraps(fn)
-        def blocker(*args, **kwargs):
-            if when(args, kwargs):
-                _warn_once(f"amd_kernels: {fn.__name__} takes its op's arguments; the previous form is deprecated")
-                return legacy(*args, **kwargs)
-            return fn(*args, **kwargs)
-
-        blocker.previous_form = legacy
-        return blocker
-
-    return wrap
-
-
-def arity(n: int):
-    """``when`` for ``previous_form``: the call has exactly ``n`` positional arguments and no keywords."""
-    return lambda args, kwargs: len(args) == n and not kwargs
-
-
-@functools.cache
-def _warn_once(message: str) -> None:
-    warnings.warn(message, DeprecationWarning, stacklevel=3)

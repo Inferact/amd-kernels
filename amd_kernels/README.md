@@ -18,8 +18,6 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
   kernel's layout from the checkpoint's, workspaces, communicators; compiled) whose `blocker` / `try_call` take the
   call's arguments, or the reason. Load-time checks without an op are `<thing>_layer_blocker`, `_weight_blocker`,
   `_config_blocker`, ...
-- Previous names (`*_unsupported_reason`, integer-argument blockers) answer as before for one tag and warn once
-  (`renamed`, `previous_form`); they are not in `__all__`.
 
 [`tests/test_entry_convention.py`](../tests/test_entry_convention.py) checks the convention for every category.
 A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../docs/op_entries.md).

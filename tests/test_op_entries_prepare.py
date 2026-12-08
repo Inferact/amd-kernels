@@ -34,7 +34,6 @@ def test_sparse_mla_and_indexer_rows(monkeypatch):
     cache = meta(8, 64, 512, dtype=F8)
     sparse = lambda m: attention.sparse_mla_decode_blocker(meta(m, 64, 512, dtype=F8), cache, *[None] * 13)  # noqa
     assert spans(sparse, (1, 768, 769)) == [1, 768]
-    assert attention.sparse_mla_decode_blocker(meta(769, 64, 512, dtype=F8), cache) is None  # previous form
     q = meta(1, 32, 64, dtype=U8)
     topk = lambda m: indexer.mxfp4_indexer_topk_blocker(meta(m, 32, 64, dtype=U8), 1, 2, meta(8, 64, 132, dtype=U8),
                                                         3, 4, 5, next_n=1, max_ctx=4096)  # noqa: E731
@@ -49,7 +48,6 @@ def test_mhc_seam_rows_and_aux():
     rows = (1, 288, 289, 512, 513, 720, 721, 4096)
     assert spans(lambda m: seam(meta(m, 4, 5120), 1, 2, 3, 4), rows) == [1, 288, 513, 720]
     assert spans(lambda m: seam(meta(m, 4, 5120), 1, 2, 3, 4, aux_mean=True), rows) == list(rows)
-    assert spans(lambda m: seam(meta(m, 4, 5120)), rows) == list(rows)  # previous form: no row ranges
 
 
 def test_postmix_rows():

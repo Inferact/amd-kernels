@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 import torch
 
-from amd_kernels.routes import Routes, previous_form
+from amd_kernels.routes import Routes
 
 
 MXFP8_VALUE_DTYPE = torch.float8_e4m3fn
@@ -326,7 +326,6 @@ def _rows_blocker(
     return None
 
 
-@previous_form(_rows_blocker)
 def mxfp8_linear_blocker(x, weight, weight_scale, out_dtype: torch.dtype = torch.bfloat16, *, config=None,
                          out=None) -> str | None:
     """None when ``mxfp8_linear`` serves this call from its shape folder's tuned rows (and they beat the served path at

@@ -5,7 +5,7 @@ shape of the gate/up weight ``w13`` [E, 2 I, H / 2]."""
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 from . import dispatch
 
@@ -164,10 +164,3 @@ def mxfp4_moe_experts_blocker(x_codes, x_scales, weights, sort, out=None, *, fus
                                        or not out.is_contiguous() or out.device != dev):
         return f"{op}: out must be contiguous bf16 [{m}, {h}]"
     return None
-
-
-moe_weights_unsupported_reason = renamed(moe_weights_blocker, "moe_weights_unsupported_reason")
-moe_sort_from_aux_unsupported_reason = renamed(moe_sort_from_aux_blocker, "moe_sort_from_aux_unsupported_reason")
-quantize_moe_activations_unsupported_reason = renamed(quantize_moe_activations_blocker,
-                                                      "quantize_moe_activations_unsupported_reason")
-mxfp4_moe_experts_unsupported_reason = renamed(mxfp4_moe_experts_blocker, "mxfp4_moe_experts_unsupported_reason")

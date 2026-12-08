@@ -10,7 +10,6 @@ from .paged import (
     mxfp4_paged_score_topk_blocker,
     mxfp4_paged_score_topk_kernel,
     mxfp4_paged_score_topk_shapes,
-    mxfp4_paged_score_topk_unsupported_reason,
     paged_score_topk_preallocate,
     paged_score_topk_prefer,
     paged_score_topk_reset_counts,
@@ -19,11 +18,9 @@ from .prefill import (
     mxfp4_prefill_score,
     mxfp4_prefill_score_blocker,
     mxfp4_prefill_score_shapes,
-    mxfp4_prefill_score_unsupported_reason,
     mxfp4_prefill_topk,
     mxfp4_prefill_topk_blocker,
     mxfp4_prefill_topk_shapes,
-    mxfp4_prefill_topk_unsupported_reason,
     prefill_topk_workspace_bytes,
 )
 

@@ -15,7 +15,6 @@ import pytest
 import torch
 
 from amd_kernels import routes
-from amd_kernels.embedding import vocab_gather_common as pkg_entry
 from amd_kernels.embedding.vocab_gather_common import host as E
 
 KEYS = sorted(E._ROUTES.hosts)
@@ -101,10 +100,3 @@ def test_entry_import_imports_no_shape_package():
             "print(sorted(m for m in sys.modules if m.startswith('amd_kernels.embedding.vocab_gather_h')))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "[]"
-
-
-def test_old_names_are_aliases():
-    for new in ("vocab_gather_comm_blocker", "vocab_gather_blocker"):
-        old = new.removesuffix("_blocker") + "_unsupported_reason"
-        assert getattr(pkg_entry, old).renamed_to == new and getattr(E, old).renamed_to == new
-        assert getattr(pkg_entry, new) is getattr(E, new) and old not in pkg_entry.__all__

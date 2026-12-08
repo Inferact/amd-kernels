@@ -9,7 +9,7 @@ exist: they route by (top-k, page rows) of the output and the index cache.
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _ROUTES = Routes("mxfp4_paged_score_topk",
                  {(32, 128, 2048, 64): "amd_kernels.indexer.mxfp4_paged_score_topk_d128_h32_top2048"},
@@ -151,7 +151,3 @@ def paged_score_topk_reset_counts(query_start_loc, max_query_len, *, cache, out_
     tile = pkg.host.plan(max_query_len, batch)[0]
     groups = batch * -(-max_query_len // tile)
     pkg.host._scratch(cache.device)[4][: groups * pkg.geometry.COUNTER_BYTES // 4].zero_()
-
-
-mxfp4_paged_score_topk_unsupported_reason = renamed(mxfp4_paged_score_topk_blocker,
-                                                    "mxfp4_paged_score_topk_unsupported_reason")

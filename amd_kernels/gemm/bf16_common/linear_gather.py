@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 OP = "bf16_linear_gather"
 _DIMS = ("n_shard", "k", "world")
@@ -170,9 +170,3 @@ def bf16_linear_gather_blocker(comm, x_packed: torch.Tensor, w_packed: torch.Ten
                             or not out.is_contiguous() or out.device != dev):
         return f"{OP}: out must be contiguous bf16 [{rows}, {n_full}] on the communicator's device"
     return None
-
-
-linear_gather_comm_unsupported_reason = renamed(linear_gather_comm_blocker, "linear_gather_comm_unsupported_reason")
-linear_gather_pack_aux_unsupported_reason = renamed(linear_gather_pack_aux_blocker,
-                                                    "linear_gather_pack_aux_unsupported_reason")
-bf16_linear_gather_unsupported_reason = renamed(bf16_linear_gather_blocker, "bf16_linear_gather_unsupported_reason")

@@ -12,10 +12,9 @@ from .gemm import (mxfp8_gemm, mxfp8_gemm_blocker, mxfp8_linear, mxfp8_linear_bl
 from .grouped import (mxfp8_grouped_gemm, mxfp8_grouped_gemm_blocker, mxfp8_grouped_gemm_mxfp8,
                       mxfp8_grouped_gemm_mxfp8_blocker, mxfp8_grouped_gemm_shapes, prepare_mxfp8_grouped_gemm,
                       warmup_mxfp8_grouped_gemm)
-from .postmix import (mxfp8_postmix_blocker, mxfp8_postmix_gates_gemm, mxfp8_postmix_gates_gemm_blocker,
-                      mxfp8_postmix_gemm, mxfp8_postmix_gemm_blocker, mxfp8_postmix_pack_gate_weight,
-                      mxfp8_postmix_preshuffle_weight, mxfp8_postmix_shapes, prepare_mxfp8_postmix_gemm,
-                      warmup_mxfp8_postmix_gemm)
+from .postmix import (mxfp8_postmix_gates_gemm, mxfp8_postmix_gates_gemm_blocker, mxfp8_postmix_gemm,
+                      mxfp8_postmix_gemm_blocker, mxfp8_postmix_pack_gate_weight, mxfp8_postmix_preshuffle_weight,
+                      mxfp8_postmix_shapes, prepare_mxfp8_postmix_gemm, warmup_mxfp8_postmix_gemm)
 from .prepared import prepare_mxfp8_linear
 
 

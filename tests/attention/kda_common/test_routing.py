@@ -271,23 +271,6 @@ def test_import_loads_no_shape_package():
     assert out.stdout.strip().splitlines()[-1] == "[]", out.stdout
 
 
-@pytest.mark.parametrize("old,new", [
-    ("kda_decode_fb_gate_spec_unsupported_reason", "kda_decode_fb_gate_spec_blocker"),
-    ("kda_prefill_unsupported_reason", "kda_prefill_blocker"),
-    ("kda_mono_decode_unsupported_reason", "kda_mono_decode_blocker"),
-    ("kda_mono_workspace_unsupported_reason", "kda_mono_workspace_blocker"),
-])  # fmt: skip
-def test_renamed_aliases(gfx950, old, new):
-    alias = getattr(E, old)
-    assert alias.renamed_to == new and old not in E.__all__
-    a = {"kda_decode_fb_gate_spec_blocker": decode_args, "kda_prefill_blocker": prefill_args,
-         "kda_mono_decode_blocker": mono_args}.get(new)
-    if a is None:
-        assert alias(META, hidden=7168, heads=12, head_dim=128) is None
-    else:
-        assert call(alias, a()) == call(getattr(E, new), a())
-
-
 def test_prepare_mono_workspace(gfx950):
     ws = E.prepare_kda_mono_workspace(META, hidden=7168, heads=12, head_dim=128)
     assert mono._ROUTES.owner(type(ws)) == (7168, 12, 128)
