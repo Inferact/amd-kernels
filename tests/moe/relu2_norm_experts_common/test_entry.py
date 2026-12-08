@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The entry's weights are the package's (row-major and shuffled), its call is bit for bit the package's
 ``mxfp4_experts`` at the smallest and a large served row count with the reason None there, and calls or weights it
-does not serve get a reason (``prepare_*`` returns it)."""
+does not serve get a reason (``prepare_*`` returns it), as do layers the fused EP MoE does not serve."""
 import pytest
 import torch
 
@@ -63,3 +63,16 @@ def test_reasons(weights):
     assert "topk_ids must be" in relu2_norm_experts_blocker(x, None, w, tw, ids[:, :4], ns, wl.EPS)
     assert "norm_scale must be" in relu2_norm_experts_blocker(x, None, w, tw, ids, ns[:4], wl.EPS)
     assert "not built by" in relu2_norm_experts_blocker(x, None, object(), tw, ids, ns, wl.EPS)
+
+
+def test_expert_parallel_reasons():
+    from amd_kernels.moe import (prepare_relu2_norm_expert_parallel, relu2_norm_expert_parallel_blocker,
+                                 relu2_norm_expert_parallel_shapes)
+
+    kw = dict(hidden=8192, inter=4096, top_k=8)
+    assert {(r, *KEY) for r in (2, 4, 8)} <= relu2_norm_expert_parallel_shapes()
+    assert relu2_norm_expert_parallel_blocker(0, 8, None, None, **kw) is None
+    assert "no kernel for ranks=3" in relu2_norm_expert_parallel_blocker(0, 3, None, None, **kw)
+    assert "experts per rank" in relu2_norm_expert_parallel_blocker(0, 8, None, None, experts_per_rank=64, **kw)
+    assert "tokens per rank above" in relu2_norm_expert_parallel_blocker(0, 8, None, None, max_tokens=1 << 20, **kw)
+    assert "no kernel for ranks=3" in prepare_relu2_norm_expert_parallel(0, 3, None, None, **kw)
