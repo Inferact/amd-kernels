@@ -24,13 +24,14 @@ DISPATCH = (
     (8, (16, 4, 3, 4, 0, 256, 4, 0, False, 4, 256)),
     (48, (16, 4, 3, 2, 0, 256, 4, 0, False, 4, 512)),
     (160, (32, 1, 3, 4, 3, 256, 4, 3, True, 4, 256)),
-    (448, (64, 1, 2, 2, 4, 256, 3, 6, True, 8, 256)),
+    # bm 64 to 512 rows: ep8x49 bm64 vs bm128 crossover at 480-544 rows uniform, ~640 zipf (448..1024 swept)
+    (512, (64, 1, 2, 2, 4, 256, 3, 6, True, 8, 256)),
     (MAX_TOKENS, (128, 1, 2, 2, 3, 256, 3, 3, True, 8, 256)),
 )
 
 
 def sized_tokens(m: int, rows_hint=None) -> int:
-    """The token count the tiles are sized for: twice ``m`` up to 448 (the rank that owns hot experts receives more
+    """The token count the tiles are sized for: twice ``m`` up to 512 (the rank that owns hot experts receives more
     rows than its tokens' share), at least ``rows_hint``. Measured on 8 ranks (uniform / zipf / one rank's experts only):
     from 9 tokens the 32-row tier (bm 32, 160) is no slower than the 16-row one when routing is uniform and 25 % faster
     when it is not (T 16 hot 155 us against 206); from 49 tokens the 8-wave 64-row tier costs 3 % uniform and saves 6 %
