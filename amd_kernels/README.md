@@ -111,10 +111,15 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   experts, top 6, H 5120 I 2304.
 - [`moe/mxfp4_h5120_i2304_e16_top3`](moe/mxfp4_h5120_i2304_e16_top3/README.md): routed MXFP8 x MXFP4 experts, 16 local
   experts, top 3, H 5120 I 2304.
+- [`moe/mxfp4_relu2_norm_h8192_i4096_e32_top8`](moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/README.md): routed
+  MXFP8 x MXFP4 gate-only ReLU² experts, 32 local experts, top 8, H 8192 I 4096, with each expert's output
+  RMSNorm and the route weights in the combine.
 - [`moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/README.md):
   one-launch expert-parallel MoE on eight ranks: dispatch, experts, combine.
 - [`moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8/README.md):
   the same for the 128-expert top-3 draft layers: dispatch, experts, combine in one launch on eight ranks.
+- [`moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8`](moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/README.md):
+  the same for gate-only ReLU² experts with each expert's output RMSNorm in the combine (Amazon Ergo).
 - [`moe/router_sqrtsoftplus_top6_h5120_e384`](moe/router_sqrtsoftplus_top6_h5120_e384/README.md): router: gate GEMM
   and biased sqrt-softplus top-6 of 384 experts.
 - [`moe/router_sqrtsoftplus_top3_h5120_e128`](moe/router_sqrtsoftplus_top3_h5120_e128/README.md): router: gate GEMM
