@@ -3,6 +3,7 @@
 """FlyDSL kernels for AMD gfx950 (MI355X): ``amd_kernels.<category>.<kernel>``.
 
 Each kernel package names the computation and the shape it serves (root README, rule 6) and holds its README.
+Another project that calls, copies or adapts a kernel: ``DOWNSTREAM.md`` in this directory.
 """
 
 from importlib.metadata import PackageNotFoundError, version

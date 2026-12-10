@@ -22,6 +22,7 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
   (`renamed`, `previous_form`); they are not in `__all__`.
 
 [`tests/test_entry_convention.py`](../tests/test_entry_convention.py) checks the convention for every category.
+A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../docs/op_entries.md).
 
 ## GEMM
 
@@ -112,6 +113,8 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
   experts, top 3, H 5120 I 2304.
 - [`moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/README.md):
   one-launch expert-parallel MoE on eight ranks: dispatch, experts, combine.
+- [`moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8/README.md):
+  the same for the 128-expert top-3 draft layers: dispatch, experts, combine in one launch on eight ranks.
 - [`moe/router_sqrtsoftplus_top6_h5120_e384`](moe/router_sqrtsoftplus_top6_h5120_e384/README.md): router: gate GEMM
   and biased sqrt-softplus top-6 of 384 experts.
 - [`moe/router_sqrtsoftplus_top3_h5120_e128`](moe/router_sqrtsoftplus_top3_h5120_e128/README.md): router: gate GEMM
@@ -136,6 +139,8 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
 
 ## Attention
 
+- [`attention/dcp8_context_gather_mla_idx`](attention/dcp8_context_gather_mla_idx/README.md):
+  eight-rank direct peer gather for MLA and indexer context rows.
 - [`attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16`](attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16/README.md):
   sparse prefill attention over the NVFP4 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2; bf16, fp16 or fp8 compute).
 - [`attention/nvfp4_sparse_decode_gqa16_d128_p128_top16`](attention/nvfp4_sparse_decode_gqa16_d128_p128_top16/README.md):
@@ -384,4 +389,6 @@ each category's `__init__.py` re-exports its families' `__all__` and holds no lo
 - [`common/`](common/): buffer ops, launch helpers, the AITER GEMM's XCD swizzle, the HIP runtime binding, the
   eight-rank flag helpers (`rank8_signal.py`, `rank8_comm.py`) and the persistent-kernel building blocks (`mono/`).
 
-- `attention.dcp8_context_gather_mla_idx`: eight-rank direct peer gather for MLA and indexer context rows.
+## Using these kernels in another project
+
+Calling, copying or adapting a kernel from here: [DOWNSTREAM.md](DOWNSTREAM.md).

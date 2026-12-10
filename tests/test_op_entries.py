@@ -110,6 +110,7 @@ def test_limits_decline(stub):
     assert "rows" in norm.mhc_post_pre_rmsnorm_blocker(meta(norm.MHC_MAX_ROWS + 1, 4, 5120))
     assert "requests" in sampling.rejection_sample_blocker(meta(1025, 5, 129280), 1025)
     assert moe.expert_parallel_blocker(8, 5120, 2304, 6, 48, 1024) is None
+    assert moe.expert_parallel_blocker(8, 5120, 2304, 3, 16, 1024) is None
     assert gemm.mxfp8_postmix_blocker(768, 5120, 2304, routed=True) is None
 
 

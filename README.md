@@ -7,12 +7,13 @@ and each file names the **AITER** file or PR it came from. We thank the **AITER*
 The kernels stay here only for day-0 model support. After upstream prs merged, vLLM calls **AITER** directly and the copy here is deleted. Today the
 library serves vLLM only, and its Python API follows what vLLM's model code needs, so it may change without notice: do
 not depend on it directly. Every kernel package and its entry points: [amd_kernels/README.md](amd_kernels/README.md).
+How callers use the op entries and how to add a kernel: [docs/op_entries.md](docs/op_entries.md).
 
 ## Requirements
 
 - MI355X or MI350X (gfx950).
 - The vLLM ROCm nightly image, `vllm/vllm-openai-rocm:nightly` (retagged every day): its ROCm, Python, PyTorch,
-  [AITER](https://github.com/ROCm/aiter) and [FlyDSL](https://github.com/ROCm/FlyDSL) (>= 0.5.0) are the ones the
+  [AITER](https://github.com/ROCm/aiter) and [FlyDSL](https://github.com/ROCm/FlyDSL) (>= 0.5.5) are the ones the
   tests and CI run with. `source env.sh` warns when the image is older than Docker Hub's nightly
   (`docker pull vllm/vllm-openai-rocm:nightly`); `tools/enroot_test.sh` imports the current one itself.
 
@@ -82,6 +83,7 @@ amd_kernels/<category>/<name>/   kernels, reference.py, README.md
 tests/<category>/<name>/         tests against reference.py
 benchmarks/<category>/<name>/    graph-replay benchmarks
 tools/                           CI (Slurm + enroot) and profiling scripts
+docs/                            guides (op entries and adding a kernel)
 ```
 
 Writing rules for code and docs: [AGENTS.md](AGENTS.md).
@@ -96,6 +98,24 @@ Writing rules for code and docs: [AGENTS.md](AGENTS.md).
   library follows, a PyTorch reference as the ground truth that tests compare against, standalone graph-replay
   benchmarks and a check for compiles while serving.
 
+## Citation
+
+If your project calls, copies or adapts a kernel from here, or builds on an idea from one, please name this
+repository in your code and open a "Downstream use or copy" issue here; your coding agent can do both from
+[amd_kernels/DOWNSTREAM.md](amd_kernels/DOWNSTREAM.md), which is installed with the package and has the header format
+and the issue's fields. The tracking issue [#33](https://github.com/Inferact/amd-kernels/issues/33) lists the
+downstream projects: we use it to learn who depends on which kernel and to collect feedback. In a paper or a
+write-up, cite the repository ([CITATION.cff](CITATION.cff)):
+
+```bibtex
+@misc{amd-kernels,
+  title        = {amd-kernels: {FlyDSL} kernels for {vLLM} day-0 model support on {AMD} {GPUs}},
+  author       = {{The amd-kernels contributors}},
+  howpublished = {\url{https://github.com/Inferact/amd-kernels}},
+  year         = {2026}
+}
+```
+
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).

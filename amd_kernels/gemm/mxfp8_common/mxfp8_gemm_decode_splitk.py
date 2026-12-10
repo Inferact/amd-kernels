@@ -10,7 +10,7 @@ Inputs are the decode kernel's (``mxfp8_gemm_decode``): A codes in the (16, 16) 
 Workgroup = one (m-block, column block, K split): BM = 16 * RT rows, BN = 16 * NIW * NWM columns, K steps
 [kz * SWG, (kz + 1) * SWG) of 128.
   - NWM MFMA waves: wave w owns the NIW 16-column tiles [w * NIW, (w + 1) * NIW) x all RT row tiles (accumulators in
-    AGPRs); it streams its own W into VGPRs (non-temporal, LW steps ahead), every W scale dword of the split first:
+    registers); it streams its own W into VGPRs (non-temporal, LW steps ahead), every W scale dword of the split first:
     a scale issued behind later codes would make the in-order vmcnt wait drain the W lookahead.
   - NL loader waves stream the workgroup's A slice into an LDS ring of R step slots (``buffer_load ... lds``, 1 KB
     code blocks and 256 B scale blocks, exact vmcnt waits); the MFMA waves read A with ds_read_b128.
@@ -21,7 +21,7 @@ An m-block starting on an odd 16-row tile re-pairs its A scale bytes (the decode
 Hand-off (README rule 7: no atomic accumulation): wave w of split kz cuts its RT * NIW tiles into KS groups, stores
 every group but group kz as fp32 partials (1 KB per 16x16 tile, the MFMA lane layout) into the slab, drains them
 (vmcnt(0)) and arrives on the (tile, wave) counter. Once the epoch is complete it sums group kz over the splits in
-split order ((P0 + P1) + P2) + ... (its own partial from AGPRs), rounds once to bf16 and stores. Every output is
+split order ((P0 + P1) + P2) + ... (its own partial from registers), rounds once to bf16 and stores. Every output is
 the same KS sequential MFMA chains over equal K ranges summed in split order, whichever split reduces it: the decode
 kernel's bytes where its K-waves x splits partition K the same way (KS 3 = the kw3 rows).
 
@@ -54,8 +54,8 @@ CNT_STRIDE = 32  # dwords: one counter per 128-byte line
 EPOCH = 8  # what one call adds to each counter it uses: a power of 2 >= KS
 GRID_MAX = 256  # every workgroup resident at once (the epoch wait)
 VMCNT_MAX = 63
-# 8 waves put two on each SIMD: 256 VGPR + AGPR per wave. Past the budget the allocator parks MFMA operands in AGPRs
-# and the copy back races the inline-asm MFMA (wrong sums; ``mxfp8_gemm_decode.VGPR_BUDGET``).
+# 8 waves put two on each SIMD: 256 VGPRs per wave (no AGPRs). Keep accumulators and lookahead within the budget
+# to avoid spills.
 REG_BUDGET = 256
 
 
@@ -124,7 +124,6 @@ def compile_mxfp8_gemm_decode_splitk(*, N, K, RT, NIW, NWM, NL, KS, LW, R=0):
         tx, bx = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
-        l16, q16 = lane % 16, lane // 16
         x = bx % 8
         kz = (bx // 8) % KS
         g = bx // (8 * KS)
@@ -174,15 +173,16 @@ def compile_mxfp8_gemm_decode_splitk(*, N, K, RT, NIW, NWM, NL, KS, LW, R=0):
                 w_rsrc = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=N * K)
                 ws_rsrc = buffer_ops.create_buffer_resource_from_addr(arg_ws, num_records_bytes=(N // 32) * SCB * 256)
                 n16 = [nb * (NIW * NWM) + wave * NIW + ni for ni in range_constexpr(NIW)]
-                w_dw = [(n16[ni] * (16 * K) + kstep0 * 2048 + q16 * 256 + l16 * 16) // 4 for ni in range_constexpr(NIW)]
+                w_dw = (n16[0] * (16 * K) + kstep0 * 2048 + (lane // 16) * 256 + (lane % 16) * 16) // 4
                 sc_k = (kstep0 // 2) * 64
                 ws_dw = [((n16[cp if NIW % 2 else 2 * cp] // 2) * SCB) * 64 + sc_k + lane for cp in range_constexpr(CP)]
                 w_shift = [(n16[ni] % 2) * 8 for ni in range_constexpr(NIW)] if NIW % 2 else None
 
-                def load_pair(dw, s):
+                def load_pair(ni, s):
                     kw = dict(vec_width=4, dtype=fx.Int32, cache_modifier=W_CACHE_MOD)
-                    return _pack8(buffer_ops.buffer_load(w_rsrc, dw, soffset_bytes=s * 2048, **kw),
-                                  buffer_ops.buffer_load(w_rsrc, dw, soffset_bytes=s * 2048 + 1024, **kw))
+                    soff = ni * (16 * K) + s * 2048
+                    return _pack8(buffer_ops.buffer_load(w_rsrc, w_dw, soffset_bytes=soff, **kw),
+                                  buffer_ops.buffer_load(w_rsrc, w_dw, soffset_bytes=soff + 1024, **kw))
 
                 def load_w_scales(p):
                     sc = [fx.Int32(buffer_ops.buffer_load(ws_rsrc, d, vec_width=1, dtype=fx.Int32,
@@ -197,32 +197,43 @@ def compile_mxfp8_gemm_decode_splitk(*, N, K, RT, NIW, NWM, NL, KS, LW, R=0):
                 def lds_ptr(addr):
                     return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int32(addr)))
 
+                def lds_gep(ptr, byte_off):
+                    return llvm.getelementptr(
+                        ir.Type.parse("!llvm.ptr<3>"), ptr, [], [byte_off], T.i8, llvm.GEPNoWrapFlags.inbounds
+                    )
+
                 def read_a(s, rt):
-                    base = ring_v + (s % R) * SLOT + rt * 2048
-                    return _pack8(Vec(llvm.load(T.vec(4, T.i32), lds_ptr(base), alignment=16)),
-                                  Vec(llvm.load(T.vec(4, T.i32), lds_ptr(base + 1024), alignment=16)))
+                    slot_p = lds_ptr(ring_v + (s % R) * SLOT)
+                    return _pack8(Vec(llvm.load(T.vec(4, T.i32), lds_gep(slot_p, rt * 2048), alignment=16)),
+                                  Vec(llvm.load(T.vec(4, T.i32), lds_gep(slot_p, rt * 2048 + 1024), alignment=16)))
 
                 def read_a_scale(s, rp):
-                    return fx.Int32(llvm.load(T.i32, lds_ptr(sring_v + (s % R) * SLOT + RT * 2048 + rp * 256),
-                                              alignment=4))
+                    slot_p = lds_ptr(sring_v + (s % R) * SLOT)
+                    return fx.Int32(llvm.load(T.i32, lds_gep(slot_p, RT * 2048 + rp * 256), alignment=4))
 
                 acc = [[None] * NIW for _ in range(RT)]
                 wq = [None] * SWG
-                wsc = [load_w_scales(p) for p in range_constexpr(SWG // 2)]
+                lw_sc = min(SWG // 2, (LW + 2) // 2 + 1)
+                wsc = [None] * (SWG // 2)
+                for p in range_constexpr(lw_sc):
+                    wsc[p] = load_w_scales(p)
                 fx.rocdl.sched_barrier(0)
                 for s in range_constexpr(LW):
-                    wq[s] = [load_pair(w_dw[ni], s) for ni in range_constexpr(NIW)]
+                    wq[s] = [load_pair(ni, s) for ni in range_constexpr(NIW)]
                 fx.rocdl.sched_barrier(0)
                 sw = sa = None
                 for s in range_constexpr(SWG):
                     if const_expr(s + LW < SWG):
-                        wq[s + LW] = [load_pair(w_dw[ni], s + LW) for ni in range_constexpr(NIW)]
+                        wq[s + LW] = [load_pair(ni, s + LW) for ni in range_constexpr(NIW)]
+                    if const_expr(s % 2 == 0 and s // 2 + lw_sc < SWG // 2):
+                        wsc[s // 2 + lw_sc] = load_w_scales(s // 2 + lw_sc)
                     fx.rocdl.sched_barrier(0)
                     _asm_void([], "s_barrier", "")
                     fx.rocdl.sched_barrier(0)
                     bb = wq[s]
                     if const_expr(s % 2 == 0):
                         sw = wsc[s // 2]
+                        wsc[s // 2] = None
                         sa = [read_a_scale(s, rp) for rp in range_constexpr(RP)]
                         if const_expr(RT == 1):
                             sa = [sa[0].shrui(((mb % 2) * 8))]
@@ -242,7 +253,8 @@ def compile_mxfp8_gemm_decode_splitk(*, N, K, RT, NIW, NWM, NL, KS, LW, R=0):
                             aq[rt + 2] = read_a(s, rt + 2)
                         for ni in range_constexpr(NIW):
                             acc[rt][ni] = _mfma(bb[ni], aq[rt], acc[rt][ni], sw[ni if NIW % 2 else ni // 2],
-                                                sa[rt // 2], 0 if NIW % 2 else ni % 2, rt % 2, s % 2)
+                                                sa[rt // 2], 0 if NIW % 2 else ni % 2, rt % 2, s % 2,
+                                                fence=None, vgpr_reg=8 + (rt * NIW + ni) * 4)
                         aq[rt] = None
                         fx.rocdl.sched_barrier(0)
                     wq[s] = None
@@ -255,8 +267,8 @@ def compile_mxfp8_gemm_decode_splitk(*, N, K, RT, NIW, NWM, NL, KS, LW, R=0):
                     return ((tile * KS + k) * NWM + wave) * (NT * 1024) + lane * 16
 
                 def store_out(i, v):
-                    row = mb * BM + (i // NIW) * 16 + l16
-                    col = n16[i % NIW] * 16 + q16 * 4
+                    row = mb * BM + (i // NIW) * 16 + (lane % 16)
+                    col = n16[i % NIW] * 16 + (lane // 16) * 4
                     buffer_ops.buffer_store(v.to(fx.BFloat16).bitcast(fx.Int32), out_rsrc, (row * N + col) * 2,
                                             offset_is_bytes=True, mask=row < i32_m)
 

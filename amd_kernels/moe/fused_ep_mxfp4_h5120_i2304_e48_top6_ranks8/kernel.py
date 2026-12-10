@@ -37,6 +37,7 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.compiler.mlir_utils import convert_to_mlir_attr
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr.rocdl.experimental import sched_vgpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -87,35 +88,36 @@ def _raw(x):
     return x.ir_value() if hasattr(x, "ir_value") else x
 
 
-def _mfma(a, b, acc, sa, sb, byte, *, w_first):
-    """Scaled 16x16x128 MFMA into AGPRs, FP4 weights x FP8 activations. ``w_first``: the weights are operand A
-    (GEMM1, output ``[weight column, row]``); ``byte`` picks the weight scale's byte (op_sel)."""
-    ty = T.vec(4, T.f32)
-    if w_first:
-        fmt, ob = "cbsz:4 blgp:0", f"op_sel:[{byte % 2},0,0] op_sel_hi:[{byte // 2},0,0]"
-    else:
-        fmt, ob = "cbsz:0 blgp:4", f"op_sel:[0,{byte % 2},0] op_sel_hi:[0,{byte // 2},0]"
-    # s_nop: LLVM inserts no wait states before an inline-asm MFMA (a register an MFMA reads right after a VALU or
-    # accumulator-copy write returned stale data without it)
-    src_c = "$0" if acc is not None else "0"
-    asm = f"s_nop 1\nv_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {src_c}, $3, $4 {ob} {fmt}"
-    ops = [_raw(a), _raw(b), _raw(sa), _raw(sb)]
-    cons = "=a,v,v,v,v"
-    if acc is not None:
-        ops.append(_raw(acc))
-        cons += ",0"
-    return llvm.inline_asm(ty, ops, asm, cons, has_side_effects=True)
+_ALU_CROSSES = 0x406  # sched_barrier mask: VALU, SALU, transcendental may cross (VMEM, LDS, MFMA keep source order)
+
+
+# bm 128 pins its accumulators (GEMM1 32 quads, GEMM2 16) to v[128:256): unpinned, they interleave with the operand
+# ring in the 256 VGPRs of two waves per SIMD and spill (88 VGPRs against 18 pinned)
+PIN_VGPR_BM, PIN_VGPR_BASE = 128, 128
+
+
+def _mfma(a, b, acc, sa, sb, byte, *, w_first, vgpr=None):
+    """Scaled 16x16x128 MFMA, FP4 weights x FP8 activations. ``w_first``: the weights are operand A
+    (output ``[weight column, row]``); ``byte`` picks the weight scale's byte (op_sel). ``vgpr``: when set, the
+    accumulator quad is pinned to ``v[vgpr:vgpr+4]`` (source and result)."""
+    pin = (lambda x: sched_vgpr(_raw(x), regnum=vgpr)) if vgpr is not None else (lambda x: x)
+    c = Vec.filled(4, 0.0, fx.Float32) if acc is None else pin(acc)
+    cbsz, blgp = (4, 0) if w_first else (0, 4)
+    op_a, op_b = (byte, 0) if w_first else (0, byte)
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    r = fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+        T.vec(4, T.f32),
+        [_raw(a), _raw(b), _raw(c), cbsz, blgp, op_a, _raw(sa), op_b, _raw(sb)],
+    )
+    r = pin(r)
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    return r
 
 
 def _hold(xs):
-    """Keep the required inline-MFMA latency before any accumulator reads."""
-    if len(xs) == 1:  # one output cannot be an LLVM inline-asm struct
-        return [llvm.inline_asm(T.vec(4, T.f32), [_raw(xs[0])], "s_nop 7\ns_nop 7\ns_nop 7", "=a,0",
-                                has_side_effects=True)]
-    ty = ir.Type.parse("!llvm.struct<(" + ", ".join(["vector<4xf32>"] * len(xs)) + ")>")
-    cons = ",".join(["=a"] * len(xs) + [str(i) for i in range(len(xs))])
-    v = llvm.inline_asm(ty, [_raw(x) for x in xs], "s_nop 7\ns_nop 7\ns_nop 7", cons, has_side_effects=True)
-    return [llvm.extractvalue(T.vec(4, T.f32), v, [i]) for i in range(len(xs))]
+    """Scheduling fence between the last MFMA and the epilogue that reads the accumulators."""
+    fx.rocdl.sched_barrier(0)
+    return list(xs)
 
 
 def _lds_ptr(base, off):
@@ -304,6 +306,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
     assert kt % 2 == 0 and I % tn == 0  # one weight-scale word covers two K steps
     sag = 4 if kt % 4 == 0 else 2  # K steps per activation-scale load
     nacc = mr * ni * 2
+    pin_at = (lambda q: PIN_VGPR_BASE + q * 4) if bm == PIN_VGPR_BM else (lambda q: None)  # quad q -> v[128 + 4q]
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
     pitch = bm * 128  # one ring stage: bm rows x one 128-K step
     sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 160 B)
@@ -451,11 +454,12 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                                 issue(k + nbuf)
                         for j in range_constexpr(ni):
                             for gu in range_constexpr(2):
-                                if pcs and n_mfma % gap == 0:  # the next step's loads, spread over the MFMAs
+                                if len(pcs) > 0 and n_mfma % gap == 0:  # the next step's loads, spread over the MFMAs
                                     pcs.pop(0)()
                                 n_mfma += 1
                                 acc[mi][j][gu] = _mfma(bb[j][gu], cur, acc[mi][j][gu], sb[j], sa[mi],
-                                                       (k % 2) * 2 + gu, w_first=True)
+                                                       (k % 2) * 2 + gu, w_first=True,
+                                                       vgpr=pin_at((mi * ni + j) * 2 + gu))
                     for _ in range_constexpr(len(pcs)):
                         pcs.pop(0)()
                     if finish is not None:
@@ -483,7 +487,8 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                         for j in range_constexpr(ni):
                             for gu in range_constexpr(2):
                                 acc[mi][j][gu] = _mfma(bb[j][gu], aa[mi], acc[mi][j][gu], sb[j], sa[mi],
-                                                       (k % 2) * 2 + gu, w_first=True)
+                                                       (k % 2) * 2 + gu, w_first=True,
+                                                       vgpr=pin_at((mi * ni + j) * 2 + gu))
             flat = _hold([acc[mi][j][gu] for mi in range(mr) for j in range(ni) for gu in range(2)])
             if const_expr(kw > 1):
                 for j in range_constexpr(nacc):
@@ -549,6 +554,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
+    pin_at = (lambda q: PIN_VGPR_BASE + q * 4) if bm == PIN_VGPR_BM else (lambda q: None)  # quad q -> v[128 + 4q]
     tpr = tn // 8  # threads of an output row, 16 bytes each
     rpp = 64 * nwv // tpr  # rows per store pass
     pitch = bm * 128
@@ -683,7 +689,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
                                 issue(k + nbuf)
                         for j in range_constexpr(ni):
                             acc[mi][j] = _mfma(bb[j], cur, acc[mi][j], sb[j], sa[mi], (k % 2) * 2 + j % 2,
-                                               w_first=True)
+                                               w_first=True, vgpr=pin_at(mi * ni + j))
                 else:
                     if const_expr(nbuf):
                         aa = [lds_frag(k, mi) for mi in range_constexpr(mr)]
@@ -692,7 +698,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv):
                     for mi in range_constexpr(mr):
                         for j in range_constexpr(ni):
                             acc[mi][j] = _mfma(bb[j], aa[mi], acc[mi][j], sb[j], sa[mi],
-                                               (k % 2) * 2 + j % 2, w_first=True)
+                                               (k % 2) * 2 + j % 2, w_first=True, vgpr=pin_at(mi * ni + j))
             flat = _hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
             fx.gpu.barrier()
             for mi in range_constexpr(mr):
