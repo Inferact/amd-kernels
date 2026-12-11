@@ -25,28 +25,21 @@ calls every layer (idle ranks with 0 rows); a call returns only after every rank
 
 ## Performance
 
-8 x MI355X, graph replay of 100 distinct inputs, us per call (max over ranks), median of 4 A B B A samples in one
-session (spread under 2 % except T 512-768 and single outliers); zipf = Zipf 1.2 expert popularity, hot = every route
-on rank 0. Baselines: staged = AITER MegaMoE dispatch + experts + combine (as in CI); #7788 = AITER MegaMoEV2's fused
-routes (ROCm/aiter#7788, `mega_moe_small_m.py`).
+8 x MI355X, bf16 rows, graph replay of 32 distinct calls over 4 weight sets (3.6 GB per rank, read cold), us per
+call (max over ranks), median of 18 rounds from two same-process A/B batches with the arm order swapped; zipf = Zipf
+1.2 expert popularity, hot = every route on rank 0. Cells: the baseline (this package's kernel on amd-kernels
+main before these changes) / this kernel; outputs bit-identical.
 
 | T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 512 | 768 |
 |---|---|---|---|---|---|---|---|---|---|
-| fused uniform | 46.9 | 145.0 | 155.2 | 168.2 | 178.8 | 187.8 | 228.3 | 306.0 | 354.8 |
-| staged / #7788 | 88 / 47.3 | 316 / 162 | 209 / 166 | 229 / 169 | 232 / 182 | 345 / 221 | 385 / 266 | 453 / 356 | 566 / 560 |
-| fused zipf | 41.7 | 104.4 | 135.1 | 169.1 | 227.9 | 279.6 | 425.8 | 570.2 | 768.7 |
-| #7788 zipf | 44.2 | 114.4 | 150.2 | 204.5 | 283.8 | 334.7 | 492.5 | 624.5 | 932.5 |
-| fused hot | 109.9 | 154.6 | 206.7 | 239.5 | 410.2 | 570.9 | 1033.6 | 1246.5 | 1813.0 |
-| #7788 hot | 112.7 | 167.8 | 227.4 | 311.8 | 513.5 | 621.5 | 1131 | 1495 | 2200 |
-
-No loss at any T and routing (uniform T 1 / 64 / 128 tie, 1.01-1.02x). Unequal rows per rank (one full rank + 1/8
-elsewhere, ramp, 192 / 384 tokens): 1.10-1.22x.
+| uniform | 46.9 / 46.9 | 144.1 / 142.5 | 156.3 / 154.8 | 168.5 / 167.7 | 179.6 / 177.2 | 189.3 / 186.6 | 232.2 / 223.0 | 325.1 / 264.7 | 380.7 / 327.0 |
+| zipf | 41.0 / 40.2 | 107.4 / 104.9 | 136.4 / 133.3 | 171.7 / 159.9 | 231.9 / 212.7 | 286.1 / 249.0 | 436.3 / 368.0 | 608.1 / 460.2 | 811.5 / 626.4 |
+| hot | 111.2 / 111.7 | 154.4 / 152.9 | 205.5 / 203.2 | 237.7 / 216.0 | 411.9 / 358.3 | 582.4 / 492.9 | 1048.9 / 911.4 | 1334.3 / 1131.1 | 1966.5 / 1680.2 |
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
-T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 44-62 % of HBM).
-Overlapping dispatch / return with the weight stream (expert-group dispatch, weight prefetch, GEMM2 mixed into GEMM1)
-did not pay off.
+T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 48-63 % of HBM).
+Overlapping dispatch / return with the weight stream (expert-group dispatch, GEMM2 mixed into GEMM1) did not pay off.
 
 ## Tests
 
@@ -57,4 +50,4 @@ AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8
 ```
 
 Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`; skipped with fewer, `AKR_OVERSUBSCRIBE=1` runs a
-plumbing check only); the test takes 37 s warm. `benchmark_timeline.py` prints the per-rank phase timeline.
+plumbing check only); the tests take 30 s warm. `benchmark_timeline.py` prints the per-rank phase timeline.
