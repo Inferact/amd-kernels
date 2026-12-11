@@ -13,8 +13,8 @@ Per-rank row counts may differ (0 = idle rank .. 1024). `topk_ids` are physical 
 0.99999). Assumptions: one `epr` for all ranks, one node (xGMI, IPC pools), one call in flight per device, every rank
 calls every layer (idle ranks with 0 rows); a call returns only after every rank's GEMM2 finished. Option: the layer's
 FP8 shared expert (checkpoint e4m3, e8m0 per 32 x 32 block) in the same launch on MXFP8 rows, weight 1, its slot added
-last (`reference.ep_reference(shared_expert=...)`), up to 448 sized tokens (`host.SHARED_TOKENS`; above, the caller's
-own); a pool with it takes MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
+last (`reference.ep_reference(shared_expert=...)`), up to 512 tokens and rows hint (`host.SHARED_TOKENS`; above, the
+caller's own); a pool with it takes MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
 
 ## Entry points
 
@@ -33,7 +33,7 @@ own); a pool with it takes MXFP8 rows only and at most 62 (`NE_MAX - 1`) local e
 8 x MI355X, MXFP8 rows, graph replay of 32 distinct calls over 4 weight sets (3.6 GB per rank, read cold), us per
 call (max over ranks), median of 18 rounds from two same-process A/B batches with the arm order reversed; zipf = Zipf
 1.2 expert popularity, hot = every route on rank 0. Cells: the baseline (this package's kernel on amd-kernels main
-before these changes) / this kernel / this kernel with the FP8 shared expert in the launch (up to 448 sized tokens);
+before these changes) / this kernel / this kernel with the FP8 shared expert in the launch (up to 448 tokens);
 the first two bit-identical.
 
 | T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 512 | 768 |
