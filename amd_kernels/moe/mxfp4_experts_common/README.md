@@ -11,8 +11,9 @@ rank, a collective) keyed by (ranks, hidden, intermediate, top_k): (8, 5120, 230
 
 - `mxfp4_experts`: one rank's experts; `mxfp4_experts_blocker`, `mxfp4_experts_shapes`, `mxfp4_expert_weights`,
   `prepare_mxfp4_expert_weights`.
-- `expert_parallel`: the fused EP object (one per process); `expert_parallel_blocker` (decide it the same on every
-  rank), `expert_parallel_shapes`, `prepare_expert_parallel`, `fused_ep_expert_weights`.
+- `expert_parallel`: the fused EP object (one per process; optionally also the layer's FP8 shared expert, top-6 only);
+  `expert_parallel_blocker` (decide it the same on every rank), `expert_parallel_shapes`, `prepare_expert_parallel`,
+  `fused_ep_expert_weights`.
 
 Dispatch: `_ROUTES`, `_FUSED_EP` in `host.py`; a shape package is imported on the first call of its key. Callers
 import the names from the category (`amd_kernels.<category>`).
