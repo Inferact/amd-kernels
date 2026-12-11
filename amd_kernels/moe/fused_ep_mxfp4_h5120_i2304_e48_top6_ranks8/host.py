@@ -49,8 +49,14 @@ def config_for(n_tokens: int):
     return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
 
 
-# sized tokens up to which a call runs the shared expert (the tiers of at most SHARED_MAX_BM rows)
+# tokens per rank (and rows hint) up to which a call runs the shared expert: the 64-row tier's bound (the shared
+# expert's largest tier; a call is not sized out of it by a larger rows count)
 SHARED_TOKENS = max(bound for bound, cfg in DISPATCH if cfg[0] <= SHARED_MAX_BM)
+
+
+def _shared_fits(m: int, rows_hint=None) -> bool:
+    return max(m, min(rows_hint or 0, MAX_TOKENS)) <= SHARED_TOKENS and \
+        config_for(sized_tokens(m, rows_hint))[0] <= SHARED_MAX_BM
 
 
 def _fp8_w13_layout(w13: torch.Tensor) -> torch.Tensor:
@@ -220,10 +226,10 @@ class ExpertParallel:
         dist.barrier(group=group)
 
     def shares(self, w: ExpertWeights, m: int, rows_hint=None) -> bool:
-        """Whether a call on ``m`` tokens runs ``w``'s shared expert: in the tiers of at most ``SHARED_MAX_BM`` rows
-        (``SHARED_TOKENS`` sized tokens); else the caller runs the shared expert itself and calls with ``w.routed()``.
-        The ranks may decide differently (every call keeps the pool's inbox rows)."""
-        return w.shared_expert and config_for(sized_tokens(m, rows_hint))[0] <= SHARED_MAX_BM
+        """Whether a call on ``m`` tokens runs ``w``'s shared expert: ``m`` and ``rows_hint`` up to ``SHARED_TOKENS``,
+        in the tiers of at most ``SHARED_MAX_BM`` rows; else the caller runs the shared expert itself and calls with
+        ``w.routed()``. The ranks may decide differently (every call keeps the pool's inbox rows)."""
+        return w.shared_expert and _shared_fits(m, rows_hint)
 
     def warm_up(self, w: ExpertWeights) -> None:
         """A collective before graph capture: runs every variant (token-count tier x MXFP8 / bf16 rows; with a shared
@@ -231,8 +237,8 @@ class ExpertParallel:
         nothing compiles while serving."""
         dev = self.device
         first = {}
-        for m in range(1, MAX_TOKENS + 1):
-            first.setdefault(config_for(sized_tokens(m)), m)
+        for m in range(1, MAX_TOKENS + 1):  # a tier the shared bound splits is warmed with and without it
+            first.setdefault((config_for(sized_tokens(m)), self.shared_expert and self.shares(w, m)), m)
         for m in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
@@ -268,7 +274,7 @@ class ExpertParallel:
         sh = w.shared_expert
         assert w.w13.numel() == (self.epr + 2 * int(sh)) * 2 * I * (H // 2), (w.w13.shape, self.epr)
         assert not sh or self.shared_expert, "a shared expert needs ExpertParallel(shared_expert=True)"
-        assert not sh or bm <= SHARED_MAX_BM, "the shared expert runs up to SHARED_TOKENS sized tokens (shares)"
+        assert not sh or _shared_fits(m, rows_hint), "the shared expert runs up to SHARED_TOKENS tokens (shares)"
         kwargs = {"nslot": self.nslot} if self.shared_expert else {}
         if sh:
             kwargs["shared_expert"] = True

@@ -170,9 +170,10 @@ def shared_worker(rank, errors, epr, cases, graph_counts):
             if not torch.equal(out, again):
                 errors.append(f"{tag}: two runs differ")
             k = min(m, CHECKED)
-            if k:
-                want = ref.ep_reference(codes[:k], scales[:k], raws, tw[:k], ids[:k], shared if sh else None)
-                cos, row = _cos(out[:k], want)
+            if k:  # the first and the last CHECKED rows (the last shared row blocks of a large call)
+                sel = torch.cat([torch.arange(k), torch.arange(max(k, m - k), m)]).to(dev)
+                want = ref.ep_reference(codes[sel], scales[sel], raws, tw[sel], ids[sel], shared if sh else None)
+                cos, row = _cos(out[sel], want)
                 if not (cos >= 0.99999 and row >= 0.9999):
                     errors.append(f"{tag}: cosine {cos:.7f}, worst row {row:.6f}")
         m = graph_counts[rank]
@@ -201,17 +202,20 @@ def shared_worker(rank, errors, epr, cases, graph_counts):
 
 
 def test_ranks8_shared_expert():
-    # the group's largest count as the hint: 16-row tiers (largest 8), 16- / 32-row (48), 64-row (up to 448), idle
-    # ranks; the last case with each rank's own count (rank 0 above the bound runs the routed experts alone)
+    # the group's largest count as the hint: 16-row tiers (largest 8), 16- / 32-row (48), 64-row (up to 512), idle
+    # ranks; the cases with each rank's own count (a rank above the bound runs the routed experts alone)
     cases = [("uniform", [1, 8, 2, 0, 5, 8, 3, 4], True), ("skew", [16, 48, 9, 0, 33, 24, 48, 3], True),
              ("uniform", [5, 16, 48, 49, 0, 130, 300, 224], True), ("skew", [96] * WORLD, True),
-             ("hot", [1, 0, 33, 64, 9, 0, 8, 192], True), ("uniform", [600, 3, 64, 0, 200, 448, 17, 96], False)]
+             ("hot", [1, 0, 33, 64, 9, 0, 8, 192], True), ("uniform", [600, 3, 64, 0, 200, 448, 17, 96], False),
+             ("uniform", [512, 3, 470, 0, 449, 500, 17, 96], True), ("skew", [512] * WORLD, True),
+             ("hot", [480, 0, 33, 64, 9, 0, 8, 512], True), ("uniform", [600, 449, 512, 0, 480, 3, 17, 500], False)]
     run_on_8_gpus(shared_worker, 49, cases, [24, 64, 0, 7, 200, 48, 160, 96], timeout=1800)
 
 
 def test_ranks8_shared_expert62():
     # NE_MAX - 1 local experts, the most a pool with the shared expert takes
-    cases = [("uniform", [48, 0, 17, 130, 1, 64, 300, 5], True), ("skew", [700, 3, 64, 0, 200, 448, 17, 96], False)]
+    cases = [("uniform", [48, 0, 17, 130, 1, 64, 300, 5], True), ("skew", [700, 3, 64, 0, 200, 448, 17, 96], False),
+             ("uniform", [512, 0, 449, 480, 1, 64, 300, 5], True)]
     run_on_8_gpus(shared_worker, 62, cases, [24] * WORLD, timeout=1800)
 
 
