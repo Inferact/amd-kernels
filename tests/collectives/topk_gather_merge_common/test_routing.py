@@ -14,7 +14,6 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.collectives import topk_gather_merge_common as E
 from amd_kernels.collectives.topk_gather_merge_common import host
 
 K = 2048
@@ -65,13 +64,6 @@ def test_call_reason_takes_the_call_arguments():
     params = inspect.signature(host.topk_gather_merge_comm).parameters
     assert params == inspect.signature(host.topk_gather_merge_comm_blocker).parameters
     assert params == inspect.signature(host.prepare_topk_gather_merge_comm).parameters
-
-
-def test_old_names_are_aliases():
-    for new in ("topk_gather_merge_comm_blocker", "topk_gather_merge_blocker"):
-        old = new.removesuffix("_blocker") + "_unsupported_reason"
-        assert getattr(E, old).renamed_to == new and getattr(host, old).renamed_to == new
-        assert getattr(E, new) is getattr(host, new) and old not in E.__all__
 
 
 def test_factory_off_table(group, on_gfx950):

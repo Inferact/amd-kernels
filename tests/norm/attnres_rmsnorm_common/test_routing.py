@@ -111,12 +111,3 @@ def test_prepare_returns_the_reason(gfx950, monkeypatch):
     monkeypatch.setattr(entry.dist, "get_world_size", lambda group: 8)
     assert N.prepare_attnres_comm(0, None, "meta", hidden=6144) == N.attnres_comm_blocker(0, None, "meta",
                                                                                           hidden=6144)
-
-
-def test_old_names_alias_the_blockers():
-    from amd_kernels.norm.attnres_rmsnorm_common import (
-        allreduce_attnres_rmsnorm_unsupported_reason,
-        attnres_comm_unsupported_reason,
-    )
-    assert allreduce_attnres_rmsnorm_unsupported_reason.renamed_to == "allreduce_attnres_rmsnorm_blocker"
-    assert attnres_comm_unsupported_reason.renamed_to == "attnres_comm_blocker"

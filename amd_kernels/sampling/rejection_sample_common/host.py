@@ -3,7 +3,7 @@
 """Standard rejection sampling of draft tokens: routes a call by (vocab, draft tokens) of ``draft_logits`` to the
 shape package (``_ROUTES``)."""
 
-from amd_kernels.routes import Routes, check, previous_form
+from amd_kernels.routes import Routes, check
 
 _ROUTES = Routes("rejection_sample", {(129280, 5): "amd_kernels.sampling.rejection_standard_v129280_s5"},
                  ("vocab", "steps"))
@@ -25,11 +25,6 @@ def _supported(draft_logits, requests: int) -> str | None:
     return None if 1 <= requests <= limit else f"rejection_sample: {requests} requests outside 1..{limit}"
 
 
-def _requests_form(args, kwargs) -> bool:
-    return len(args) == 2 and type(args[1]) is int
-
-
-@previous_form(_supported, _requests_form)
 def rejection_sample_blocker(target_logits, draft_logits, draft_sampled, pos, idx_mapping, temperature, seed,
                              synthetic_rates=None) -> str | None:  # fmt: skip
     """None when a package serves standard rejection sampling of ``draft_logits`` [requests, steps, vocab] for the

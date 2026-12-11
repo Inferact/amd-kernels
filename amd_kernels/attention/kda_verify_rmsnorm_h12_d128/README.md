@@ -17,7 +17,7 @@ Record rows follow request order. The checkpoint slot pitch can include page pad
 ## Entry points
 
 - `attention.kda_common.kda_verify_rmsnorm` fills the caller's output and recovery buffers.
-- `attention.kda_common.kda_verify_rmsnorm_unsupported_reason` checks tensor metadata before dispatch.
+- `attention.kda_common.kda_verify_rmsnorm_blocker` checks tensor metadata before dispatch.
 - `attention.kda_common.kda_verify_rmsnorm_shapes` reports the supported head shapes.
 
 ## Performance

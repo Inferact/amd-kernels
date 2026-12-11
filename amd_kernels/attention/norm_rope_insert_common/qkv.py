@@ -6,7 +6,7 @@ weight and cos / sin cache to the shape package (``_ROUTES``, imported on the fi
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _NAMES = ("head_dim", "rotary_dim")
 _ROUTES = Routes("qkv_norm_rope_insert", {(64, 64): "amd_kernels.attention.norm_rope_insert_d64_rot64"}, _NAMES)
@@ -92,8 +92,3 @@ def qkv_norm_rope_insert_blocker(qkv, positions, q_norm_weight, k_norm_weight, c
                               and k_scale.dtype == v_scale.dtype == torch.float32):
         return f"{_OP}: an e4m3 cache needs fp32 k / v scales"
     return None
-
-
-qkv_norm_rope_insert_unsupported_reason = renamed(qkv_norm_rope_insert_blocker,
-                                                  "qkv_norm_rope_insert_unsupported_reason")
-rope_unsupported_reason = renamed(norm_rope_insert_rope_blocker, "rope_unsupported_reason")

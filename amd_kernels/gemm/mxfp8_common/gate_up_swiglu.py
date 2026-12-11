@@ -3,7 +3,7 @@
 """Gate_up GEMM + clamped SwiGLU + MXFP8 out: routes a call by (N, K) of the gate_up weight to the shape package
 (``_ROUTES``)."""
 
-from amd_kernels.routes import Prepared, Routes, check, previous_form
+from amd_kernels.routes import Prepared, Routes, check
 
 _ROUTES = Routes("mxfp8_gate_up_swiglu_mxfp8", {(4608, 5120): "amd_kernels.gemm.mxfp8_n4608_k5120"}, ("n", "k"))
 
@@ -26,7 +26,6 @@ def _rows(m: int, n: int, k: int, prequant: bool = False) -> str | None:
     return None
 
 
-@previous_form(_rows)
 def mxfp8_gate_up_swiglu_mxfp8_blocker(x, weight, weight_scale) -> str | None:
     """None when a package serves the gate_up + SwiGLU + MXFP8 of bf16 ``x`` and beats the served chain."""
     return _rows(x.shape[0], *weight.shape)

@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 _OP = "topk_gather_merge"
 _ROUTES = Routes(f"{_OP}_comm", {(2048, 8): "amd_kernels.collectives.dcp8_topk_gather_merge_top2048"},
@@ -75,8 +75,3 @@ def topk_gather_merge_blocker(comm, scores, local_idx, block_table, out_slots, o
     if any(t.device != comm.device for t in (scores, local_idx, block_table, out_slots, out_indptr)):
         return f"{_OP}: operands must be on the communicator's device {comm.device}"
     return None
-
-
-topk_gather_merge_comm_unsupported_reason = renamed(topk_gather_merge_comm_blocker,
-                                                    "topk_gather_merge_comm_unsupported_reason")
-topk_gather_merge_unsupported_reason = renamed(topk_gather_merge_blocker, "topk_gather_merge_unsupported_reason")

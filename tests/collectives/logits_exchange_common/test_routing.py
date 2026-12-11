@@ -15,7 +15,6 @@ import pytest
 import torch
 
 from amd_kernels import routes
-from amd_kernels.collectives import logits_exchange_common as E
 from amd_kernels.collectives.logits_exchange_common import host as entry
 
 BF16 = torch.bfloat16
@@ -76,13 +75,6 @@ def test_exchange_packages_import_only_themselves():
 
 def test_shapes_are_the_table_keys():
     assert entry.logits_gemm_exchange_shapes() == frozenset(entry._ROUTES.hosts)
-
-
-def test_old_names_are_aliases():
-    for new in ("logits_exchange_comm_blocker", "logits_gemm_exchange_blocker"):
-        old = new.removesuffix("_blocker") + "_unsupported_reason"
-        assert getattr(E, old).renamed_to == new and getattr(entry, old).renamed_to == new
-        assert getattr(E, new) is getattr(entry, new) and old not in E.__all__
 
 
 def test_reason_signatures():

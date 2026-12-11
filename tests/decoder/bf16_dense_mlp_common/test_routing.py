@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from amd_kernels import routes
-from amd_kernels.decoder import bf16_dense_mlp_common as E
 from amd_kernels.decoder.bf16_dense_mlp_common import host as entry
 
 BF16 = torch.bfloat16
@@ -42,13 +41,6 @@ def test_table_modules_export_what_the_entry_calls():
 
 def test_shapes_are_the_table_keys():
     assert entry.bf16_dense_mlp_shapes() == frozenset(entry._ROUTES.hosts)
-
-
-def test_old_names_are_aliases():
-    for new in ("dense_mlp_workspace_blocker", "bf16_dense_mlp_blocker"):
-        old = new.removesuffix("_blocker") + "_unsupported_reason"
-        assert getattr(E, old).renamed_to == new and getattr(entry, old).renamed_to == new
-        assert getattr(E, new) is getattr(entry, new) and old not in E.__all__
 
 
 def test_reason_signatures():

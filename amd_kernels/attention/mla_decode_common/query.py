@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 from .routing import built_for
 
@@ -125,7 +125,3 @@ def q_bproj_wuk_gather_blocker(comm, q_a, w_qb, w_uk96, out=None, out_q8=None) -
 def q_bproj_wuk_gather_kernel(*args, **kwargs):
     """The routed ``amd_kernels.warm_up`` entry (``.entry``) for these arguments."""
     return _routed(args[0] if args else kwargs["comm"]).q_b_allgather_wuk_all_heads
-
-
-q_gather_comm_unsupported_reason = renamed(q_gather_comm_blocker, "q_gather_comm_unsupported_reason")
-q_bproj_wuk_gather_unsupported_reason = renamed(q_bproj_wuk_gather_blocker, "q_bproj_wuk_gather_unsupported_reason")

@@ -10,7 +10,6 @@ from . import mxfp4_indexer_common, mxfp4_indexer_topk_common, nvfp4_indexer_com
 from .mxfp4_indexer_common import *  # noqa: F403
 from .mxfp4_indexer_topk_common import *  # noqa: F403
 from .nvfp4_indexer_common import *  # noqa: F403
-from .mxfp4_indexer_topk_common import mxfp4_indexer_blocker  # noqa: F401  previous name, warns once
 
 __all__ = sorted({
     "available",

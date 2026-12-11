@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 _ROUTES = Routes("vocab_gather_comm", {
     (6144, 2): "amd_kernels.embedding.vocab_gather_h6144",
@@ -73,7 +73,3 @@ def vocab_gather_blocker(gather, ids: torch.Tensor) -> str | None:
     if ids.device != gather.weight.device:
         return f"{op}: ids on {ids.device}, weight on {gather.weight.device}"
     return None
-
-
-vocab_gather_comm_unsupported_reason = renamed(vocab_gather_comm_blocker, "vocab_gather_comm_unsupported_reason")
-vocab_gather_unsupported_reason = renamed(vocab_gather_blocker, "vocab_gather_unsupported_reason")

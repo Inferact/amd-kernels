@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, available, prepare, renamed
+from amd_kernels.routes import Routes, available, prepare
 
 _NAMES = ("hidden", "world")
 _ROUTES = Routes("allreduce_attnres_rmsnorm",
@@ -74,8 +74,3 @@ def allreduce_attnres_rmsnorm_blocker(comm, partial, prefix, bank, norm_weight, 
         if w is not None and (w.numel() != h or w.dtype != partial.dtype or w.stride(-1) != 1 or w.device != dev):
             return f"{_OP}: weights must be contiguous bf16 [{h}]"
     return None
-
-
-attnres_comm_unsupported_reason = renamed(attnres_comm_blocker, "attnres_comm_unsupported_reason")
-allreduce_attnres_rmsnorm_unsupported_reason = renamed(allreduce_attnres_rmsnorm_blocker,
-                                                       "allreduce_attnres_rmsnorm_unsupported_reason")

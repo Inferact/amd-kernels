@@ -10,9 +10,7 @@ from .host import (
     vocab_gather_blocker,
     vocab_gather_comm,
     vocab_gather_comm_blocker,
-    vocab_gather_comm_unsupported_reason,
     vocab_gather_shapes,
-    vocab_gather_unsupported_reason,
 )
 
 __all__ = ["available", "prepare_vocab_gather_comm", "vocab_gather_blocker", "vocab_gather_comm",

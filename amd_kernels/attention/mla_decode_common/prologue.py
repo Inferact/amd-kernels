@@ -9,7 +9,7 @@ import functools
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _ROUTES = Routes(
     "qkv_a_norm_kv_insert",
@@ -195,8 +195,3 @@ def indexer_prep_kernel(*args, **kwargs):
     """The routed ``amd_kernels.warm_up`` entry (``.entry``) for these arguments."""
     q = args[0] if args else kwargs["q"]
     return _prep_host(q).indexer_prep
-
-
-qkv_a_norm_kv_insert_unsupported_reason = renamed(qkv_a_norm_kv_insert_blocker,
-                                                  "qkv_a_norm_kv_insert_unsupported_reason")
-indexer_prep_unsupported_reason = renamed(indexer_prep_blocker, "indexer_prep_unsupported_reason")

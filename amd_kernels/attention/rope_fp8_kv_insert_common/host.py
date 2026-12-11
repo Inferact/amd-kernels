@@ -3,7 +3,7 @@
 """Query RoPE + e4m3 quant and KV RoPE + e4m3 cache insert: routes a call by (heads, head dim, rotary dim) of ``q``
 and ``cos_sin_cache`` to the shape package (``_ROUTES``)."""
 
-from amd_kernels.routes import Routes, arity, check, previous_form
+from amd_kernels.routes import Routes, check
 
 _ROUTES = Routes("rope_fp8_kv_insert", {(64, 512, 64): "amd_kernels.attention.rope_fp8_kv_insert_h64_d512_rot64"},
                  ("heads", "dim", "rotary_dim"))
@@ -30,7 +30,6 @@ def _unsupported(q, kv_cache, cos_sin_cache) -> str | None:
     return None
 
 
-@previous_form(_unsupported, arity(3))
 def rope_fp8_kv_insert_blocker(q, kv, q_fp8, kv_cache, slot_mapping, positions, cos_sin_cache, kv_scale=None,
                                q_scale_inv=None, n_insert=None) -> str | None:  # fmt: skip
     """None when a package serves the query RoPE + e4m3 quant and the KV RoPE + e4m3 insert of these tensors."""
