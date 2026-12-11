@@ -74,6 +74,15 @@ def run(rank, errors):
         check(rank, dev, comm, 40, 16, ties=6, graph=True)
         check(rank, dev, comm, 24, 12, ties=4, graph=True)
         check(rank, dev, comm, 65, 10, ties=2, graph=True)
+        check(rank, dev, comm, 12, 17, ties=7, graph=False)
+        check(rank, dev, comm, 256, 18, ties=7, graph=True)
+        check(rank, dev, comm, 40, 20, ties=8, graph=True)
+        check(rank, dev, comm, 1, 19, ties=11, graph=False)
+        check(rank, dev, comm, 24, 25, ties=11, graph=True)
+        check(rank, dev, comm, 24, 21, ties=9, graph=False)
+        check(rank, dev, comm, 80, 22, ties=9, graph=True)
+        check(rank, dev, comm, 12, 23, ties=10, graph=False)
+        check(rank, dev, comm, 65, 24, ties=10, graph=True)
     comm.close()
 
 
