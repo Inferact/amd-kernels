@@ -43,7 +43,11 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   I 3072, dense down projection at I 6144).
 - [`gemm/mxfp8_n6144_k8192`](gemm/mxfp8_n6144_k8192/README.md): the full output projection of the sequence-parallel
   prefill.
+- [`gemm/mxfp8_n6144_k12288`](gemm/mxfp8_n6144_k12288/README.md): the rows of the 6144 x 12288 GEMM (TP1 dense MLP down).
+- [`gemm/mxfp8_n9216_k6144`](gemm/mxfp8_n9216_k6144/README.md): the rows of the 9216 x 6144 GEMM (TP1 dense QKV).
+- [`gemm/mxfp8_n9856_k6144`](gemm/mxfp8_n9856_k6144/README.md): the rows of the 9856 x 6144 GEMM (TP1 sparse QKV, native 128-col n_tail).
 - [`gemm/mxfp8_n12288_k6144`](gemm/mxfp8_n12288_k6144/README.md): the rows of the 12288 x 6144 GEMM.
+- [`gemm/mxfp8_n24576_k6144`](gemm/mxfp8_n24576_k6144/README.md): the rows of the 24576 x 6144 GEMM (TP1 dense MLP gate/up).
 - [`gemm/mxfp8_n25600_k6144`](gemm/mxfp8_n25600_k6144/README.md): the rows of the 25600 x 6144 GEMM (Engram `wkv`).
 - [`gemm/mxfp8_gateup_swiglu_n6144_k6144_i3072`](gemm/mxfp8_gateup_swiglu_n6144_k6144_i3072/README.md): dense MLP
   gate_up + SwiGLU at 1-8 rows (TP4).
@@ -105,6 +109,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`moe/mxfp4_h6144_i1536_e128_top4`](moe/mxfp4_h6144_i1536_e128_top4/README.md): the TP2 MoE block (I 1536 per rank):
   routed MXFP4 experts (A4W4) with the MXFP8 shared expert (a TP shard, or the full copy: its shard read in place,
   the whole expert on a sequence-parallel rank's own rows).
+- [`moe/mxfp4_h6144_i3072_e128_top4`](moe/mxfp4_h6144_i3072_e128_top4/README.md): the TP1 MoE block (I 3072 per rank):
+  routed MXFP4 experts (A4W4) with the MXFP8 shared expert.
 - [`moe/mxfp4_h5120_i2304_e48_top6`](moe/mxfp4_h5120_i2304_e48_top6/README.md): routed MXFP8 x MXFP4 experts, 48 local
   experts, top 6, H 5120 I 2304.
 - [`moe/mxfp4_h5120_i2304_e16_top3`](moe/mxfp4_h5120_i2304_e16_top3/README.md): routed MXFP8 x MXFP4 experts, 16 local

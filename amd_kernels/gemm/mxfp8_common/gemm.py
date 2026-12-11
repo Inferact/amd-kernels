@@ -105,7 +105,11 @@ _ROUTES = Routes(
         (6144, 4096): "amd_kernels.gemm.mxfp8_n6144_k4096.host",
         (6144, 6144): "amd_kernels.gemm.mxfp8_n6144_k6144.host",
         (6144, 8192): "amd_kernels.gemm.mxfp8_n6144_k8192.host",
+        (6144, 12288): "amd_kernels.gemm.mxfp8_n6144_k12288.host",
+        (9216, 6144): "amd_kernels.gemm.mxfp8_n9216_k6144.host",
+        (9856, 6144): "amd_kernels.gemm.mxfp8_n9856_k6144.host",
         (12288, 6144): "amd_kernels.gemm.mxfp8_n12288_k6144.host",
+        (24576, 6144): "amd_kernels.gemm.mxfp8_n24576_k6144.host",
         (25600, 6144): "amd_kernels.gemm.mxfp8_n25600_k6144.host",
         (32768, 1280): "amd_kernels.gemm.mxfp8_n32768_k1280.host",
     },
@@ -207,7 +211,7 @@ def parse_rows(text: str) -> dict[tuple[int, int, str], tuple[tuple[int, _Config
                 and config.waves_m == 2
                 and config.waves_n == 2
                 and config.split_k in (0, 1)
-                and shape[0] % 256 == 0
+                and shape[0] % 256 in (0, 128)
                 and shape[1] % 256 == 0
             ):
                 raise ValueError(f"Unsupported 4-wave MXFP8 GEMM config: {row}")
@@ -447,12 +451,13 @@ def _fourwave_launcher(
     xcd_swizzle: bool,
     nt: bool,
     tiles: tuple,
+    n_tail: bool,
     grid_max: int = 256,
 ):
     from .mxfp8_gemm_4wave import compile_mxfp8_gemm_4w
 
     return compile_mxfp8_gemm_4w(
-        K=k, use_xcd_remap=xcd_swizzle, store_nt=nt, tiles=tiles, grid_max=grid_max
+        K=k, use_xcd_remap=xcd_swizzle, store_nt=nt, tiles=tiles, n_tail=n_tail, grid_max=grid_max
     )
 
 
@@ -511,7 +516,7 @@ def _fourwave_plan(m: int, n: int, config: _Config) -> list[tuple[tuple, int, in
 
 def _launch_fourwave(config, activation, activation_scale, weight, weight_scale, out):
     """The persistent 4-wave kernel on the whole output (M any: rows beyond M read zero
-    and their stores are dropped by the buffer bounds; N % 256 == 0 by the row check)."""
+    and their stores are dropped by the buffer bounds; N % 256 in (0, 128) by the row check)."""
     from amd_kernels.common.tensor_shim import _run_compiled
 
     m, k = activation.shape
@@ -522,7 +527,9 @@ def _launch_fourwave(config, activation, activation_scale, weight, weight_scale,
     grid_max = _fourwave_grid_max()
     for tiles, tile_off, n_work in _fourwave_plan(m, n, config):
         _run_compiled(
-            _fourwave_launcher(k, config.xcd_swizzle != 0, config.kernel == _FOURWAVE_NT_KERNEL, tiles, grid_max),
+            _fourwave_launcher(
+                k, config.xcd_swizzle != 0, config.kernel == _FOURWAVE_NT_KERNEL, tiles, n % 256 != 0, grid_max
+            ),
             i8(activation), i8(weight), out.view(-1), u8(activation_scale), u8(weight_scale),
             m, n, tile_off, n_work, stream,
         )  # fmt: skip
