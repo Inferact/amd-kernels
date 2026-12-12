@@ -143,6 +143,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 
 ## Attention
 
+- [`attention/dcp8_context_gather_mla_idx`](attention/dcp8_context_gather_mla_idx/README.md):
+  eight-rank direct peer gather for MLA and indexer context rows.
 - [`attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16`](attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16/README.md):
   sparse prefill attention over the NVFP4 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2; bf16, fp16 or fp8 compute).
 - [`attention/nvfp4_sparse_decode_gqa16_d128_p128_top16`](attention/nvfp4_sparse_decode_gqa16_d128_p128_top16/README.md):
