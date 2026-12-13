@@ -164,3 +164,34 @@ def test_prefill_path_equals_fused_launch(experts):
     out = torch.empty((n, 8192), dtype=torch.bfloat16, device="cuda")
     host._experts_large(xc, xs, w, wt, ids, ns, EPS, out, 0)
     assert torch.equal(out, mxfp4_experts(xc, xs, w, wt, ids, ns, EPS))
+
+
+@torch.inference_mode()
+def test_prefill_above_2gib_slots_boundary(experts):
+    """Calls at n >= 16384 (where unchunked SLOTS would exceed 0x7FFFFFFF bytes) chunk cleanly without corruption."""
+    _, w, ns = experts
+    n = 16384
+    xc, xs = make_activation(n, seed=16384)
+    ids, wt = make_routes(n, "uniform", seed=16384)
+    ids[0] = -1
+    ids[-1] = -1
+    got = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS)
+    half = n // 2
+    ref_lo = mxfp4_experts(xc[:half], xs[:half], w, wt[:half], ids[:half], ns, EPS)
+    ref_hi = mxfp4_experts(xc[half:], xs[half:], w, wt[half:], ids[half:], ns, EPS)
+    assert torch.equal(got[:half], ref_lo)
+    assert torch.equal(got[half:], ref_hi)
+    assert (got[0] == 0).all() and (got[-1] == 0).all()
+
+
+@torch.inference_mode()
+def test_zero_eps_unrouted_slots_no_nan(experts):
+    """Unrouted slots contribute zero even with eps == 0.0 (no 0 * rsq(0) NaN)."""
+    _, w, ns = experts
+    n = 32
+    xc, xs = make_activation(n, seed=21)
+    ids, wt = make_routes(n, "uniform", seed=21)
+    ids[::3] = -1
+    got = mxfp4_experts(xc, xs, w, wt, ids, ns, 0.0)
+    assert torch.isfinite(got.float()).all()
+    assert (got[::3] == 0).all()

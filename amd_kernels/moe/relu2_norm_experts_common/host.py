@@ -61,13 +61,28 @@ def relu2_norm_experts_blocker(x, x_scales, w, topk_weights, topk_ids, norm_scal
     key = _ROUTES.owner(type(w))
     if key is None:
         return f"{_OP}: weights {type(w).__name__} not built by relu2_norm_expert_weights"
+    if x.ndim != 2 or x.shape[1] != key[0] or not x.is_contiguous():
+        return f"{_OP}: x must be contiguous [rows, {key[0]}]"
     n = x.shape[0]
+    host = _ROUTES.package(key).host
+    if x_scales is None:
+        x_reason = None if x.dtype == torch.bfloat16 else f"{_OP}: x without scales must be bf16"
+    else:
+        scale_dtypes = (torch.uint8,) + ((torch.float8_e8m0fnu,) if hasattr(torch, "float8_e8m0fnu") else ())
+        x_reason = first(
+            None if x.dtype in (torch.float8_e4m3fn, torch.uint8) else f"{_OP}: x with scales must be e4m3 or uint8",
+            None if (x_scales.ndim == 2 and tuple(x_scales.shape) == (n, key[0] // 32)
+                     and x_scales.dtype in scale_dtypes and x_scales.is_contiguous())
+            else f"{_OP}: x_scales must be contiguous e8m0 [rows, {key[0] // 32}]",
+        )
     return first(
         _static(*key, w.n_experts, n),
-        None if x.ndim == 2 and x.shape[1] == key[0] else f"{_OP}: x must be [rows, {key[0]}]",
-        None if x_scales is not None or x.dtype == torch.bfloat16 else f"{_OP}: x without scales must be bf16",
+        x_reason,
+        None if not (kwargs.get("return_slots", False) and n > host.MAX_TOKENS)
+        else f"{_OP}: return_slots requires rows <= {host.MAX_TOKENS}",
         None if tuple(topk_ids.shape) == (n, key[2]) else f"{_OP}: topk_ids must be [rows, {key[2]}]",
-        None if topk_weights.dtype == torch.float32 else f"{_OP}: topk_weights must be fp32",
+        None if tuple(topk_weights.shape) == (n, key[2]) and topk_weights.dtype == torch.float32
+        else f"{_OP}: topk_weights must be fp32 [rows, {key[2]}]",
         None if (norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
                  and tuple(norm_scale.shape) == (w.n_experts, key[0])) else
         f"{_OP}: norm_scale must be contiguous fp32 [{w.n_experts}, {key[0]}]",

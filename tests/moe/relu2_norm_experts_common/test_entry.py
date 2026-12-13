@@ -55,11 +55,27 @@ def test_call_is_the_package_call(weights, m):
 def test_reasons(weights):
     ck, w, _ = weights
     x = torch.zeros(4, 8192, device="cuda", dtype=torch.bfloat16)
+    xc, xs = wl.make_activation(4)
     ids, tw = wl.make_routes(4)
     ns = wl.make_norm_scale()
     assert "no kernel for hidden=8192, inter=4096, top_k=6" in prepare_relu2_norm_expert_weights(*ck, 6)
     assert "tokens outside" in prepare_relu2_norm_expert_weights(*ck, 8, tokens=1 << 20)
+    assert "x must be contiguous" in relu2_norm_experts_blocker(torch.zeros((), device="cuda", dtype=torch.bfloat16),
+                                                                None, w, tw, ids, ns, wl.EPS)
+    assert "x must be contiguous" in relu2_norm_experts_blocker(x.t().contiguous().t(), None, w, tw, ids, ns, wl.EPS)
     assert "x without scales must be bf16" in relu2_norm_experts_blocker(x.float(), None, w, tw, ids, ns, wl.EPS)
+    assert "x with scales must be" in relu2_norm_experts_blocker(x, xs, w, tw, ids, ns, wl.EPS)
+    assert "x_scales must be contiguous" in relu2_norm_experts_blocker(xc, xs[:, :128], w, tw, ids, ns, wl.EPS)
+    assert "x_scales must be contiguous" in relu2_norm_experts_blocker(xc, xs.float(), w, tw, ids, ns, wl.EPS)
+    assert "x_scales must be contiguous" in relu2_norm_experts_blocker(xc, xs.t().contiguous().t(), w, tw, ids, ns,
+                                                                       wl.EPS)
     assert "topk_ids must be" in relu2_norm_experts_blocker(x, None, w, tw, ids[:, :4], ns, wl.EPS)
+    assert "topk_weights must be" in relu2_norm_experts_blocker(x, None, w, tw[:, :4], ids, ns, wl.EPS)
+    assert "topk_weights must be" in relu2_norm_experts_blocker(x, None, w, tw.half(), ids, ns, wl.EPS)
     assert "norm_scale must be" in relu2_norm_experts_blocker(x, None, w, tw, ids, ns[:4], wl.EPS)
     assert "not built by" in relu2_norm_experts_blocker(x, None, object(), tw, ids, ns, wl.EPS)
+    big_x = torch.zeros(1025, 8192, device="cuda", dtype=torch.bfloat16)
+    big_ids = torch.zeros(1025, 8, device="cuda", dtype=torch.int32)
+    big_tw = torch.ones(1025, 8, device="cuda", dtype=torch.float32)
+    assert "return_slots requires" in relu2_norm_experts_blocker(big_x, None, w, big_tw, big_ids, ns, wl.EPS,
+                                                                 return_slots=True)

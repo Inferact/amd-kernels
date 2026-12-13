@@ -139,6 +139,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   (`mxfp4_experts`, `expert_parallel`, `prepare_expert_parallel`).
 - [`moe/mxfp4_moe_common`](moe/mxfp4_moe_common/README.md): the MXFP4 MoE entry of the 6144-hidden TP shards
   (`mxfp4_moe`, `prepare_mxfp4_moe_weights`).
+- [`moe/relu2_norm_experts_common`](moe/relu2_norm_experts_common/README.md): gate-only ReLU² MXFP4 routed-expert
+  entries with per-expert output RMSNorm (`relu2_norm_experts`, `prepare_relu2_norm_expert_weights`).
 
 ## Attention
 

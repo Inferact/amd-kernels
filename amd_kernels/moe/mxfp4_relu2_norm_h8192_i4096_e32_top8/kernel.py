@@ -240,7 +240,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
     nacc = mr * ni
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
     pitch = bm * 128  # one ring stage: bm rows x one 128-K step
-    sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 160 B)
+    sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 256 B)
     lds = max(4 * nacc * 64 * 16 if kw > 1 else 0, nbuf * pitch + (sc_rounds * nwv * 1024 if nbuf else 0), 16)
     st_kw = {"cache_modifier": SC1} if signal else {}
 
@@ -253,7 +253,9 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
         mb, nb = rb // (I // tn), rb % (I // tn)
         nr = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(NV[0]))))
         e_raw = fx.Int32(EIDS[mb])  # read beside NV and the neighbours' ids, used below them
-        e_prev, e_next = fx.Int32(EIDS[(mb > 0).select(mb - 1, mb)]), fx.Int32(EIDS[mb + 1])
+        if const_expr(hot):
+            e_prev = fx.Int32(EIDS[(mb > 0).select(mb - 1, mb)])
+            e_next = fx.Int32(EIDS[(mb + 1 < nmb).select(mb + 1, mb)])
         expert = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(e_raw)))
 
         def run(wcm):
@@ -280,7 +282,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
                         t_d = fx.Int32(IDS[mb * bm + (d // 2) * 16 + l16]) & 0xFFFFFF
                         dma_src.append(t_d * H + (d % 2) * 64 + q16 * 16)
 
-                    # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B, row n // 10 (rows past the tile
+                    # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B, row n // 16 (rows past the tile
                     # read a valid row and land in the padding)
                     sc_src = []
                     for q in range_constexpr(sc_rounds):
@@ -455,7 +457,9 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
 
         if mb * bm < nr:
             if const_expr(hot):
-                if (e_prev == e_raw) | (e_next == e_raw):
+                has_prev = (mb > 0) & (e_prev == e_raw)
+                has_next = ((mb + 1) * bm < nr) & (e_next == e_raw)
+                if has_prev | has_next:
                     run(0)
                 else:
                     run(2)
@@ -492,7 +496,9 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
         l16, q16 = lane % 16, lane // 16
         mb, nb = rb // (H // tn), rb % (H // tn)
         nv_raw, e_raw = fx.Int32(NV[0]), fx.Int32(EIDS[mb])  # all four reads are in flight before the first is used
-        e_prev, e_next = fx.Int32(EIDS[(mb > 0).select(mb - 1, mb)]), fx.Int32(EIDS[mb + 1])
+        if const_expr(hot):
+            e_prev = fx.Int32(EIDS[(mb > 0).select(mb - 1, mb)])
+            e_next = fx.Int32(EIDS[(mb + 1 < nmb).select(mb + 1, mb)])
         nr = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(nv_raw)))
         expert = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(e_raw)))
 
@@ -643,7 +649,9 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
             # an expert with several blocks reads its weights once per block: cached loads let concurrent blocks
             # share them in L2, a lone block streams them non-temporally
             if const_expr(hot):
-                if (e_prev == e_raw) | (e_next == e_raw):
+                has_prev = (mb > 0) & (e_prev == e_raw)
+                has_next = ((mb + 1) * bm < nr) & (e_next == e_raw)
+                if has_prev | has_next:
                     run(0)
                 else:
                     run(2)
@@ -726,7 +734,8 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
                     tot = fx.Float32(llvm.load(T.f32, _lds_ptr(base, s * 4), alignment=4))
                     for w in range_constexpr(1, waves):
                         tot = tot + fx.Float32(llvm.load(T.f32, _lds_ptr(base, (w * TOPK + s) * 4), alignment=4))
-                    rstd.append(fx.Float32(fx.rocdl.rsq(T.f32, _raw(tot / fx.Float32(float(H)) + eps))))
+                    r_val = fx.Float32(fx.rocdl.rsq(T.f32, _raw(tot / fx.Float32(float(H)) + eps)))
+                    rstd.append(routed[i][s].select(r_val, fx.Float32(0.0)))
                 fx.gpu.barrier()  # every wave read the partials before the next token overwrites them
                 for p in range_constexpr(passes):
                     c = tx + p * threads
@@ -1036,85 +1045,3 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
             grid=((1 + n_tok) if quant else 1, 1, 1), block=(THREADS, 1, 1), stream=stream)
     launch_sort.kernel_name = name
     return launch_sort
-
-
-@functools.cache
-@launcher
-def compile_blocks(*, block_m, max_rows, quant=False, ne=E):
-    """Workgroup 0: the block table of rows already sorted by expert, ``offs[e]`` the first row of expert ``e`` and
-    ``offs[ne]`` the row count: an expert's rows fill its blocks of ``block_m`` in order, the last block is padded.
-    Outputs as ``compile_sort`` with ``ids[row]`` = the input row (slot 0; padding rows: ``n_rows``). ``quant``:
-    workgroups 1..n_rows quantize the bf16 rows ``X`` (those below ``offs[ne]``) as ``compile_sort`` does."""
-    assert block_m in (16, 32, 64, 128)
-    assert ne <= NE_MAX
-    nb = max_rows // block_m + ne
-    ms = nb * block_m
-    shift = block_m.bit_length() - 1
-    name = f"moe_blocks_e{ne}_bm{block_m}_nb{nb}" + ("_quant" if quant else "")
-
-    @fx.struct
-    class Shared:
-        off: fx.Array[fx.Int32, 64]
-        bend: fx.Array[fx.Int32, 64]
-        nvs: fx.Array[fx.Int32, 4]
-        blk: fx.Array[fx.Int32, nb + 1]
-
-    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
-    def kernel(OFFS: fx.Tensor, RW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
-               X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_rows: fx.Int32):
-        smem = fx.SharedAllocator().allocate(Shared).peek()
-        tx = fx.thread_idx.x
-        bid = fx.Int32(fx.block_idx.x)
-        if bid == 0:
-            lane = tx % 64
-            wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
-            off, bend, blk = smem.off.ptr, smem.bend.ptr, smem.blk.ptr
-            ids_r = buffer_ops.create_buffer_resource(IDS, max_size=False, num_records_bytes=ms * 4)
-            w_r = buffer_ops.create_buffer_resource(WT, max_size=False, num_records_bytes=ms * 4)
-            e_r = buffer_ops.create_buffer_resource(EIDS, max_size=False, num_records_bytes=nb * 4)
-            rw_r = buffer_ops.create_buffer_resource(RW, max_size=False, num_records_bytes=n_rows * 4)
-            if wave == 0:
-                lo = fx.Int32(OFFS[(lane < ne).select(lane, fx.Int32(ne))])
-                hi = fx.Int32(OFFS[(lane < ne).select(lane + 1, fx.Int32(ne))])
-                blocks = (lane < ne).select((hi - lo + (block_m - 1)) >> shift, fx.Int32(0))
-                end = _wave_incl_scan(blocks)
-                off[lane] = lo
-                bend[lane] = end
-                if lane == 63:
-                    NV[0] = end << shift
-                    smem.nvs.ptr[0] = end
-            fx.gpu.barrier()
-            total = fx.Int32(smem.nvs.ptr[0])
-            for j in range_constexpr((nb + THREADS - 1) // THREADS):
-                b = tx + j * THREADS
-                e = fx.Int32(0)
-                for sh in range_constexpr(5, -1, -1):  # the experts whose blocks all end by b: b's expert is the next
-                    cand = e + (1 << sh)
-                    e = ((cand <= ne) & (fx.Int32(bend[cand - 1]) <= b)).select(cand, e)
-                if b < nb:
-                    blk[b] = e
-                buffer_ops.buffer_store(e, e_r, b, mask=b < total)
-            fx.gpu.barrier()
-            for j in range_constexpr((ms + THREADS - 1) // THREADS):
-                r = tx + j * THREADS
-                b = r >> shift
-                e = fx.Int32(blk[(b < nb).select(b, fx.Int32(nb))])
-                first = (e == 0).select(fx.Int32(0), fx.Int32(bend[(e > 0).select(e - 1, fx.Int32(0))]))
-                src = fx.Int32(off[e]) + (b - first) * block_m + (r & (block_m - 1))
-                real = (b < total) & (src < fx.Int32(off[e + 1]))
-                buffer_ops.buffer_store(real.select(src, n_rows), ids_r, r, mask=r < (total << shift))
-                weight = fx.Float32(buffer_ops.buffer_load(rw_r, real.select(src, fx.Int32(0)), vec_width=1,
-                                                           dtype=fx.Float32))
-                buffer_ops.buffer_store(real.select(weight, fx.Float32(0)), w_r, r, mask=r < (total << shift))
-        else:
-            if const_expr(quant):
-                if bid - 1 < fx.Int32(OFFS[ne]):
-                    _quant_tile(bid - 1, X, XQ, XS, n_rows)
-
-    @flyc.jit
-    def launch_blocks(OFFS: fx.Tensor, RW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
-                      X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_rows: fx.Int32, stream: fx.Stream):
-        kernel(OFFS, RW, IDS, WT, EIDS, NV, X, XQ, XS, n_rows).launch(
-            grid=((1 + n_rows) if quant else 1, 1, 1), block=(THREADS, 1, 1), stream=stream)
-    launch_blocks.kernel_name = name
-    return launch_blocks
