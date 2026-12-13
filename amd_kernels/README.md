@@ -285,6 +285,9 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   (`attnres_comm`): (hidden, world size) -> package and the reason a call has no kernel.
 - [`norm/allreduce_attnres_rmsnorm_h7168_ranks8`](norm/allreduce_attnres_rmsnorm_h7168_ranks8/README.md): eight-rank
   all-reduce + AttnRes block mix + RMSNorm of a decode step (hidden 7168, bf16).
+- [`norm/ergo_boundary_common`](norm/ergo_boundary_common/README.md): the all-reduce + Ergo sublayer boundary entry
+  (`ergo_boundary_comm`, `allreduce_residual_norm_blocker`): (hidden, world size) -> package and the reason a call has
+  no kernel.
 - [`norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8`](norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/README.md):
   eight-rank all-reduce + Ergo sublayer boundary (shared-expert norm, post norm, gated residual, next input norm).
 - [`norm/rmsnorm_mxfp8_common`](norm/rmsnorm_mxfp8_common/README.md): RMSNorm + MXFP8 and dual RMSNorm entries.

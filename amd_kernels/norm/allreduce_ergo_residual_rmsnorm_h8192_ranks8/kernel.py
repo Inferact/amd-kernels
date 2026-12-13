@@ -214,8 +214,6 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD):
                 for q in range_constexpr(len(flat)):
                     mbox_store(addrs[q], empty, oks[q])
             fx.rocdl.s_waitcnt(lgkmcnt=0)
-            if tx == NC:
-                buffer_ops.buffer_store(e + 1, cr, row)
 
         def compute():
             """The eight compute waves: send phase 1, receive phase 2, the boundary."""
@@ -292,7 +290,9 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD):
 
         if tx >= NC:
             exchange()
-            fx.gpu.barrier()  # the compute waves' read of the own slices
+            fx.gpu.barrier()  # the compute waves' read of the own slices (and every wave has read counts[row])
+            if tx == NC:
+                buffer_ops.buffer_store(e + 1, cr, row)
             for _ in range_constexpr(nin + 1):  # their block sums
                 fx.gpu.barrier()
         else:

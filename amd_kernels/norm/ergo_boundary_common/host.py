@@ -58,10 +58,15 @@ def allreduce_residual_norm_blocker(comm, partial, residual, post_weight, branch
     if not comm.bufs:
         return f"{_OP}: communicator is closed"
     host = _ROUTES.package(key)
-    h, dev, m = key[0], comm.device, partial.shape[0]
+    h, dev = key[0], comm.device
+    if partial.ndim != 2 or partial.shape[1] != h:
+        return f"{_OP}: partial must be [rows, {h}]"
+    m = partial.shape[0]
     tensors = [partial, residual] + ([shared] if shared is not None else [])
+    weights = [post_weight, branch_coef, residual_coef, next_weight]
+    if shared is not None and shared_scale is not None:
+        weights.append(shared_scale)
     return first(
-        None if partial.ndim == 2 and partial.shape[1] == h else f"{_OP}: partial must be [rows, {h}]",
         None if 1 <= m <= host.MAX_ROWS else f"{_OP}: {m} rows (the kernel takes 1..{host.MAX_ROWS})",
         None if all(t.is_contiguous() and t.device == dev and tuple(t.shape) == (m, h) for t in tensors) else
         f"{_OP}: partials and residual must be contiguous [rows, {h}] on the communicator device",
@@ -69,5 +74,14 @@ def allreduce_residual_norm_blocker(comm, partial, residual, post_weight, branch
         and (shared is None or shared.dtype == torch.bfloat16) else
         f"{_OP}: partials bf16, residual fp32",
         None if shared is None or shared_scale is not None else f"{_OP}: a shared partial needs shared_scale",
+        None if all(w is not None and w.numel() == h and w.dtype == torch.float32
+                    and w.is_contiguous() and w.device == dev for w in weights) else
+        f"{_OP}: weights and coefficients must be contiguous fp32 [{h}] on the communicator device",
+        None if residual_out is None or (residual_out.dtype == torch.float32 and residual_out.is_contiguous()
+                                         and residual_out.device == dev and tuple(residual_out.shape) == (m, h)) else
+        f"{_OP}: residual_out must be contiguous fp32 [rows, {h}] on the communicator device",
+        None if next_input is None or (next_input.dtype == torch.bfloat16 and next_input.is_contiguous()
+                                       and next_input.device == dev and tuple(next_input.shape) == (m, h)) else
+        f"{_OP}: next_input must be contiguous bf16 [rows, {h}] on the communicator device",
         _ROWS[(comm.world, shared is not None)].blocker(_OP, m),
     )

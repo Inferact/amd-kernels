@@ -37,7 +37,7 @@ def _release(ptr, peer):
 def _mode(comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared=None,
           shared_scale=None, residual_out=None, next_input=None):
     """What a call fixes about its kernel besides the row count (``amd_kernels.warm_up``)."""
-    return shared is not None
+    return (comm.world, shared is not None)
 
 
 def _sizes(mode):
@@ -89,10 +89,10 @@ class ErgoBoundaryComm:
                 residual_out=None, next_input=None):
         if not self.bufs:
             raise RuntimeError("communicator is closed")
+        if x.ndim != 2 or not (0 < x.shape[0] <= MAX_ROWS and x.shape[1] == H):
+            raise ValueError(f"expected 1..{MAX_ROWS} rows of hidden {H}")
         m = x.shape[0]
         dev = self.device
-        if not (0 < m <= MAX_ROWS and tuple(x.shape) == (m, H)):
-            raise ValueError(f"expected 1..{MAX_ROWS} rows of hidden {H}")
         tensors = [(x, torch.bfloat16), (residual, torch.float32)] + ([(shared, torch.bfloat16)] if shared is not None
                                                                      else [])
         for t, dt in tensors:
@@ -109,9 +109,10 @@ class ErgoBoundaryComm:
         if next_input is None:
             next_input = torch.empty_like(x)
         if not (residual_out.shape == residual.shape and residual_out.dtype == torch.float32
-                and residual_out.is_contiguous() and next_input.shape == x.shape
-                and next_input.dtype == torch.bfloat16 and next_input.is_contiguous()):
-            raise ValueError("residual_out fp32 and next_input bf16, contiguous [rows, 8192]")
+                and residual_out.is_contiguous() and residual_out.device == dev
+                and next_input.shape == x.shape and next_input.dtype == torch.bfloat16
+                and next_input.is_contiguous() and next_input.device == dev):
+            raise ValueError("residual_out fp32 and next_input bf16, contiguous [rows, 8192] on the device")
         _run_compiled(
             K.compile_allreduce_ergo_residual_rmsnorm(shared is not None, self.world), m, self.rank, x.data_ptr(),
             shared.data_ptr() if shared is not None else 0, self.buf_table.data_ptr(), self.counts.data_ptr(),

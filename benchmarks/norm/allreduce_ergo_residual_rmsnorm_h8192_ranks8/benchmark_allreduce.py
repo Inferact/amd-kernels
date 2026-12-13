@@ -80,7 +80,7 @@ def worker(rank, errors, m, shared, rounds):
         med = [statistics.median(v) for v in vals]
         best = min(vals[1])
         print(json.dumps(dict(rows=m, shared=shared, sets=n, stock_us=round(med[0], 2), fused_us=round(best, 2),
-                              fused_median_us=round(med[1], 2), speedup=round(med[0] / best, 3))), flush=True)
+                              fused_median_us=round(med[1], 2), speedup=round(med[0] / med[1], 3))), flush=True)
     comm.close()
     ca.close()
 

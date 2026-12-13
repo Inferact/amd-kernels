@@ -4,7 +4,6 @@
 
 Adapted from norm/allreduce_attnres_rmsnorm_h7168_ranks8/norm_math.py of this repository.
 """
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
 from flydsl._mlir import ir
@@ -56,10 +55,6 @@ def rsq(x):
     return fx.Float32(_rocdl_ops.rsq(T.f32, as_ir_value(x)))
 
 
-def exp2(x):
-    return fx.Float32(_rocdl_ops.exp2(T.f32, as_ir_value(x)))
-
-
 def sel(p, a):
     """a[p] for a runtime p in [0, len(a))."""
     out = a[-1]
@@ -104,22 +99,3 @@ def lds_store16(addr, v):
 
 def lds_load16(addr):
     return Vec(_llvm.load(T.vec(4, T.i32), lds_ptr(addr), alignment=16))
-
-
-def lds_arrive(addr):
-    """Add 1 to the LDS counter at ``addr`` (release: this wave's earlier LDS writes are visible first)."""
-    _llvm.AtomicRMWOp(_llvm.AtomicBinOp.add, lds_ptr(addr), fx.Int32(1).ir_value(), _llvm.AtomicOrdering.release,
-                      syncscope="workgroup", alignment=4)
-
-
-def _lds_read_counter(addr):
-    return fx.Int32(_llvm.AtomicRMWOp(_llvm.AtomicBinOp.add, lds_ptr(addr), fx.Int32(0).ir_value(),
-                                      _llvm.AtomicOrdering.acquire, syncscope="workgroup", alignment=4).result)
-
-
-@flyc.jit
-def lds_wait(addr, target):
-    """Spin until the LDS counter at ``addr`` reaches ``target`` (acquire: later LDS reads stay after it)."""
-    f = _lds_read_counter(addr)
-    while f < fx.Int32(target):
-        f = _lds_read_counter(addr)
