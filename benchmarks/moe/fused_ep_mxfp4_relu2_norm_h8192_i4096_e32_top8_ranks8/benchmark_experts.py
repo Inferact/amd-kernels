@@ -175,6 +175,7 @@ def main():
             xs, ws, ids = make_inputs(counts[rank], route, rank, world, dev, args.ninputs, 5000)
             base = {"own": counts[rank], "mean": -(-sum(counts) // world), "max": max(counts)}[args.hint_from]
             hint = int(args.hint * base) or None
+            q = None
             if args.baseline:
 
                 def call(i, xs=xs, ws=ws, ids=ids):
@@ -202,7 +203,7 @@ def main():
             for g in gs[:10]:
                 g.replay()
             barrier()
-            graphs[route] = (gs, (xs, ws, ids))
+            graphs[route] = (gs, (xs, q, ws, ids))
         samples = {r: [] for r in routes}
         for r in routes + routes[::-1]:
             samples[r].append(timed(graphs[r][0], args.reps, dev, world, args.chain))

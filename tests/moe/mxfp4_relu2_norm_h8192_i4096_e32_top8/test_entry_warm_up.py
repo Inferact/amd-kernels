@@ -39,6 +39,16 @@ def scenario():
             bad.append(n)
         if not torch.equal(out, mxfp4_experts(x, None, w, tw, ids, ns, wl.EPS)):
             mismatch.append(n)
+    # return_slots=True warms up only decode tiers (<= MAX_TOKENS) and never hits the prefill assert
+    for n in (37, 448):
+        x = torch.randn((n, 8192), device="cuda").bfloat16()
+        ids, tw = wl.make_routes(n, seed=n + 100)
+        before = len(late)
+        slots = mxfp4_experts(x, None, w, tw, ids, ns, wl.EPS, return_slots=True)
+        if len(late) > before:
+            bad.append(-n)
+        if slots.shape != (n, 8, 8192):
+            mismatch.append(-n)
     torch.cuda.synchronize()
     return {"late": bad, "mismatch": mismatch, "reported": warm_up.late_compiles(), "warmed": len(warm_up.warmed())}
 
@@ -51,7 +61,7 @@ def test_first_call_with_out_warms_up(tmp_path):
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     result = json.loads(proc.stdout.strip().splitlines()[-1])
     assert result["late"] == [] and result["mismatch"] == [] and result["reported"] == 0, result
-    assert result["warmed"] == 1, result
+    assert result["warmed"] == 2, result
 
 
 if __name__ == "__main__":

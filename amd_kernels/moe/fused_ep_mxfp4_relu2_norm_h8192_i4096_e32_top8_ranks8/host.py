@@ -26,9 +26,12 @@ DISPATCH = (
     (48, (16, 4, 3, 2, 0, 256, 4, 0, False, 4, 512)),
     (160, (32, 1, 3, 4, 3, 256, 4, 3, True, 4, 256)),
     (192, (32, 1, 3, 4, 3, 256, 4, 3, True, 4, 512)),
-    (448, (64, 1, 2, 4, 4, 256, 3, 6, True, 8, 256)),
     (MAX_TOKENS, (64, 1, 2, 4, 4, 256, 3, 6, True, 8, 256)),
 )
+# Cross-rank wire-protocol invariant: each producer rank's GEMM2 writes H // tn2 square-sum partials per token into
+# the owner's inbox, and the owner's _reduce_tile reads H // tn2 partials using its own tier's tn2. Ranks with unequal
+# token counts may pick different DISPATCH tiers, so every tier must share one tn2.
+assert len({cfg[5] for _, cfg in DISPATCH}) == 1
 
 
 def sized_tokens(m: int, rows_hint=None) -> int:
@@ -37,11 +40,11 @@ def sized_tokens(m: int, rows_hint=None) -> int:
     from 9 tokens the 32-row tier (bm 32, 160) is no slower than the 16-row one when routing is uniform and 25 % faster
     when it is not (T 16 hot 155 us against 206); from 49 tokens the 8-wave 64-row tier costs 3 % uniform and saves 6 %
     (zipf) and 25 % (hot)."""
-    s = max(m, min(2 * m, DISPATCH[-2][0]), min(rows_hint or 0, MAX_TOKENS), 1)
+    s = max(m, min(2 * m, 448), min(rows_hint or 0, MAX_TOKENS), 1)
     if m > 8:
         s = max(s, DISPATCH[3][0])
     if m > 48:
-        s = max(s, DISPATCH[3][0] + 1)
+        s = max(s, DISPATCH[4][0] + 1)
     return s
 
 

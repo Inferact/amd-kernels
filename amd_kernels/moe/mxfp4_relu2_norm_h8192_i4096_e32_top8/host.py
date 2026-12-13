@@ -15,8 +15,10 @@ from .kernel import (E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine, compi
 
 MAX_TOKENS = 1024
 # Prefill-size calls (``MAX_TOKENS`` < n <= ``MAX_CALL_TOKENS``): quant, a device-side sort (torch), GEMM1, GEMM2 and
-# the combine as separate launches. The bound keeps the slot offsets ``n * 8 * 8192`` within 32 bits.
-MAX_CALL_TOKENS = (1 << 31) // (TOPK * H) - 1
+# the combine as separate launches. Each chunk keeps ``SLOTS`` (``[n, 8, 8192]`` bf16) under 2 GiB (0x7FFFFFFF) so
+# buffer_ops OOB masking remains exact.
+MAX_SLOTS_TOKENS = (1 << 31) // (TOPK * H * 2) - 1
+MAX_CALL_TOKENS = 32768
 # (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs, GEMM1 ring stages, GEMM2 columns, GEMM2 prefetch, GEMM2
 # ring stages, cached weight loads, waves per workgroup, combine threads); bm 64 measured fastest at 2K-16K tokens
 LARGE_CONFIG = (64, 1, 3, 4, 3, 256, 4, 3, 3, 8, 256)
@@ -89,7 +91,9 @@ def _activation(x, x_scales):
         dev = x.device
         return (torch.empty(x.shape, dtype=torch.uint8, device=dev),
                 torch.empty((x.shape[0], H // 32), dtype=torch.uint8, device=dev), True)
-    assert x_scales is not None and x.is_contiguous() and x_scales.is_contiguous()
+    assert (x.dtype in (torch.float8_e4m3fn, torch.uint8) and x_scales is not None
+            and x.is_contiguous() and x_scales.is_contiguous()
+            and x_scales.shape == (x.shape[0], H // 32) and x_scales.element_size() == 1)
     return x.view(torch.uint8), x_scales.view(torch.uint8), False
 
 
@@ -237,7 +241,7 @@ def sort_rows(topk_ids, topk_weights, block_m, ne=E, expert_offset=0):
     return ids[:ms], wts[:ms], eids, padded.sum().view(1).int()
 
 
-def _experts_large(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset):
+def _experts_large_chunk(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset):
     n = x.shape[0]
     ne = w.n_experts
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cthreads = LARGE_CONFIG
@@ -258,6 +262,19 @@ def _experts_large(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out,
     return out
 
 
+def _experts_large(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset):
+    n = x.shape[0]
+    if n <= MAX_SLOTS_TOKENS:
+        return _experts_large_chunk(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
+    n_chunks = (n + MAX_SLOTS_TOKENS - 1) // MAX_SLOTS_TOKENS
+    step = (n + n_chunks - 1) // n_chunks
+    for lo in range(0, n, step):
+        hi = min(lo + step, n)
+        _experts_large_chunk(x[lo:hi], None if x_scales is None else x_scales[lo:hi], w,
+                             topk_weights[lo:hi], topk_ids[lo:hi], norm_scale, eps, out[lo:hi], expert_offset)
+    return out
+
+
 def _mode(x, x_scales, *args, **kwargs):
     """What a call fixes about its kernels besides the row count (``amd_kernels.warm_up``): bf16 or MXFP8 rows,
     slots or the combined rows, the local expert count."""
@@ -272,5 +289,9 @@ def _inputs(mode, n, x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, **
             norm_scale, eps), {k: v for k, v in kwargs.items() if k != "out"}  # ``out`` holds the caller's row count
 
 
-mxfp4_experts = entry("moe/mxfp4_relu2_norm_h8192_i4096_e32_top8", mode=_mode, sizes=lambda mode: WARM_UP_TOKENS,
-                      inputs=_inputs)(mxfp4_experts)
+mxfp4_experts = entry(
+    "moe/mxfp4_relu2_norm_h8192_i4096_e32_top8",
+    mode=_mode,
+    sizes=lambda mode: tuple(t for t in WARM_UP_TOKENS if t <= MAX_TOKENS) if mode[1] else WARM_UP_TOKENS,
+    inputs=_inputs,
+)(mxfp4_experts)

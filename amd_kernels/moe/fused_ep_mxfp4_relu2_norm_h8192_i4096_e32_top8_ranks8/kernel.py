@@ -303,7 +303,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
     nacc = mr * ni
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
     pitch = bm * 128  # one ring stage: bm rows x one 128-K step
-    sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 160 B)
+    sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 256 B)
     lds = max(4 * nacc * 64 * 16 if kw > 1 else 0, nbuf * pitch + (sc_rounds * nwv * 1024 if nbuf else 0), 16)
     arena = world * TM
     st_kw = {"cache_modifier": SC1}
@@ -347,7 +347,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                     t_d = row_arena((d // 2) * 16 + l16)
                     dma_src.append(t_d * H + (d % 2) * 64 + q16 * 16)
 
-                # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B, row n // 10 (rows past the tile
+                # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B, row n // 16 (rows past the tile
                 # read a valid row and land in the padding)
                 sc_src = []
                 for q in range_constexpr(sc_rounds):
@@ -1141,7 +1141,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
 
         if (nblk == 0) & (bid == 0):
             if tx < world:
-                    _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
+                _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
 
         item = plan_word(128)
         tg1 = fx.Int64(0)

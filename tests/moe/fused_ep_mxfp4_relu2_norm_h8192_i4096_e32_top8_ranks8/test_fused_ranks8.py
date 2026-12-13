@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import ExpertParallel, ExpertWeights
 from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import reference as ref
+from tests.multi_gpu import run_on_gpus
 from tests.multi_gpu8 import run_on_8_gpus
 
 from . import workload as wl
@@ -26,11 +27,12 @@ def _cos(a, b):
 def worker(rank, errors, epr, cases, graph_cases, fp8=False):
     from flydsl.compiler.jit_function import MlirCompiler
 
+    world = dist.get_world_size()
     dev = torch.device("cuda", torch.cuda.current_device())
-    raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
+    raws = [wl.make_experts(100 + r, dev, epr) for r in range(world)]
     w = ExpertWeights.from_row_major(*raws[rank])
-    ns = wl.make_norm_scale(epr * WORLD, dev)
-    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr)
+    ns = wl.make_norm_scale(epr * world, dev)
+    ep = ExpertParallel(rank, world, dist.group.WORLD, dev, epr=epr)
     ep.warm_up(w, fp8_return=fp8)
     orig = MlirCompiler.compile
 
@@ -41,11 +43,11 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False):
     try:
         for ci, (kind, counts, bf16, bad_ids) in enumerate(cases):
             m = counts[rank]
-            ids, tw = wl.make_routes(max(m, 1), WORLD, kind, 31 * ci + rank, dev, epr)
+            ids, tw = wl.make_routes(max(m, 1), world, kind, 31 * ci + rank, dev, epr)
             ids, tw = ids[:m], tw[:m]
             if bad_ids and m > 2:
                 ids[1, 2] = -1
-                ids[2, 0] = epr * WORLD + 5
+                ids[2, 0] = epr * world + 5
             x, codes, scales = wl.make_tokens(max(m, 1), 77 * ci + rank, dev)
             x, codes, scales = x[:m], codes[:m], scales[:m]
             args = (x, None) if bf16 else (codes, scales)
@@ -79,14 +81,14 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False):
         for graph_counts in graph_cases:
             m = graph_counts[rank]
             sx, _, _ = wl.make_tokens(max(m, 1), 5 + rank, dev)
-            sids, stw = wl.make_routes(max(m, 1), WORLD, "uniform", 9 + rank, dev, epr)
+            sids, stw = wl.make_routes(max(m, 1), world, "uniform", 9 + rank, dev, epr)
             sx, sids, stw = sx[:m], sids[:m], stw[:m]
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
                 gout = ep(sx, None, w, stw, sids, ns, wl.EPS, fp8_return=fp8)
             for seed in (1, 2, 3):
                 nx, _, _ = wl.make_tokens(max(m, 1), seed * 10 + rank, dev)
-                nids, ntw = wl.make_routes(max(m, 1), WORLD, "uniform", seed * 10 + rank, dev, epr)
+                nids, ntw = wl.make_routes(max(m, 1), world, "uniform", seed * 10 + rank, dev, epr)
                 sx.copy_(nx[:m])
                 sids.copy_(nids[:m])
                 stw.copy_(ntw[:m])
@@ -121,6 +123,16 @@ def test_ranks8_experts33():
 
 
 def test_ranks8_fp8_return():
-    cases = [("uniform", [64] * WORLD, True, False), ("skew", [192] * WORLD, False, False),
+    cases = [("uniform", [64] * WORLD, True, True), ("skew", [192] * WORLD, False, False),
              ("hot", [0, 5, 300, 64, 1, 0, 128, 33], True, False), ("uniform", [1024] * WORLD, True, False)]
     run_on_8_gpus(worker, 32, cases, [[64] * WORLD, [768, 1, 0, 33, 200, 64, 5, 128]], True, timeout=2400)
+
+
+def test_ranks4_experts32():
+    cases = [("uniform", [32] * 4, True, True), ("hot", [0, 64, 128, 5], False, False)]
+    run_on_gpus(worker, 32, cases, [[32] * 4], world=4, timeout=1800)
+
+
+def test_ranks2_experts32():
+    cases = [("uniform", [32] * 2, True, True), ("skew", [64, 0], False, False)]
+    run_on_gpus(worker, 32, cases, [[32] * 2], world=2, timeout=1800)

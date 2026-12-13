@@ -11,12 +11,14 @@ from amd_kernels.moe import (prepare_relu2_norm_expert_weights, relu2_norm_exper
 from amd_kernels.routes import available
 from tests.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import workload as wl
 
-pytestmark = pytest.mark.skipif(not available(), reason="needs gfx950 with FlyDSL")
+needs_gpu = pytest.mark.skipif(not available(), reason="needs gfx950 with FlyDSL")
 KEY = (8192, 4096, 8)
 
 
 @pytest.fixture(scope="module")
 def weights():
+    if not available():
+        pytest.skip("needs gfx950 with FlyDSL")
     from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import ExpertWeights
 
     ck = wl.make_experts()
@@ -29,6 +31,7 @@ def test_shapes():
     assert KEY in relu2_norm_experts_shapes()
 
 
+@needs_gpu
 def test_weights_are_the_package_weights(weights):
     _, w, ref = weights
     assert all(torch.equal(getattr(w, k), getattr(ref, k)) for k in ("w1", "w1_scale", "w2", "w2_scale"))
@@ -36,6 +39,7 @@ def test_weights_are_the_package_weights(weights):
     assert shuffled.w1.data_ptr() == w.w1.data_ptr() and shuffled.n_experts == w.n_experts
 
 
+@needs_gpu
 @pytest.mark.parametrize("m", [1, 1024])
 def test_call_is_the_package_call(weights, m):
     from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import mxfp4_experts
@@ -52,17 +56,34 @@ def test_call_is_the_package_call(weights, m):
     assert torch.equal(out, direct)
 
 
+@needs_gpu
 def test_reasons(weights):
     ck, w, _ = weights
     x = torch.zeros(4, 8192, device="cuda", dtype=torch.bfloat16)
+    xc, xs = wl.make_activation(4)
     ids, tw = wl.make_routes(4)
     ns = wl.make_norm_scale()
     assert "no kernel for hidden=8192, inter=4096, top_k=6" in prepare_relu2_norm_expert_weights(*ck, 6)
     assert "tokens outside" in prepare_relu2_norm_expert_weights(*ck, 8, tokens=1 << 20)
+    assert "x must be contiguous" in relu2_norm_experts_blocker(torch.zeros((), device="cuda", dtype=torch.bfloat16),
+                                                                None, w, tw, ids, ns, wl.EPS)
+    assert "x must be contiguous" in relu2_norm_experts_blocker(x.t().contiguous().t(), None, w, tw, ids, ns, wl.EPS)
     assert "x without scales must be bf16" in relu2_norm_experts_blocker(x.float(), None, w, tw, ids, ns, wl.EPS)
+    assert "x with scales must be" in relu2_norm_experts_blocker(x, xs, w, tw, ids, ns, wl.EPS)
+    assert "x_scales must be contiguous" in relu2_norm_experts_blocker(xc, xs[:, :128], w, tw, ids, ns, wl.EPS)
+    assert "x_scales must be contiguous" in relu2_norm_experts_blocker(xc, xs.float(), w, tw, ids, ns, wl.EPS)
+    assert "x_scales must be contiguous" in relu2_norm_experts_blocker(xc, xs.t().contiguous().t(), w, tw, ids, ns,
+                                                                       wl.EPS)
     assert "topk_ids must be" in relu2_norm_experts_blocker(x, None, w, tw, ids[:, :4], ns, wl.EPS)
+    assert "topk_weights must be" in relu2_norm_experts_blocker(x, None, w, tw[:, :4], ids, ns, wl.EPS)
+    assert "topk_weights must be" in relu2_norm_experts_blocker(x, None, w, tw.half(), ids, ns, wl.EPS)
     assert "norm_scale must be" in relu2_norm_experts_blocker(x, None, w, tw, ids, ns[:4], wl.EPS)
     assert "not built by" in relu2_norm_experts_blocker(x, None, object(), tw, ids, ns, wl.EPS)
+    big_x = torch.zeros(1025, 8192, device="cuda", dtype=torch.bfloat16)
+    big_ids = torch.zeros(1025, 8, device="cuda", dtype=torch.int32)
+    big_tw = torch.ones(1025, 8, device="cuda", dtype=torch.float32)
+    assert "return_slots requires" in relu2_norm_experts_blocker(big_x, None, w, big_tw, big_ids, ns, wl.EPS,
+                                                                 return_slots=True)
 
 
 def test_expert_parallel_reasons():
