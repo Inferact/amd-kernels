@@ -112,9 +112,10 @@ class StoreCLds(StoreCLdsBase):
     over ceil(16 * 2 n_b / 64) reads; lanes past the block repeat a piece (the same bytes
     to the same address)."""
 
-    def __init__(self, C, c_rows, c_cols, c_idx_fn, lds_base_ptr, wave_id, n_a, n_b, nt=False):
+    def __init__(self, C, c_rows, c_cols, c_idx_fn, lds_base_ptr, wave_id, n_a, n_b, nt=False, n_tail=False):
         self.c_cols = c_cols
         self.c_rows = c_rows
+        self.n_tail = n_tail
         self.c_idx_fn = c_idx_fn
         self.n_a = n_a
         self.n_b = n_b

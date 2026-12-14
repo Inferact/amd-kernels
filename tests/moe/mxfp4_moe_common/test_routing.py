@@ -45,7 +45,7 @@ def test_table_and_signatures():
                         (E.mxfp4_moe_weights, E.mxfp4_moe_weights_blocker),
                         (E.mxfp4_moe_weights, E.prepare_mxfp4_moe_weights)):
         assert inspect.signature(blocker).parameters == inspect.signature(op).parameters
-    assert E.mxfp4_moe_shapes() == {(6144, 768, 128, 4), (6144, 1536, 128, 4)}
+    assert E.mxfp4_moe_shapes() == {(6144, 768, 128, 4), (6144, 1536, 128, 4), (6144, 3072, 128, 4)}
 
 
 @pytest.mark.parametrize("key", KEYS, ids=[str(k[1]) for k in KEYS])

@@ -274,7 +274,10 @@ def test_entry_graph_kernel_count(reqs):
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         graph.replay()
         torch.cuda.synchronize()
-    kernels = [e for e in prof.key_averages() if "index_score" in e.key or "index_top16" in e.key]
+    avgs = prof.key_averages()
+    if not any(e.self_device_time_total > 0 for e in avgs):
+        pytest.skip("torch.profiler captured no device events")
+    kernels = [e for e in avgs if "index_score" in e.key or "index_top16" in e.key]
     assert len(kernels) == 2 and all(e.count == 1 for e in kernels), [(e.key, e.count) for e in kernels]
     scorer = next(e.key for e in kernels if "index_score" in e.key)
     assert ("index_score_page_d128" in scorer) == (reqs in (1, 3))

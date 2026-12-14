@@ -157,6 +157,9 @@ def test_xcd_order_launched(reqs, ql, hmax, xcd):
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         nvfp4_index_score_rows(iq, cache, sc, bt, seq, 0, 1, query_len=ql, max_seq_len=hmax)
         torch.cuda.synchronize()
-    names = [e.key for e in prof.key_averages() if "index_score" in e.key]
+    avgs = prof.key_averages()
+    if not any(e.self_device_time_total > 0 for e in avgs):
+        pytest.skip("torch.profiler captured no device events")
+    names = [e.key for e in avgs if "index_score" in e.key]
     assert len(names) == 1, names
     assert ("_xcd" in names[0]) == xcd, names

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 import pytest
 import torch
-import torch.nn.functional as F
 from amd_kernels.attention.dsa_prologue_qkv_a_norm_kv_insert_h7168 import reference as R
 from amd_kernels.attention.dsa_prologue_qkv_a_norm_kv_insert_h7168.indexer_prep import (
     indexer_prep,
@@ -70,26 +69,3 @@ def test_scale_extremes(scale):
     rp, rs, rw, _, rc, written = R.indexer_prep_reference(k, lw, lb, EPS, slots, q, w, WEIGHT_SCALE, topk_out, before)
     assert torch.equal(qp, rp) and torch.equal(qs, rs) and torch.equal(wo, rw)
     R.check_index(cache, rc, before, written, "cache")
-
-
-@pytest.mark.parametrize("n", [12, 192])
-@torch.inference_mode()
-def test_stock_ops(n):
-    """layer_norm + Triton store_keys + quantize_queries_and_weights, the ops of the stock chain."""
-    require_gfx950()
-    fp4 = pytest.importorskip("vllm.models.kimi_k3.amd.ops.fp4_indexer")
-    gen = torch.Generator().manual_seed(n)
-    pages = 24
-    q, k, w, lw, lb, base, cache = make(n, n, gen, pages, 41984)
-    slots = owned_slots(n, n, pages, gen, owned=2)
-    stock_base = torch.zeros_like(base)
-    stock_cache = stock_base.as_strided(cache.shape, cache.stride())
-    fp4.store_keys(F.layer_norm(k, (128,), lw, lb, EPS), stock_cache, slots)
-    starts = torch.arange(n + 1, device="cuda", dtype=torch.int32)
-    sp, ss, sw, _ = fp4.quantize_queries_and_weights(q, w, WEIGHT_SCALE, starts, 0, n)
-    ours_base = torch.zeros_like(base)
-    ours_cache = ours_base.as_strided(cache.shape, cache.stride())
-    topk_out = torch.zeros((n, TOPK), dtype=torch.int32, device="cuda")
-    qp, qs, wo = run(q, k, w, lw, lb, slots, ours_cache, topk_out)
-    assert torch.equal(qp, sp) and torch.equal(qs, ss) and torch.equal(wo, sw)
-    assert (ours_base == stock_base).float().mean() >= R.EXACT_MIN

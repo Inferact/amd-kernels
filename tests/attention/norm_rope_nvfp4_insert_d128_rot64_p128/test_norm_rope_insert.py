@@ -224,15 +224,16 @@ def test_streaming_q_store_contract(m):
 
 
 def test_insert_blocker():
-    """The served layers (TP4, TP2) fit; another head set, head dim, RoPE, index-q dtype or cos / sin cache gets a
+    """The served layers (TP4, TP2, TP1) fit; another head set, head dim, RoPE, index-q dtype or cos / sin cache gets a
     reason, the warm-up compiles nothing for it and the entries assert it (host only)."""
     cache = torch.zeros(8, ROT, dtype=torch.bfloat16)
-    for heads in (TP4, TP2):
+    tp1 = (64, 4, 4)
+    for heads in (TP4, TP2, tp1):
         assert host.insert_blocker(*heads, ROT) is None
         assert host.insert_blocker(*heads, ROT, head_dim=D, index_head_dim=D, neox=True,
                                    index_q_dtype=torch.float8_e4m3fn, cos_sin_cache=cache) is None
     for args, kw, word in [
-        ((64, 4, 4, ROT), {}, "heads"),
+        ((128, 8, 8, ROT), {}, "heads"),
         ((32, 2, 4, ROT), {}, "heads"),  # TP2 with the context-parallel indexer
         ((32, 1, 1, ROT), {}, "heads"),
         ((16, 1, 4, ROT), {}, "heads"),
@@ -247,9 +248,9 @@ def test_insert_blocker():
     ]:
         why = host.insert_blocker(*args, **kw)
         assert why is not None and word in why, (args, kw, why)
-    why = host.insert_blocker(64, 4, 4, ROT)
-    assert host.warmup_prefill_kernels(64, 4, 4, device=torch.device("cpu")) == why
-    nq, nkv, niq = 64, 4, 4
+    why = host.insert_blocker(128, 8, 8, ROT)
+    assert host.warmup_prefill_kernels(128, 8, 8, device=torch.device("cpu")) == why
+    nq, nkv, niq = 128, 8, 8
     qkv = torch.zeros(1, (nq + 2 * nkv + niq + 1) * D, dtype=torch.bfloat16)
     w = torch.zeros(D, dtype=torch.bfloat16)
     one = torch.ones(())
