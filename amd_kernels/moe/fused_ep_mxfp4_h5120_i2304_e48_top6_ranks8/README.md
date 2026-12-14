@@ -33,14 +33,14 @@ caller's own); a pool with it takes MXFP8 rows only and at most 62 (`NE_MAX - 1`
 8 x MI355X, MXFP8 rows, graph replay of 32 distinct calls over 4 weight sets (3.6 GB per rank, read cold), us per
 call (max over ranks), median of 18 rounds from two same-process A/B batches with the arm order reversed; zipf = Zipf
 1.2 expert popularity, hot = every route on rank 0. Cells: the baseline (this package's kernel on amd-kernels main
-before these changes) / this kernel / this kernel with the FP8 shared expert in the launch (up to 448 tokens);
-the first two bit-identical.
+ce97074) / this kernel / this kernel with the FP8 shared expert in the launch (up to 512 tokens); the first two
+bit-identical.
 
-| T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 512 | 768 |
-|---|---|---|---|---|---|---|---|---|---|
-| uniform | 48.7 / 48.6 / 48.2 | 146.3 / 144.3 / 150.5 | 158.0 / 156.0 / 164.1 | 169.8 / 168.6 / 175.6 | 180.5 / 177.4 / 185.9 | 190.8 / 187.4 / 195.1 | 232.2 / 224.0 / 230.8 | 332.5 / 265.7 / - | 390.9 / 327.7 / - |
-| zipf | 43.1 / 41.7 / 41.7 | 108.6 / 106.5 / 116.5 | 136.7 / 135.2 / 141.1 | 171.8 / 161.1 / 169.8 | 229.8 / 211.5 / 222.2 | 283.5 / 248.3 / 261.4 | 434.0 / 368.4 / 380.6 | 618.5 / 459.9 / - | 820.8 / 625.6 / - |
-| hot | 111.3 / 112.0 / 111.6 | 155.6 / 153.4 / 162.7 | 206.4 / 204.0 / 210.4 | 238.1 / 217.1 / 225.9 | 411.1 / 359.8 / 369.4 | 579.8 / 494.0 / 508.7 | 1048.3 / 911.3 / 921.4 | 1348.1 / 1129.6 / - | 1986.5 / 1678.0 / - |
+| T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 480 | 512 | 768 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| uniform | 49.3 / 48.9 / 48.5 | 147.4 / 145.8 / 152.2 | 159.2 / 158.2 / 166.4 | 170.6 / 170.1 / 178.5 | 181.6 / 179.3 / 188.0 | 191.9 / 189.5 / 197.2 | 234.3 / 226.7 / 232.4 | 276.9 / 250.9 / 273.4 | 306.2 / 274.5 / 301.6 | 356.6 / 325.9 / - |
+| zipf | 43.3 / 42.0 / 42.2 | 109.3 / 107.8 / 118.0 | 139.3 / 137.9 / 143.5 | 174.0 / 163.4 / 173.0 | 233.0 / 213.2 / 224.3 | 287.7 / 248.3 / 261.7 | 442.7 / 367.7 / 381.6 | 521.8 / 429.3 / 446.5 | 547.5 / 450.5 / 469.4 | 764.2 / 622.7 / - |
+| hot | 112.5 / 112.2 / 110.7 | 155.9 / 154.6 / 160.9 | 207.1 / 204.0 / 209.0 | 238.5 / 217.4 / 223.8 | 411.0 / 360.3 / 366.7 | 579.8 / 493.9 / 506.2 | 1049.1 / 911.4 / 920.2 | 1265.7 / 1148.5 / 1156.6 | 1347.6 / 1203.8 / 1215.9 | 1766.4 / 1671.8 / - |
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
