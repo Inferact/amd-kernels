@@ -28,13 +28,13 @@ calls every layer (idle ranks with 0 rows); a call returns only after every rank
 8 x MI355X, bf16 rows, graph replay of 32 distinct calls over 4 weight sets (3.6 GB per rank, read cold), us per
 call (max over ranks), median of 18 rounds from two same-process A/B batches with the arm order swapped; zipf = Zipf
 1.2 expert popularity, hot = every route on rank 0. Cells: the baseline (this package's kernel on amd-kernels
-main before these changes) / this kernel; outputs bit-identical.
+main ce97074) / this kernel; outputs bit-identical.
 
 | T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 512 | 768 |
 |---|---|---|---|---|---|---|---|---|---|
-| uniform | 46.9 / 46.9 | 144.1 / 142.5 | 156.3 / 154.8 | 168.5 / 167.7 | 179.6 / 177.2 | 189.3 / 186.6 | 232.2 / 223.0 | 325.1 / 264.7 | 380.7 / 327.0 |
-| zipf | 41.0 / 40.2 | 107.4 / 104.9 | 136.4 / 133.3 | 171.7 / 159.9 | 231.9 / 212.7 | 286.1 / 249.0 | 436.3 / 368.0 | 608.1 / 460.2 | 811.5 / 626.4 |
-| hot | 111.2 / 111.7 | 154.4 / 152.9 | 205.5 / 203.2 | 237.7 / 216.0 | 411.9 / 358.3 | 582.4 / 492.9 | 1048.9 / 911.4 | 1334.3 / 1131.1 | 1966.5 / 1680.2 |
+| uniform | 47.2 / 47.2 | 146.0 / 144.1 | 158.9 / 157.0 | 170.8 / 170.1 | 182.0 / 180.0 | 191.7 / 189.6 | 235.1 / 227.1 | 307.9 / 275.2 | 352.9 / 326.0 |
+| zipf | 41.4 / 40.4 | 108.2 / 106.9 | 138.7 / 137.1 | 174.0 / 163.2 | 234.6 / 215.2 | 287.9 / 249.8 | 443.5 / 368.1 | 547.2 / 450.7 | 761.5 / 622.5 |
+| hot | 112.2 / 112.5 | 156.6 / 155.3 | 207.4 / 205.2 | 239.2 / 219.1 | 413.6 / 361.7 | 583.2 / 495.5 | 1050.4 / 913.3 | 1350.1 / 1205.5 | 1775.0 / 1676.8 |
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
