@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# _dcp_a2a_unpack_combine_kernel of Inferact/moo vllm/v1/attention/ops/dcp.py at a3b845e226, its base-2, packed-LSE
+# _dcp_a2a_unpack_combine_kernel of vLLM vllm/v1/attention/ops/dcp.py (vllm-project/vllm b26e084013), its base-2, packed-LSE
 # (LSE_PACK_DIM=2), no-LSE-output case: the combine the kernel matches bit for bit, for CI without vLLM.
 """vLLM's DCP a2a unpack-combine in Triton, base-2 LSEs packed as two bf16 words."""
 import triton
