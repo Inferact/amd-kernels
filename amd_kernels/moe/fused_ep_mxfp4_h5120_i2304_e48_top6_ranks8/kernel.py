@@ -58,6 +58,7 @@ SYS = 0x11  # sc0 | sc1: system-coherent loads / write-through stores
 READY_STRIDE = 256  # bytes between two blocks' counters (ready count, then consumer count)
 TRACE = False  # True: phase timestamps of every workgroup (benchmark_timeline.py sets it before the first compile)
 TRACE_WORDS = 32  # i32 words per workgroup, from word 4096 of the local state: 16 i64 timestamps and sums
+SPIN_TRAP = 0  # > 0 (debug builds): s_trap after that many polls of the dispatch's ack wait; 0: no bound
 TM = 1024  # tokens per rank the arenas hold
 CNT_STRIDE = 256  # bytes between two expert counters: one remote atomic stream per memory channel
 CTL_CNT = 0  # control words (uncached memory the peers write): per call parity 64 expert counters,
@@ -110,7 +111,10 @@ _ALU_CROSSES = 0x406  # sched_barrier mask: VALU, SALU, transcendental may cross
 
 # bm 128 pins each MFMA result quad q to v[128 + 4q] (GEMM1 32 quads, GEMM2 16), inside the empty-tile skip branch
 # only: unpinned, the accumulators interleave with the operand ring in the 256 VGPRs of two waves per SIMD and
-# spill; a pin on the accumulator before the branch or on the merged value after it splits the K loop's branches
+# spill; a pin on the accumulator before the branch or on the merged value after it splits the K loop's branches.
+# gfx950, FlyDSL 0.5.5, bm 128 spilled VGPRs / scratch bytes per lane: 2 / 12 (MXFP8 rows) and 3 / 16 (bf16 rows)
+# with this pin, 7 / 32 unpinned; pinned before / after the branch 0-3 spills, but 1129 -> ~4280 branches and
+# 0.4-1.1 % slower. All bm 128 MFMAs write v[128:256).
 PIN_VGPR_BM, PIN_VGPR_BASE = 128, 128
 
 
@@ -1111,8 +1115,12 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                                 buffer_ops.buffer_store(word, rsr, row * (H // 128) + c // 8, mask=okc & (tx % 8 == 0),
                                                         cache_modifier=SYS)
                         if late:
-                            # route kk - 1's rows are acknowledged once at most route kk's stores are outstanding
-                            # (in-order completion); the wave counts itself for it in LDS
+                            # route kk - 1's rows are acknowledged once at most route kk's stores are outstanding;
+                            # the wave counts itself for it in LDS. Vector memory instructions complete in issue
+                            # order, reads and writes mixed (CDNA4 ISA, VM_CNT; buffer ops only, flat ops may
+                            # complete out of order), so the load_row(token + 1) prefetch issued before them is
+                            # covered too. A write counts once it reaches L2; one sender's xGMI traffic arrives in
+                            # issue order (measured on MI355X, not a documented guarantee)
                             if const_expr(kk > 0):
                                 if go:
                                     fx.rocdl.s_waitcnt(vmcnt=2 * passes)
@@ -1144,6 +1152,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                     kp = ((k > j) & (ej >= 0) & (ej < epr * world) & (ej // epr == dk)).select(fx.Int32(j), kp)
                 slot_a = vk.select(tt * TOPK + kp, fx.Int32(0))
                 pend = vk
+                polls = fx.Int32(0)
                 while fx.rocdl.ballot(T.i64, pend) != 0:
                     na = fx.Int32(llvm.load(T.i32, _lds_ptr(base, ACKED + slot_a * 4), alignment=4, volatile_=True))
                     rdy = pend & (na == pw // 64)
@@ -1152,6 +1161,11 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                     pend = pend & ~rdy
                     if fx.rocdl.ballot(T.i64, pend) != 0:
                         fx.rocdl.s_sleep(1)
+                        if const_expr(SPIN_TRAP > 0):
+                            # a miscount of the acks (passes, stores per pass) traps instead of hanging
+                            polls = polls + 1
+                            if polls >= SPIN_TRAP:
+                                llvm.inline_asm(None, [], "s_trap 2", "", has_side_effects=True)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
         if tx == 0:
@@ -1352,6 +1366,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                             c = (rem > 0).select((rem << 3) | y, fx.Int32(0))
                             best = (c > best).select(c, best)
                         if best > 0:
+                            # one steal attempt, deliberately: when it loses the race (qs >= the queue's size) the
+                            # workgroup retires even if another queue still has items; their owners drain them, at
+                            # the cost of some tail imbalance (a retry over the next candidates is not measured)
                             ys = best & (XCDS - 1)
                             qs = _atomic_agent(llvm.AtomicBinOp.add, q_addr(ys), 1)
                             res = (qs < q_size(ys)).select((qs << 3) | ys, fx.Int32(-1))
