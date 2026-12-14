@@ -168,18 +168,18 @@ class ExpertParallel:
         """A collective before graph capture: runs every variant (token-count tier x MXFP8 / bf16 rows) once on batches
         nobody routes, so nothing compiles while serving; ``fp8_return`` as the calls will use it."""
         dev = self.device
-        first = {}
-        for m in range(1, MAX_TOKENS + 1):
-            first.setdefault(config_for(sized_tokens(m)), m)
+        seen = {}
+        for bound, cfg in DISPATCH:
+            seen.setdefault(cfg, bound)
         scale = torch.zeros((self.epr * self.world, H), dtype=torch.float32, device=dev)
-        for m in first.values():
-            ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
-            tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
-            self(torch.zeros((m, H), dtype=torch.bfloat16, device=dev), None, w, tw, ids, scale, 1e-6,
-                 fp8_return=fp8_return)
-            self(torch.zeros((m, H), dtype=torch.float8_e4m3fn, device=dev),
-                 torch.zeros((m, H // 32), dtype=torch.uint8, device=dev), w, tw, ids, scale, 1e-6,
-                 fp8_return=fp8_return)
+        ids = torch.full((1, TOPK), -1, dtype=torch.int32, device=dev)
+        tw = torch.zeros((1, TOPK), dtype=torch.float32, device=dev)
+        x_bf16 = torch.zeros((1, H), dtype=torch.bfloat16, device=dev)
+        x_fp8 = torch.zeros((1, H), dtype=torch.float8_e4m3fn, device=dev)
+        xs = torch.zeros((1, H // 32), dtype=torch.uint8, device=dev)
+        for bound in seen.values():
+            self(x_bf16, None, w, tw, ids, scale, 1e-6, rows_hint=bound, fp8_return=fp8_return)
+            self(x_fp8, xs, w, tw, ids, scale, 1e-6, rows_hint=bound, fp8_return=fp8_return)
         torch.cuda.synchronize(dev)
         dist.barrier(group=self.group)
 

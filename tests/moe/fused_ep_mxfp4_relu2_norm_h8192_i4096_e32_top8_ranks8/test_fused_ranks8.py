@@ -98,6 +98,12 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False):
                 torch.cuda.synchronize()
                 if not torch.equal(gout, eager):
                     errors.append(f"rank {rank}: graph of {graph_counts} replay {seed} differs from eager")
+        # rows_hint landing in DISPATCH[4] (161..192) must already be compiled by warm_up
+        hx, hc, hs = wl.make_tokens(16, 404 + rank, dev)
+        hids, htw = wl.make_routes(16, world, "uniform", 404 + rank, dev, epr)
+        ep(hx, None, w, htw, hids, ns, wl.EPS, rows_hint=180, fp8_return=fp8)
+        ep(hc, hs, w, htw, hids, ns, wl.EPS, rows_hint=180, fp8_return=fp8)
+        torch.cuda.synchronize()
     finally:
         MlirCompiler.compile = orig
 
