@@ -154,7 +154,7 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     assert moe.expert_parallel_blocker(0, 8, "g", "d", **kw) is None
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw)[2] == {"epr": 48}
     assert "no shared expert" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_expert=True)
-    ep.host.SHARED_TOKENS = 448
+    ep.host.SHARED_TOKENS = 512
     sx = {"epr": 48, "shared_expert": True}
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_expert=True)[2] == sx
     assert "experts per rank" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=63,
