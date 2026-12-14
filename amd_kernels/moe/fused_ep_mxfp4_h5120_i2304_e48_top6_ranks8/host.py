@@ -130,7 +130,9 @@ class ExpertWeights:
 
     def with_shared_expert(self, w13, w13_scale, w2, w2_scale) -> "ExpertWeights":
         """These local experts followed by the FP8 shared expert (``fp8_shared_layout``'s inputs) in new tensors (a copy
-        of the local experts; ``self`` can be freed after)."""
+        of the local experts; ``self`` can be freed after). A load holds one layer's local experts twice while it builds
+        them (about 0.94 GiB per GPU at 49 local experts), if the caller frees each layer's old tensors before the next
+        (as the vLLM path does)."""
         assert not self.shared_expert and self.w13.numel() <= (NE_MAX - 1) * 2 * I * (H // 2)
         parts = (self.w13, self.w13_scale, self.w2, self.w2_scale)
         extra = fp8_shared_layout(w13, w13_scale, w2, w2_scale)
