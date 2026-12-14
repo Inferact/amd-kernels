@@ -7,7 +7,7 @@ routed by (K, bf16 columns) (``_SPLIT``)."""
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Prepared, Routes, Rows, check, first, previous_form
+from amd_kernels.routes import Prepared, Routes, Rows, check, first
 
 _ROUTES = Routes(
     "bf16_gemm",
@@ -67,11 +67,6 @@ def _call(x, weight, out) -> str | None:
     return None
 
 
-def _weight_form(args, kwargs) -> bool:
-    return len(args) == 1 or (len(args) == 2 and args[1] is None) or "bias" in kwargs
-
-
-@previous_form(bf16_gemm_weight_blocker, _weight_form)
 def bf16_gemm_blocker(x, weight, out=None, *, shuffled: bool = False) -> str | None:
     """None when a package serves ``x @ W^T`` for this call and beats the served GEMM at ``x``'s row count."""
     key = tuple(weight.shape)
@@ -145,11 +140,6 @@ def _split_blocker(x, weight, na: int) -> str | None:
     return None
 
 
-def _na_form(args, kwargs) -> bool:
-    return len(args) == 3 and type(args[2]) is int
-
-
-@previous_form(_split_blocker, _na_form)
 def bf16_gemm_f32_bf16_blocker(x, weight, out_a, out_b) -> str | None:
     """None when a package serves one bf16 GEMM over ``weight`` [na + nb, K] writing the first na columns into
     ``out_a`` (fp32) and the last nb into ``out_b`` (bf16)."""

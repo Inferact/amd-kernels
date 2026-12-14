@@ -12,10 +12,10 @@ plus `merge_dcp_scores` (AITER top-k values, a Triton owned-slot select, a Trito
 the 2048th score in rank-major position order, NaN below -inf, only live candidates emitted, local index `j` mapped to
 `block_table[row, j // page_size] * block_stride + j % page_size`). Every other element of `slots` is unspecified.
 
-One workgroup per row and one all-to-all round in the common case: each rank pushes its keys in the highest bins of a
-histogram (a fixed 2 KB block per peer), every rank finds the exact threshold from the received keys, and rows whose
-planes are too skewed take a second round (and, if needed, a third), chosen identically on all ranks. No flags: receivers poll the
-pushed words. Protocol and hazards: module docstring of `kernel.py`.
+One workgroup per row and one all-to-all round in the common case: each rank pushes its highest keys, up to 512, cut
+at a key prefix by a two-level histogram (a fixed 2 KB block per peer), every rank finds the exact threshold from the
+received keys, and rows whose planes are too skewed take two more rounds, chosen identically on all ranks. No flags:
+receivers poll the pushed words. Protocol and hazards: module docstring of `kernel.py`.
 
 ## Entry points
 

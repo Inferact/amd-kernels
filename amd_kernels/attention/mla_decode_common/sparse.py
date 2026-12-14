@@ -4,7 +4,7 @@
 pre-quantized ``q8`` form matches on (heads, record bytes)."""
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _ROUTES = Routes("fp8_sparse_mla_decode",
                  {(96, 576, 656): "amd_kernels.attention.fp8_sparse_mla_decode_dcp8_h96_kv512_top2048"},
@@ -62,7 +62,3 @@ def fp8_sparse_mla_decode_kernel(*args, **kwargs):
 
 def _bind(q, kv_cache, indptr, slots, sm_scale, out=None, q8=None):
     return q, kv_cache, q8
-
-
-fp8_sparse_mla_decode_unsupported_reason = renamed(fp8_sparse_mla_decode_blocker,
-                                                   "fp8_sparse_mla_decode_unsupported_reason")

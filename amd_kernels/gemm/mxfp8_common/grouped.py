@@ -4,7 +4,7 @@
 of the weight to the shape package (``_ROUTES``); the MXFP8-out op takes the rows above that package's ``MAX_M`` to
 the batched package (``_LARGE_M``), which reads the same layouts."""
 
-from amd_kernels.routes import Prepared, Routes, check, first, previous_form
+from amd_kernels.routes import Prepared, Routes, check, first
 
 _NAMES = ("groups", "n", "k")
 _ROUTES = Routes("mxfp8_grouped_gemm", {(8, 1024, 4096): "amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096"}, _NAMES)
@@ -33,11 +33,6 @@ def _rows(m: int, key, mxfp8_out: bool) -> str | None:
     return None if 1 <= m <= limit else f"mxfp8_grouped_gemm: {m} rows outside 1..{limit}"
 
 
-def _integer_form(m: int, groups: int, n: int, k: int) -> str | None:
-    return _rows(m, (groups, n, k), False)
-
-
-@previous_form(_integer_form)
 def mxfp8_grouped_gemm_blocker(x, x_scale, weight, weight_scale, out=None) -> str | None:
     """None when a package serves this grouped GEMM with bf16 out."""
     return _rows(x.shape[0], _key(weight, weight_scale), False)

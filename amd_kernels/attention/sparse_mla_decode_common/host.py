@@ -3,7 +3,7 @@
 """Sparse MLA decode with the inverse-RoPE MXFP8 epilogue: routes a call by (query heads, head dim) of ``q`` to the
 shape package (``_ROUTES``)."""
 
-from amd_kernels.routes import Routes, Rows, check, first, previous_form
+from amd_kernels.routes import Routes, Rows, check, first
 
 _ROUTES = Routes("sparse_mla_decode", {(64, 512): "amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64"},
                  ("heads", "dim"))
@@ -29,12 +29,6 @@ def _unsupported(q, main_cache, num_heads=None, keys_per_row=None) -> str | None
     return None
 
 
-def _ints(args, kwargs) -> bool:
-    return 2 <= len(args) <= 4 and all(a is None or type(a) is int for a in args[2:]) and set(kwargs) <= {
-        "num_heads", "keys_per_row"}
-
-
-@previous_form(_unsupported, _ints)
 def sparse_mla_decode_blocker(q, main_cache, main_indptr=None, main_indices=None, extra_cache=None,
                               extra_indptr=None, extra_indices=None, attn_sink=None, softmax_scale=None,
                               q_scale=None, kv_scale=None, positions=None, cos_sin=None, out_codes=None,

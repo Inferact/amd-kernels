@@ -125,14 +125,3 @@ def test_entry_import_imports_no_shape_package():
             "print(sorted(m for m in sys.modules if m.startswith('amd_kernels.sampling.top_p_mask_f32')))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "[]"
-
-
-def test_old_name_aliases_the_blocker():
-    from amd_kernels.sampling.top_p_mask_common import top_p_mask_unsupported_reason
-    assert top_p_mask_unsupported_reason.renamed_to == "top_p_mask_blocker"
-
-
-def test_old_name_aliases_the_blocker():
-    from amd_kernels.sampling.top_p_mask_common import top_p_mask_unsupported_reason
-
-    assert top_p_mask_unsupported_reason.renamed_to == "top_p_mask_blocker"

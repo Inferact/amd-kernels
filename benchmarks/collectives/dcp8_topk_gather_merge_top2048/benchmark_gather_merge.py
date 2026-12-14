@@ -8,9 +8,11 @@ bound: histogram + 512 keys per row and peer) over the measured all-to-all outpu
 1.57 us + two dependent xGMI hops (data, then row counts) at 1.3 us each (0.8 one way + 0.5 poll) + 0.5 us loads
 and stores + 2 us of selection.
 Needs vLLM; run with eight visible GPUs. Graphs of 100 calls on 100 distinct inputs,
-MAX over ranks, min of 15 rounds.
+MAX over ranks, min of 15 rounds. Two kinds of planes: 2048 scores per rank (context 0), and each rank's top 2048 of a
+long context's scores, which lie in a narrow tail whose level varies by row.
 """
 import contextlib
+import itertools
 import os
 import socket
 import sys
@@ -26,13 +28,19 @@ XGMI_OUT_GBS = 343
 LATENCY_FLOOR_US = 6.7
 PUSH_BYTES_ROW = 7 * (8 + 4 * 512)
 ROWS = tuple(int(x) for x in os.environ.get("ROWS", "12,24,40,65,80,128,192").split(","))
+CONTEXTS = (0, 100_000)
 
 
-def inputs(rank, rows, dev, n=100):
+def inputs(rank, rows, dev, context=0, n=100):
     g = torch.Generator(device=dev).manual_seed(rank * 31 + rows)
+    g_row = torch.Generator(device=dev).manual_seed(rows)  # the same on every rank
     sets = []
     for _ in range(n):
-        scores = torch.randn(rows, K, generator=g, device=dev) * 4
+        if context:
+            scale = 2 + 2 * torch.rand(rows, 1, generator=g_row, device=dev)
+            scores = (torch.randn(rows, context // WORLD, generator=g, device=dev) * scale).topk(K).values
+        else:
+            scores = torch.randn(rows, K, generator=g, device=dev) * 4
         idx = (torch.rand(rows, K, generator=g, device=dev).argsort(1).int() % (PAGE * BLOCKS)).int()
         bt = torch.randint(0, 1 << 20, (rows, BLOCKS), generator=g, device=dev, dtype=torch.int32)
         sets.append((scores, idx, bt, torch.empty(rows * K, dtype=torch.int32, device=dev), torch.empty(rows + 1, dtype=torch.int32, device=dev)))
@@ -101,9 +109,9 @@ def run(rank, port, with_stock):
             return merge_dcp_scores(scores, idx, bt, rank, WORLD, PAGE, STRIDE)
 
     if rank == 0:
-        print(f"{'rows':>5} {'stock us':>9} {'fused us':>9} {'speedup':>8} {'AG only':>8} {'pushed MB':>10} {'BW floor':>9} {'lat floor':>10} {'% of floor':>11}", flush=True)
-    for rows in ROWS:
-        sets = inputs(rank, rows, dev)
+        print(f"{'context':>7} {'rows':>5} {'stock us':>9} {'fused us':>9} {'speedup':>8} {'AG only':>8} {'pushed MB':>10} {'BW floor':>9} {'lat floor':>10} {'% of floor':>11}", flush=True)
+    for context, rows in itertools.product(CONTEXTS, ROWS):
+        sets = inputs(rank, rows, dev, context)
         t_f = time_graph(lambda *s: comm(*s, PAGE, STRIDE), sets, group)
         if stock is not None:
             t_s = time_graph(stock, sets, group, ca.capture)
@@ -129,7 +137,7 @@ def run(rank, port, with_stock):
         bw_floor = mb / XGMI_OUT_GBS * 1e3
         floor = max(bw_floor, LATENCY_FLOOR_US)
         if rank == 0:
-            print(f"{rows:>5} {t_s:>9.1f} {t_f:>9.1f} {t_s / t_f:>8.2f} {t_g:>8.1f} {mb:>10.2f} {bw_floor:>9.1f} {LATENCY_FLOOR_US:>10.1f} {100 * floor / t_f:>11.0f}", flush=True)
+            print(f"{context:>7} {rows:>5} {t_s:>9.1f} {t_f:>9.1f} {t_s / t_f:>8.2f} {t_g:>8.1f} {mb:>10.2f} {bw_floor:>9.1f} {LATENCY_FLOOR_US:>10.1f} {100 * floor / t_f:>11.0f}", flush=True)
         del sets
     comm.close()
     dist.destroy_process_group()

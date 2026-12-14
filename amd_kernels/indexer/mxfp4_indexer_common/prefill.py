@@ -6,7 +6,7 @@ each row's key window (routed by top-k)."""
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _SCORE_ROUTES = Routes("mxfp4_prefill_score", {(32, 128): "amd_kernels.indexer.mxfp4_prefill_score_d128_h32"},
                        ("heads", "d"))
@@ -138,7 +138,3 @@ def mxfp4_prefill_topk_blocker(logits, ks, ke, out, order=None) -> str | None:
 def prefill_topk_workspace_bytes(rows: int, width: int, *, topk: int) -> int:
     """Scratch bytes of one ``mxfp4_prefill_topk`` call over ``rows`` rows of ``width`` logits."""
     return _TOPK_ROUTES.package((topk,)).workspace_bytes(rows, width)
-
-
-mxfp4_prefill_score_unsupported_reason = renamed(mxfp4_prefill_score_blocker, "mxfp4_prefill_score_unsupported_reason")
-mxfp4_prefill_topk_unsupported_reason = renamed(mxfp4_prefill_topk_blocker, "mxfp4_prefill_topk_unsupported_reason")

@@ -6,7 +6,7 @@ package (``_ROUTES``, imported on the first call of its key)."""
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _ROUTES = Routes("kda_decode_fb_gate_spec", {(12, 128): "amd_kernels.attention.kda_decode_fb_gate_spec_h12_d128"},
                  ("heads", "head_dim"))
@@ -73,7 +73,3 @@ def kda_decode_fb_gate_spec_blocker(proj, f_b_weight, A_log, dt_bias, lower_boun
     if not cu_seqlens.dtype == num_accepted.dtype == snap == torch.int32:
         return f"{_OP}: cu_seqlens, num_accepted, snapshot {cu_seqlens.dtype}, {num_accepted.dtype}, {snap} (int32)"
     return None
-
-
-kda_decode_fb_gate_spec_unsupported_reason = renamed(kda_decode_fb_gate_spec_blocker,
-                                                     "kda_decode_fb_gate_spec_unsupported_reason")

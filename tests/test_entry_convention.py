@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The op-entry convention (``amd_kernels/README.md``, "Op entries") holds for every category: callers import from
 ``amd_kernels.<category>`` only, every exported op lives in a ``*_common`` family, a blocker takes its op's
-arguments, deprecated names stay out of ``__all__``, and importing the categories imports no shape package. Host
-only: no GPU."""
+arguments, no family keeps a previous ``*_unsupported_reason`` name, and importing the categories imports no shape
+package. Host only: no GPU."""
 
 import importlib
 import inspect
@@ -43,7 +43,6 @@ def test_exports_resolve_once_from_families(name):
         if export == "available" or owner is None or not callable(obj):
             continue
         assert owner.startswith(f"amd_kernels.{name}.") and "_common" in owner, (export, owner)
-        assert not hasattr(obj, "renamed_to"), f"deprecated alias {export} in __all__"
 
 
 @pytest.mark.parametrize("name", CATEGORIES)
@@ -117,20 +116,8 @@ def test_importing_the_categories_imports_no_shape_package():
     assert out.stdout.split("\n")[:2] == ["[]", "False"], out.stdout
 
 
-def test_previous_names_warn_and_answer():
-    import warnings
-
-    import torch
-
-    from amd_kernels import gemm, indexer, moe, routes
-
-    routes._warn_once.cache_clear()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        assert gemm.mxfp8_postmix_blocker(16, 5120, 8192, False) is None
-        assert gemm.mxfp8_grouped_gemm_blocker(16, 8, 1024, 4096) is None
-        assert gemm.mxfp8_gate_up_swiglu_mxfp8_blocker(16, 4608, 5120, False) is None
-        assert moe.expert_parallel_blocker(8, 5120, 2304, 6, 48, 1024) is None
-        assert indexer.mxfp4_indexer_blocker(64, 128, 64, 4096, 1).startswith("mxfp4_indexer_topk: no kernel")
-        assert gemm.bf16_gemm_blocker(torch.empty(999, 5120, device="meta")).startswith("bf16_gemm")
-    assert caught and all(issubclass(w.category, DeprecationWarning) for w in caught)
+def test_no_previous_names():
+    left = [f"{name}.{attr}" for name in CATEGORIES for family in ROOT.joinpath(name).glob("*_common")
+            for attr in dir(importlib.import_module(f"amd_kernels.{name}.{family.name}"))
+            if attr.endswith("_unsupported_reason")]
+    assert not left, left

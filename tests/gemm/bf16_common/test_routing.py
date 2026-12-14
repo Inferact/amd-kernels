@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from amd_kernels import routes
-from amd_kernels.gemm import bf16_common as E
 from amd_kernels.gemm.bf16_common import latent_down, linear_gather
 
 BF16 = torch.bfloat16
@@ -59,15 +58,6 @@ def test_table_modules_export_what_the_entries_call():
 def test_shapes_are_the_table_keys():
     assert latent_down.bf16_latent_down_mxfp4_quant_shapes() == frozenset(latent_down._ROUTES.hosts)
     assert linear_gather.bf16_linear_gather_shapes() == frozenset(linear_gather._ROUTES.hosts)
-
-
-def test_old_names_are_aliases():
-    for mod, new in ((latent_down, "bf16_latent_down_mxfp4_quant_blocker"),
-                     (linear_gather, "bf16_linear_gather_blocker"), (linear_gather, "linear_gather_comm_blocker"),
-                     (linear_gather, "linear_gather_pack_aux_blocker")):
-        old = new.removesuffix("_blocker") + "_unsupported_reason"
-        assert getattr(E, old).renamed_to == new and getattr(mod, old).renamed_to == new
-        assert getattr(E, new) is getattr(mod, new) and old not in E.__all__
 
 
 def test_reason_signatures_are_the_ops():

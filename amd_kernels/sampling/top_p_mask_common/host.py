@@ -6,7 +6,7 @@
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, available, renamed
+from amd_kernels.routes import Routes, available
 
 _ROUTES = Routes("top_p_mask", {
     (163840,): "amd_kernels.sampling.top_p_mask_f32_v163840",
@@ -89,6 +89,3 @@ def top_p_mask_blocker(logits: torch.Tensor, p: torch.Tensor, buffer: torch.Tens
                     "contiguous)")
         return _off_device(buffer=buffer)
     return None
-
-
-top_p_mask_unsupported_reason = renamed(top_p_mask_blocker, "top_p_mask_unsupported_reason")

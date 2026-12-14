@@ -8,7 +8,7 @@ import sys
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 OP = "bf16_latent_down_mxfp4_quant"
 _DIMS = ("n", "k")
@@ -94,7 +94,3 @@ def latent_down_swap_stream_workspaces(device_index: int, stream_a: int, stream_
         for key in [k for k in work if k[0] == device_index and k[1] in (stream_a, stream_b)]:
             moved[(key[0], stream_b if key[1] == stream_a else stream_a, *key[2:])] = work.pop(key)
         work.update(moved)
-
-
-bf16_latent_down_mxfp4_quant_unsupported_reason = renamed(bf16_latent_down_mxfp4_quant_blocker,
-                                                          "bf16_latent_down_mxfp4_quant_unsupported_reason")

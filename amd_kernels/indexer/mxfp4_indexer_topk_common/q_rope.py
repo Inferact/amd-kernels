@@ -18,10 +18,8 @@ def q_rope_mxfp4_quant_shapes() -> frozenset:
     return _ROUTES.shapes()
 
 
-def q_rope_mxfp4_quant_blocker(q, positions=None, cos_sin_cache=None, *args, **kwargs) -> str | None:
+def q_rope_mxfp4_quant_blocker(q, positions, cos_sin_cache, *args, **kwargs) -> str | None:
     """None when a package serves the indexer query RoPE + MXFP4 quant of ``q`` [rows, heads, dim] bf16."""
-    if cos_sin_cache is None:  # the previous form: (q, cos_sin_cache)
-        positions, cos_sin_cache = None, positions
     key = _key(q, cos_sin_cache)
     if key is None:
         return "q_rope_mxfp4_quant: q must be [rows, heads, dim], cos_sin_cache [positions, rot]"

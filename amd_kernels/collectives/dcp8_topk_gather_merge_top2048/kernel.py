@@ -6,14 +6,14 @@
 
 One workgroup per row; every rank pushes, the receivers poll the pushed words themselves (no flags: a region is zero
 between uses and a pushed word is never zero). Each rank pushes to the seven peers (system-scope stores) one block of
-512 keys plus a header. The keys are those of its plane in the bins at or above a cut bin of the 10-bit histogram of
-the order key, the cut being the lowest bin whose cumulative count from the top stays within 512; the block is padded
-with an impossible key. The header carries the cut bin, the plane's count of real keys and of -inf keys.
-Every receiver takes the highest cut over the eight planes: above it all planes are complete, so a histogram of the
-received keys finds the bin B of the 2048th key when at least 2048 keys are above it, and two radix passes in LDS
-(11 + 11 bits) pick the exact threshold. Otherwise (a skewed row) a second exchange pushes the full histograms, and
-when B is still inside a plane's missing part a third pushes the bin-B keys, which the passes stream through LDS in
-chunks. With fewer than 2048 real keys the threshold is -inf. The decision is a function of data every rank holds, so
+512 keys plus a header. The keys are those of its plane at or above a cut, the lowest 19-bit prefix of the order key
+whose cumulative count from the top stays within 512: the 10-bit histogram gives the lowest bin that fits, and a 9-bit
+histogram of the bin below it the lowest sub-bin. The block is padded with an impossible key. The header carries the
+cut, the plane's count of real keys and of -inf keys.
+Every receiver takes the highest cut over the eight planes: from it up all planes are complete, so a histogram of the
+received keys finds the bin B of the 2048th key when at least 2048 keys are complete, and two radix passes in LDS
+(11 + 11 bits) pick the exact threshold. Otherwise (a skewed row) a second exchange pushes the full histograms and a
+third the bin-B keys, which the passes stream through LDS in chunks. With fewer than 2048 real keys the threshold is -inf. The decision is a function of data every rank holds, so
 all ranks take the same path. The rank's own plane is then compacted in position order (keys above the threshold, then
 ties in rank-major position order up to the remaining room, counting the lower ranks' tied band keys, or their -inf
 keys) and mapped to physical KV rows. The row's count is published tagged with the call sequence; each row waits for
@@ -42,6 +42,8 @@ EPT = 4
 MAX_ROWS = 256
 NB = 1024
 HIST_SHIFT = 22
+CUT_SHIFT = HIST_SHIFT - 9
+CUT_MASK = (1 << (32 - CUT_SHIFT)) - 1
 HIST_BYTES = 2176
 SPEC_OFF = HIST_BYTES
 SPEC_E = 512
@@ -253,6 +255,7 @@ def compile_topk_gather_merge():
             if tid + b * NT < GHC * (NB + 64):
                 s_gh[tid + b * NT] = 0
         s_spk[tid] = fx.Int32(-1)
+        s_lst[tid] = 0
         for b in range_constexpr((2048 + 64 + NT - 1) // NT):
             if tid + b * NT < 2048 + 64:
                 s_b1[tid + b * NT] = 0
@@ -288,9 +291,21 @@ def compile_topk_gather_merge():
             s_acc[9] = low_lo.select(2 * tid, 2 * tid + 1)
             s_acc[10] = low_lo.select(ge_lo, ge_hi)
         _barrier()
+        cut_bin = s_acc[9]
+        if cut_bin > 0:
+            # sub-bin counts of bin cut_bin - 1, highest first (s_lst is free until the band chunks)
+            room_c = fx.Int32(SPEC_E) - s_acc[10]
+            for i in range_constexpr(EPT):
+                if real[i] & (bins_i[i] == cut_bin - 1):
+                    lds_add(s_lst, fx.Int32(NT - 1) - ((u[i] >> fx.Int32(CUT_SHIFT)) & fx.Int32(NT - 1)), fx.Int32(1))
+            _barrier()
+            n_c = s_lst[tid]
+            above_c, _tot_c = block_prefix(n_c, s_scan, 96)
+            if (above_c <= room_c) & (above_c + n_c > room_c):
+                s_acc[9] = ((cut_bin - 1) << fx.Int32(9)) + fx.Int32(NT) - tid
+            _barrier()
         cut = s_acc[9]
-        n_e = s_acc[10]
-        hit_s = [real[i] & (bins_i[i] >= cut) for i in range_constexpr(EPT)]
+        hit_s = [real[i] & (((u[i] >> fx.Int32(CUT_SHIFT)) & fx.Int32(CUT_MASK)) >= cut) for i in range_constexpr(EPT)]
         masks = [fx.Int64(fly_rocdl.ballot(T.i64, _unwrap(hit_s[i]))) for i in range_constexpr(EPT)]
         cnts_w = [fx.Int32(llvm.call_intrinsic(T.i64, "llvm.ctpop.i64", [_unwrap(masks[i])], [], [])) for i in range_constexpr(EPT)]
         old_s = fx.Int32(0)
@@ -314,7 +329,7 @@ def compile_topk_gather_merge():
                 spin0 = spin0 + 1
                 fly_rocdl.s_sleep(1)
         kv = Vec.from_elements([s_spk[4 * (tid & 127) + i] for i in range_constexpr(4)], fx.Int32)
-        hdr2 = Vec.from_elements([(cut << fx.Int32(16)) | (n_e + 1), ((s_acc[8] + 1) << fx.Int32(16)) | (tot_o + 1)], fx.Int32)
+        hdr2 = Vec.from_elements([cut + 1, ((s_acc[8] + 1) << fx.Int32(16)) | (tot_o + 1)], fx.Int32)
         for j in range_constexpr(1, WORLD):
             dst = buffer_ops.create_buffer_resource_from_addr(peer_base[j - 1] + SPEC_OFF, num_records_bytes=16 + SPEC_E * 4)
             buffer_ops.buffer_store(kv, dst, 16 + 16 * tid, mask=tid < SPEC_E // 4, cache_modifier=SYS, offset_is_bytes=True)
@@ -364,7 +379,7 @@ def compile_topk_gather_merge():
         prior_ninf = fx.Int32(0)
         for j in range_constexpr(1, WORLD):
             h = s_acc[16 + j]
-            hc = h >> fx.Int32(16)
+            hc = h - 1
             lob = (hc > lob).select(hc, lob)
             valid_t = valid_t + s_acc[47 + j]
             prior_ninf = prior_ninf + (rank + j >= WORLD).select(s_acc[39 + j], fx.Int32(0))
@@ -372,7 +387,7 @@ def compile_topk_gather_merge():
         oks = [se0[j - 1] != fx.Int32(-1) for j in range_constexpr(1, WORLD)] + [real[i] for i in range_constexpr(EPT)]
         for k in range_constexpr(len(keys)):
             bk = (keys[k] >> fx.Int32(HIST_SHIFT)) & fx.Int32(NB - 1)
-            hit = oks[k] & (bk >= lob)
+            hit = oks[k] & (((keys[k] >> fx.Int32(CUT_SHIFT)) & fx.Int32(CUT_MASK)) >= lob)
             lds_add(s_gh, hit.select(bk, fx.Int32(NB) + lane) + (lane & fx.Int32(GHC - 1)) * (NB + 64), fx.Int32(1))
         _barrier()
         g0 = s_gh[2 * tid]
@@ -431,7 +446,7 @@ def compile_topk_gather_merge():
             _barrier()
         bsel = s_acc[3]
         rem0 = s_acc[4]
-        covered = bsel >= lob
+        covered = valid >= K
 
         if valid_t < K:
             if tid == 0:

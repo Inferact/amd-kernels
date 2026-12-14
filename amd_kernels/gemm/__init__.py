@@ -9,6 +9,5 @@ from . import bf16_common, bf16_gemm_common, mxfp8_common  # noqa: F401
 from .bf16_common import *  # noqa: F403
 from .bf16_gemm_common import *  # noqa: F403
 from .mxfp8_common import *  # noqa: F403
-from .mxfp8_common import mxfp8_postmix_blocker  # noqa: F401  previous name, warns once
 
 __all__ = sorted({"available", *bf16_common.__all__, *bf16_gemm_common.__all__, *mxfp8_common.__all__})
