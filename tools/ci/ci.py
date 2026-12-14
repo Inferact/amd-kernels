@@ -98,6 +98,32 @@ def changed_entries(root, base, rev="HEAD"):
     return picked
 
 
+def _shard_targets(planned, shard_id, num_shards):
+    """Partition planned targets across ``num_shards`` shards, balancing each GPU tier while keeping
+    all test files of the same kernel entry on the same shard for JIT cache locality."""
+    if num_shards < 1 or not (0 <= shard_id < num_shards):
+        sys.exit(f"invalid shard {shard_id}/{num_shards}")
+    if num_shards == 1:
+        return planned
+    by_tier = {}
+    for row in planned:
+        tid, gpus = row[0], row[1]
+        parts = tid.split("/")
+        entry = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else tid
+        by_tier.setdefault(gpus, {}).setdefault(entry, []).append(row)
+    buckets = [[] for _ in range(num_shards)]
+    totals = [0] * num_shards
+    for gpus in sorted(by_tier, reverse=True):
+        tier_counts = [0] * num_shards
+        groups = sorted(by_tier[gpus].items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        for _entry, group in groups:
+            idx = min(range(num_shards), key=lambda i: (tier_counts[i], totals[i], i))
+            buckets[idx].extend(group)
+            tier_counts[idx] += len(group)
+            totals[idx] += len(group)
+    return buckets[shard_id]
+
+
 def plan(a):
     every = entries(ROOT)
     if a.mode == "all":
@@ -109,7 +135,7 @@ def plan(a):
     unknown = [p for p in rows if not (p in every or (p.endswith(".py") and (ROOT / "tests" / p).is_file()))]
     if unknown:
         sys.exit(f"tools/ci/targets.tsv names no entry or test file: {unknown}")
-    print("repo\t1\tpython3 -m pytest tests/test_*.py -q\t")
+    planned = [("repo", 1, "python3 -m pytest tests/test_*.py -q", "")]
     for entry in every:
         if entry not in picked:
             continue
@@ -117,7 +143,9 @@ def plan(a):
             if gpus is None:
                 print(f"skip {tid}: {command}", file=sys.stderr)
                 continue
-            print(f"{tid}\t{gpus}\t{command}\t{pre}")
+            planned.append((tid, gpus, command, pre))
+    for tid, gpus, command, pre in _shard_targets(planned, a.shard_id, a.num_shards):
+        print(f"{tid}\t{gpus}\t{command}\t{pre}")
 
 
 def slug(target_id):
@@ -189,6 +217,8 @@ def run(a):
     env0 = {k: v for k, v in os.environ.items() if k not in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")}
     if a.runner == "direct":
         env0.setdefault("AKR_STRICT_ENV", "1")
+    if env0.get("AKR_FLYDSL_CACHE_DIR"):
+        Path(env0["AKR_FLYDSL_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
     if a.use_installed:
         _strip_tree_from_pythonpath(env0, base)
     cards = _detect_cards(a.runner, env0)
@@ -305,6 +335,12 @@ def run(a):
                 shutil.rmtree(j["tree"], ignore_errors=True)
             done.append(j)
             print(f"{time.strftime('%H:%M:%S')} done  {j['id']} rc {rc} in {seconds} s", flush=True)
+            if rc:
+                log_path = out / (slug(j["id"]) + ".log")
+                if log_path.is_file():
+                    tail = log_path.read_text(errors="replace").splitlines()[-40:]
+                    print(f"--- failure tail: {j['id']} ---\n" + "\n".join(tail) + "\n--- end failure tail ---",
+                          flush=True)
     keep = ("id", "gpus", "command", "cards", "rc", "seconds", "precompile", "precompile_rc", "precompile_seconds")
     (out / "summary.json").write_text(json.dumps([{k: t.get(k) for k in keep} for t in done], indent=1))
     sys.exit(1 if any(t["rc"] for t in done) else 0)
@@ -358,6 +394,8 @@ def main():
     p.add_argument("--mode", choices=["changed", "all"], required=True)
     p.add_argument("--base", default="origin/main")
     p.add_argument("--rev", default="HEAD")
+    p.add_argument("--shard-id", type=int, default=0)
+    p.add_argument("--num-shards", type=int, default=1)
     r = sub.add_parser("run")
     r.add_argument("--targets", required=True)
     r.add_argument("--tree", required=True, help="the unpacked snapshot on the node-local disk")

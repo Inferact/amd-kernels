@@ -58,3 +58,29 @@ def test_wrap_command_and_strip_pythonpath(tmp_path):
     env = {"PYTHONPATH": f"{tree}:/other/path:{tree.resolve()}"}
     ci._strip_tree_from_pythonpath(env, tree)
     assert env["PYTHONPATH"] == "/other/path"
+
+
+def test_shard_targets_partition_and_keep_entries_together():
+    ci = _load_ci()
+    planned = [
+        ("repo", 1, "cmd", ""),
+        ("gemm/e1/test_a", 1, "cmd", ""),
+        ("gemm/e1/test_b", 1, "cmd", ""),
+        ("gemm/e1/test_c", 1, "cmd", ""),
+        ("gemm/e2/test_a", 1, "cmd", ""),
+        ("gemm/e2/test_b", 1, "cmd", ""),
+        ("moe/e3/test_a", 8, "cmd", ""),
+        ("moe/e4/test_a", 8, "cmd", ""),
+        ("norm/e5/test_a", 4, "cmd", ""),
+        ("norm/e6/test_a", 4, "cmd", ""),
+    ]
+    shards = [ci._shard_targets(planned, i, 2) for i in range(2)]
+    all_ids = [r[0] for s in shards for r in s]
+    assert sorted(all_ids) == sorted(r[0] for r in planned)
+    # Each 8-GPU and 4-GPU tier splits 1+1 across the 2 shards.
+    for s in shards:
+        assert sum(1 for r in s if r[1] == 8) == 1
+        assert sum(1 for r in s if r[1] == 4) == 1
+    # All 3 files of gemm/e1 stay on the same shard.
+    e1_shards = {i for i, s in enumerate(shards) for r in s if r[0].startswith("gemm/e1/")}
+    assert len(e1_shards) == 1

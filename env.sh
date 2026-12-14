@@ -76,5 +76,5 @@ fi
 _cache="$AMD_KERNELS_REPO/.cache"
 export XDG_CACHE_HOME="$_cache" AITER_ROOT_DIR="$_cache/aiter" TRITON_CACHE_DIR="$_cache/triton"
 export AMD_COMGR_CACHE_DIR="$_cache/comgr" TORCHINDUCTOR_CACHE_DIR="$_cache/inductor"
-export FLYDSL_RUNTIME_CACHE_DIR="$_cache/flydsl" MORI_JIT_CACHE_DIR="$_cache/mori"
+export FLYDSL_RUNTIME_CACHE_DIR="${AKR_FLYDSL_CACHE_DIR:-$_cache/flydsl}" MORI_JIT_CACHE_DIR="$_cache/mori"
 unset _cache
