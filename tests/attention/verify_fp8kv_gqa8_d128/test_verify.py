@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+"""``verify_fp8kv`` against the contract in ``verify_fp8kv_gqa8_d128/reference.py``.
+
+Served shapes: Ergo's global layers at TP8 (8 query heads, 1 KV head, head dim 128), speculative verify with 7 or 9
+query positions per request (k = 6 or 8), 32-token kernel pages (vLLM's 128-token pages viewed as 4 kernel blocks),
+1 to 64 requests (every combine variant), ragged contexts, CUDA-graph padding requests (seq_len 0). The batches carry
+e4m3 NaN bytes in every slot past a sequence end and garbage block-table entries past a request's last page. Every
+case: each request against the fp64 reference, three launches bit for bit equal, a CUDA graph replayed into
+NaN-filled outputs; small grids exercise the page-table refills (more than 64 chunks per wave) and empty ranges.
+"""
+
+import functools
+
+import flydsl.compiler as flyc
+import pytest
+import torch
+
+from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
+from amd_kernels.attention.verify_fp8kv_gqa8_d128 import host
+from amd_kernels.attention.verify_fp8kv_gqa8_d128.reference import HG, D, check_close, verify_reference
+
+K_SCALE, V_SCALE = 0.75, 1.25
+SM_SCALE = D**-0.5
+
+# (id, requests, query positions, page, padding requests, context upper bound, grid (None: the host's))
+CASES = [
+    (f"q{ql}_r{r}", r, ql, 32, 0, 9000, None) for ql in (7, 9) for r in (1, 2, 5, 8, 17, 32)
+] + [
+    ("q7_r3_pad2", 3, 7, 32, 2, 9000, None),
+    ("q9_r6_pad3", 6, 9, 32, 3, 9000, None),
+    ("q9_r62_pad2", 62, 9, 32, 2, 3000, None),
+    ("q7_r4_p128", 4, 7, 128, 1, 9000, None),
+    ("q9_r2_grid3_long", 2, 9, 32, 0, 40000, 3),
+    ("q7_r40_grid1000_short", 40, 7, 32, 0, 200, 1000),
+    ("q7_r3_grid1000", 3, 7, 32, 1, 9000, 1000),
+    ("q1_r8", 8, 1, 32, 0, 9000, None),
+    ("q4_r8", 8, 4, 32, 1, 9000, None),
+]
+
+
+def require_gfx950():
+    if not torch.cuda.is_available() or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName:
+        pytest.skip("requires gfx950")
+
+
+def make_batch(reqs, ql, page, pad, ctx_hi, gen):
+    """Distinct pages per request; ``pad`` padding requests (seq 0) appended; NaN bytes past every sequence end."""
+    ctx = torch.randint(0, ctx_hi, (reqs,), generator=gen)
+    ctx[0] = ctx_hi + 1000
+    seq = ctx + ql
+    nblk = int((seq.max() + page - 1) // page) + 2
+    n_pages = int(sum((s + page - 1) // page for s in seq)) + 8
+    pool = (torch.randn((n_pages, 1, page, 2 * D), generator=gen) * 1.2).to(torch.float8_e4m3fn).view(torch.uint8)
+    perm = torch.randperm(n_pages, generator=gen)
+    bt = torch.randint(-(2**20), 2**20, (reqs + pad, nblk), generator=gen, dtype=torch.int32)
+    used = 0
+    for r in range(reqs):
+        nb = int((seq[r] + page - 1) // page)
+        bt[r, :nb] = perm[used : used + nb].int()
+        used += nb
+        pool[int(bt[r, nb - 1]), :, int(seq[r]) - (nb - 1) * page :] = 0x7F  # e4m3 NaN
+    seq_lens = torch.cat([seq, torch.zeros(pad, dtype=seq.dtype)]).int()
+    q = (torch.randn(((reqs + pad) * ql, HG, D), generator=gen) * 1.5).bfloat16()
+    return [t.cuda() for t in (pool, bt, seq_lens, q)]
+
+
+@functools.cache
+def scales():
+    return torch.tensor(K_SCALE, device="cuda"), torch.tensor(V_SCALE, device="cuda")
+
+
+def launch(batch, ql, out, grid=None):
+    pool, bt, seq_lens, q = batch
+    ks, vs = scales()
+    if grid is None:
+        verify_fp8kv(q, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, out)
+    else:
+        host.verify_fp8kv(q, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, out, grid=grid)
+
+
+def same_bits(a, b):
+    return torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16))
+
+
+@pytest.mark.parametrize("name,reqs,ql,page,pad,ctx_hi,grid", CASES, ids=[c[0] for c in CASES])
+@torch.inference_mode()
+def test_verify(name, reqs, ql, page, pad, ctx_hi, grid):
+    require_gfx950()
+    gen = torch.Generator().manual_seed(reqs * 31 + ql)
+    batch = make_batch(reqs, ql, page, pad, ctx_hi, gen)
+    pool, bt, seq_lens, q = batch
+    ks, vs = scales()
+    out = torch.full_like(q, float("nan"))
+    assert verify_fp8kv_blocker(q, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, out) is None
+    launch(batch, ql, out, grid)
+    torch.cuda.synchronize()
+    ref = verify_reference(q, pool, bt, seq_lens, ql, SM_SCALE, K_SCALE, V_SCALE)
+    worst = (1.0, 0.0)
+    for r in range(reqs):
+        sl = slice(r * ql, (r + 1) * ql)
+        cos, rel = check_close(out[sl], ref[sl], f"{name} request {r}")
+        worst = (min(worst[0], cos), max(worst[1], rel))
+    assert torch.isnan(out[reqs * ql :].float()).all(), "padding rows must stay untouched"
+    print(f"{name}: worst cosine {worst[0]:.7f}, worst rel L2 {worst[1]:.2e}")
+    for _ in range(2):
+        again = torch.full_like(q, float("nan"))
+        launch(batch, ql, again, grid)
+        torch.cuda.synchronize()
+        assert same_bits(again, out), f"{name}: run-to-run bits differ"
+    graph_out = torch.full_like(q, float("nan"))
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        launch(batch, ql, graph_out, grid)
+    graph_out.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+    assert same_bits(graph_out, out), f"{name}: graph replay differs"
+
+
+@torch.inference_mode()
+def test_padding_request_inside_batch():
+    """A padding request (seq_len 0) between live ones: the live requests stay correct, its rows untouched."""
+    require_gfx950()
+    ql = 7
+    pool, bt, seq_lens, q = make_batch(3, ql, 32, 1, 9000, torch.Generator().manual_seed(5))
+    order = torch.tensor([0, 3, 1, 2], device=seq_lens.device)
+    bt, seq_lens = bt[order].contiguous(), seq_lens[order].contiguous()
+    q = q.view(4, ql, HG, D)[order].reshape(4 * ql, HG, D).contiguous()
+    ks, vs = scales()
+    out = torch.full_like(q, float("nan"))
+    verify_fp8kv(q, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, out)
+    torch.cuda.synchronize()
+    ref = verify_reference(q, pool, bt, seq_lens, ql, SM_SCALE, K_SCALE, V_SCALE)
+    for r in (0, 2, 3):
+        check_close(out[r * ql:(r + 1) * ql], ref[r * ql:(r + 1) * ql], f"request {r}")
+    assert torch.isnan(out[ql:2 * ql].float()).all(), "padding rows must stay untouched"
+
+
+@torch.inference_mode()
+def test_warmup_no_compile_after(monkeypatch):
+    """A served query length compiles the one-request kernel and its combine (1-3 requests) and the equal-range kernel
+    with one combine per tier (4-16, 17-64): after one call per tier, no request count compiles."""
+    require_gfx950()
+    compiled = []
+    real = flyc.compile
+
+    def counting(fn, *args, **kwargs):
+        compiled.append(getattr(fn, "kernel_name", type(fn).__name__))
+        return real(fn, *args, **kwargs)
+
+    monkeypatch.setattr(flyc, "compile", counting)
+    gen = torch.Generator().manual_seed(7)
+    for ql in (7, 9):
+        full = make_batch(64, ql, 32, 0, 500, gen)
+        pool, bt, seq_lens, q = full
+        out = torch.empty_like(q)
+        for reqs in (1, 5, 17):
+            launch([pool, bt[:reqs], seq_lens[:reqs], q[: reqs * ql]], ql, out[: reqs * ql])
+        torch.cuda.synchronize()
+        before = len(compiled)
+        for reqs in (2, 3, 4, 8, 16, 24, 32, 48, 64):
+            launch([pool, bt[:reqs], seq_lens[:reqs], q[: reqs * ql]], ql, out[: reqs * ql])
+        torch.cuda.synchronize()
+        assert len(compiled) == before, compiled[before:]

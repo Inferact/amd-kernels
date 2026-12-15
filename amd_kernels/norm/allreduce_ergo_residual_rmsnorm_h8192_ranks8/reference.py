@@ -13,9 +13,11 @@ in fp32 and rounded once to bf16. Boundary, per row in fp32 (``mean`` over the 8
 Weights, coefficients and the residual are fp32 ``[8192]`` / ``[rows, 8192]``; the partials and ``next_input`` bf16.
 
 Tolerance of the tests (fp32 summation order and rsqrt differ, so the rounded shared term and branch can land one
-bf16 ulp apart): ``residual_out`` within 2^-8 |residual_out| + 2^-7 |branch_coef * post| of the fp64 evaluation of
-the same bf16 inputs, ``next_input`` within one bf16 ulp plus that shift carried through its norm; cosine >= 0.99999
-per row; two runs and graph replays match bit for bit.
+bf16 ulp apart): ``residual_out`` within 2^-8 |residual_out| + 2^-7 (|branch_coef * post| + |branch_coef *
+post_weight * rsqrt(mean(branch^2) + eps) * shared_term|) of the fp64 evaluation of the same bf16 inputs (the last term:
+one ulp of the rounded shared term moving the branch, which matters where branch and shared term cancel),
+``next_input`` within one bf16 ulp plus that shift carried through its norm; cosine >= 0.99999 per row; two runs and
+graph replays match bit for bit.
 """
 import torch
 

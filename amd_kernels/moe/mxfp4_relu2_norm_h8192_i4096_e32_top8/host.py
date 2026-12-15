@@ -10,18 +10,19 @@ import torch
 from amd_kernels.common.tensor_shim import _run_compiled
 from amd_kernels.warm_up import entry
 
-from .kernel import (E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine, compile_experts, compile_gemm1,
-                     compile_gemm2, compile_quant, compile_sort, max_blocks)
+from . import prefill
+from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine,
+                     compile_experts, compile_gemm1, compile_gemm2, compile_sort, max_blocks)
 
 MAX_TOKENS = 1024
-# Prefill-size calls (``MAX_TOKENS`` < n <= ``MAX_CALL_TOKENS``): quant, a device-side sort (torch), GEMM1, GEMM2 and
-# the combine as separate launches. Each chunk keeps ``SLOTS`` (``[n, 8, 8192]`` bf16) under 2 GiB (0x7FFFFFFF) so
-# buffer_ops OOB masking remains exact.
-MAX_SLOTS_TOKENS = (1 << 31) // (TOPK * H * 2) - 1
-MAX_CALL_TOKENS = 32768
-# (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs, GEMM1 ring stages, GEMM2 columns, GEMM2 prefetch, GEMM2
-# ring stages, cached weight loads, waves per workgroup, combine threads); bm 64 measured fastest at 2K-16K tokens
-LARGE_CONFIG = (64, 1, 3, 4, 3, 256, 4, 3, 3, 8, 256)
+# Calls above ``PREFILL_ABOVE`` tokens (up to ``MAX_CALL_TOKENS``) take the launches of ``prefill`` (fused launch at 448
+# tokens: 250 us, prefill launches: 232 us; benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py)
+PREFILL_ABOVE = 448
+MAX_CALL_TOKENS = prefill.MAX_TOKENS
+# the prefill path (``_experts_prefill``): (bm, GEMM1 prefetch, GEMM1 16-column tiles per wave, GEMM1 ring stages,
+# GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, waves per workgroup, whole-line activation DMA, K steps per GEMM1
+# stage); measured at 2K-32K tokens: benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_prefill.py
+PREFILL_CONFIG = (64, 3, 4, 3, 512, 3, 3, 8, True, 1)
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weight loads for experts with several blocks (1 GEMM2,
 # 2 GEMM1, 3 both), waves per workgroup, tokens per combine workgroup);
@@ -117,14 +118,14 @@ def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, ex
     return ids, wts, eids, nv
 
 
-def gemm1_relu2_quant(x_codes, x_scales, w, ids, eids, nv, *, bm, kw, pf, rows, ni=2, nbuf=0, nwv=4, hot=False):
+def gemm1_relu2_quant(x_codes, x_scales, w, ids, eids, nv, *, bm, kw, pf, rows, ni=2, nbuf=0, nwv=4, hot=False, ks=1, wpe=0, afull=False):
     """Sorted rows' ReLU² MXFP8 intermediate in GEMM2's operand layout (``reference.unpack_rows`` gives
     ``[rows, 4096]`` e4m3 codes and ``[rows, 128]`` e8m0)."""
     n = x_codes.shape[0]
     q = torch.empty(rows * I, dtype=torch.uint8, device=x_codes.device)
     s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=x_codes.device)
     ne = w.n_experts
-    exe = compile_gemm1(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot)
+    exe = compile_gemm1(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot, ks=ks, wpe=wpe, afull=afull)
     _run_compiled(exe, x_codes.view(torch.uint8).view(-1),
                   x_scales.view(torch.uint8).view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s,
                   ids, eids, nv, n, rows, max_blocks(n, bm, ne), torch.cuda.current_stream())
@@ -181,12 +182,12 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     ne = w.n_experts
     assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
-    if n > MAX_TOKENS:
-        assert not return_slots
+    assert n <= MAX_TOKENS or not return_slots
+    if n > PREFILL_ABOVE and not return_slots:
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
-        return _experts_large(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
+        return _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
     cfg = config_for(n)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
@@ -201,12 +202,14 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     dev = x.device
     q = torch.empty(rows * I, dtype=torch.uint8, device=dev)
     s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=dev)
-    slots = torch.empty(n * TOPK * H, dtype=torch.bfloat16, device=dev)
+    split = n <= COMBINE_SPLIT_TOKENS
+    ssq = (H // tn) * 2 if split else 0  # bf16 elements of GEMM2's fp32 square sums per slot row
+    slots = torch.empty(n * TOPK * (H + ssq), dtype=torch.bfloat16, device=dev)
     if out is None:
         out = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
     assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
     exe = compile_experts(bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, hot=bool(hot & 1),
-                          nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2))
+                          nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2), split=split)
     _run_compiled(exe, xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), slots, out.view(-1), topk_ids.contiguous().int().view(-1),
                   topk_weights.contiguous().float().view(-1), norm_scale.view(-1), ids, wts, eids, nv,
@@ -215,64 +218,77 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     return out
 
 
-def sort_rows(topk_ids, topk_weights, block_m, ne=E, expert_offset=0):
-    """``moe_sort``'s outputs for any token count, from device-side torch ops (no host sync): rows of an expert in
-    route order, each expert padded to whole ``block_m`` blocks."""
+def route_sort(topk_ids, topk_weights, block_m, ne=E, expert_offset=0, x=None, xq=None, xs=None):
+    """Prefill-size routing sort (``prefill``): (ids, weights, block experts, padded row count, ``POS`` ``[n, 8]``);
+    with bf16 ``x`` the first launch also quantizes its rows into ``xq`` / ``xs``."""
     n = topk_ids.shape[0]
     dev = topk_ids.device
-    flat = topk_ids.reshape(-1).long() - expert_offset
-    key = torch.where((flat >= 0) & (flat < ne), flat, torch.full_like(flat, ne))
-    order = torch.argsort(key, stable=True)
-    sorted_key = key[order]
-    counts = torch.zeros(ne + 1, dtype=torch.long, device=dev).scatter_add_(0, key, torch.ones_like(key))
-    padded = (counts[:ne] + block_m - 1) // block_m * block_m
     nb = max_blocks(n, block_m, ne)
-    ms = nb * block_m
-    local = sorted_key < ne
-    expert = sorted_key.clamp(max=ne - 1)
-    rank = torch.arange(flat.numel(), device=dev) - (torch.cumsum(counts, 0) - counts)[sorted_key]
-    row = torch.where(local, (torch.cumsum(padded, 0) - padded)[expert] + rank, torch.full_like(rank, ms))
-    ids = torch.full((ms + 1,), n, dtype=torch.int32, device=dev)
-    wts = torch.zeros(ms + 1, dtype=torch.float32, device=dev)
-    ids.scatter_(0, row, ((order // TOPK) | ((order % TOPK) << 24)).int())
-    wts.scatter_(0, row, topk_weights.reshape(-1).float()[order])
-    blocks = torch.cumsum(padded // block_m, 0)
-    eids = torch.searchsorted(blocks, torch.arange(nb, device=dev), right=True).clamp(max=ne - 1).int()
-    return ids[:ms], wts[:ms], eids, padded.sum().view(1).int()
+    rows = nb * block_m
+    ids = torch.empty(rows, dtype=torch.int32, device=dev)
+    wts = torch.empty(rows, dtype=torch.float32, device=dev)
+    eids = torch.empty(nb, dtype=torch.int32, device=dev)
+    nv = torch.empty(1, dtype=torch.int32, device=dev)
+    pos = torch.empty((n, TOPK), dtype=torch.int32, device=dev)
+    cnt = torch.empty(ne * prefill.MAX_CHUNKS, dtype=torch.int32, device=dev)
+    tid = topk_ids.contiguous().view(-1)
+    if tid.dtype != torch.int32:
+        tid = tid.int()
+    tw = topk_weights.contiguous().view(-1)
+    if tw.dtype != torch.float32:
+        tw = tw.float()
+    quant = x is not None
+    stream = torch.cuda.current_stream()
+    _run_compiled(prefill.compile_route_count(ne=ne, quant=quant), tid, cnt, x.view(-1) if quant else tid,
+                  xq.view(-1) if quant else tid, xs.view(-1) if quant else tid, n, expert_offset, stream)
+    _run_compiled(prefill.compile_route_place(block_m=block_m, ne=ne), tid, tw, cnt, ids, wts, eids, pos.view(-1), nv,
+                  n, expert_offset, rows, stream)
+    return ids, wts, eids, nv, pos, tid, tw
 
 
-def _experts_large_chunk(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset):
+_prefill_arenas: dict = {}
+
+
+def prefill_ready_counters(device, block_m):
+    """The ready counters of ``prefill.compile_gemms_sorted`` (zero between calls, one call at a time per device)."""
+    key = (device, block_m)
+    arena = _prefill_arenas.get(key)
+    if arena is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("the first prefill call on a device allocates its counters: run it before graph capture")
+        arena = _prefill_arenas[key] = torch.zeros(
+            (max_blocks(prefill.MAX_TOKENS, block_m, NE_MAX) + 1) * READY_STRIDE // 4, dtype=torch.int32, device=device)
+    return arena
+
+
+def _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset, cfg):
     n = x.shape[0]
     ne = w.n_experts
-    bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cthreads = LARGE_CONFIG
+    bm, pf1, ni, nb1, tn, pf2, nb2, nwv, afull, ks = cfg
     xq, xs, quant = _activation(x, x_scales)
-    if quant:
-        _run_compiled(compile_quant(), x.view(-1), xq.view(-1), xs.view(-1), n, torch.cuda.current_stream())
-    ids, wts, eids, nv = sort_rows(topk_ids, topk_weights, bm, ne=ne, expert_offset=expert_offset)
-    q, s = gemm1_relu2_quant(xq, xs, w, ids, eids, nv, bm=bm, kw=kw, pf=pf1, rows=ids.numel(), ni=ni, nbuf=nb1,
-                             nwv=nwv, hot=bool(hot & 2))
-    # slots of routes the sort dropped are never read: no zero fill
-    slots = torch.empty((n, TOPK, H), dtype=torch.bfloat16, device=x.device)
-    _run_compiled(compile_gemm2(tn=tn, bm=bm, pf=pf2, nbuf=nb2, hot=bool(hot & 1), nwv=nwv, ne=ne), q, s,
-                  w.w2.view(-1), w.w2_scale.view(-1), slots.view(-1), ids, wts, eids, nv, n, q.numel() // I,
-                  max_blocks(n, bm, ne), torch.cuda.current_stream())
-    local_ids = topk_ids.contiguous().int() - expert_offset
-    _run_compiled(compile_combine(ne=ne, threads=cthreads), local_ids.view(-1), topk_weights.contiguous().float().view(-1),
-                  norm_scale.view(-1), slots.view(-1), out.view(-1), n, _eps_bits(eps), torch.cuda.current_stream())
+    ids, wts, eids, nv, pos, tid, tw = route_sort(topk_ids, topk_weights, bm, ne, expert_offset,
+                                                  *((x, xq, xs) if quant else ()))
+    rows = ids.numel()
+    dev = x.device
+    q = torch.empty(rows * I, dtype=torch.uint8, device=dev)
+    s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=dev)
+    y = torch.empty((rows, H), dtype=torch.bfloat16, device=dev)
+    ssq = torch.empty((rows, H // tn), dtype=torch.float32, device=dev)
+    stream = torch.cuda.current_stream()
+    _run_compiled(prefill.compile_gemms_sorted(bm=bm, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, nwv=nwv, ne=ne,
+                                               afull=afull, ks=ks),
+                  xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
+                  w.w2_scale.view(-1), y.view(torch.int32).view(-1), ssq.view(-1), ids, wts, eids, nv,
+                  prefill_ready_counters(dev, bm), n, rows, max_blocks(n, bm, ne), stream)
+    _run_compiled(prefill.compile_combine_sorted(parts=H // tn, ne=ne), tid, tw, pos.view(-1), norm_scale.view(-1),
+                  y.view(torch.int32).view(-1), ssq.view(-1), out.view(-1), n, rows, _eps_bits(eps), expert_offset,
+                  stream)
     return out
 
 
-def _experts_large(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset):
-    n = x.shape[0]
-    if n <= MAX_SLOTS_TOKENS:
-        return _experts_large_chunk(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
-    n_chunks = (n + MAX_SLOTS_TOKENS - 1) // MAX_SLOTS_TOKENS
-    step = (n + n_chunks - 1) // n_chunks
-    for lo in range(0, n, step):
-        hi = min(lo + step, n)
-        _experts_large_chunk(x[lo:hi], None if x_scales is None else x_scales[lo:hi], w,
-                             topk_weights[lo:hi], topk_ids[lo:hi], norm_scale, eps, out[lo:hi], expert_offset)
-    return out
+def _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset):
+    return _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset,
+                                  PREFILL_CONFIG)
 
 
 def _mode(x, x_scales, *args, **kwargs):

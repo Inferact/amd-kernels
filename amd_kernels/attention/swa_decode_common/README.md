@@ -1,4 +1,4 @@
-# Sliding-window decode attention entry (e4m3 K / V pages), routed by shape
+# Sliding-window decode attention entries (e4m3 or bf16 K / V pages), routed by shape
 
 ## What it does
 
@@ -8,6 +8,8 @@ like q. The key (head_dim, query heads per KV head) is read from the cache [page
 ([rows, H, d] or [rows, H * d]); (128, 16) -> `swa_decode_fp8kv_gqa16_d128`. Request count, window, causality and page
 size are runtime or compile modes. Numerics are the package's `reference.py`; the entry returns the direct call's
 bits. A call past the kernel's case (query rows, window, layout) gets a reason and the caller runs its own attention.
+`swa_decode_bf16kv` is the same over a bf16 cache (bf16 output shaped like q): (128, 8) ->
+`swa_decode_bf16kv_gqa8_d128` (`decode_bf16kv.py`).
 
 ## Entry points
 
@@ -16,8 +18,10 @@ bits. A call past the kernel's case (query rows, window, layout) gets a reason a
 - `swa_decode_common.swa_decode_max_query_len`: the most query rows per request a layer's kernel takes.
 - `swa_decode_common.swa_decode_oproj_input`: the attention as o_proj input; `swa_decode_oproj_input_blocker`,
   `swa_decode_oproj_input_shapes`.
+- `swa_decode_common.swa_decode_bf16kv`: the attention over a bf16 cache; `swa_decode_bf16kv_blocker`,
+  `swa_decode_bf16kv_layer_blocker`, `swa_decode_bf16kv_shapes`.
 
-Dispatch: `_ROUTES` in `decode.py`; a shape package is imported on the first call of its key.
+Dispatch: `_ROUTES` in `decode.py` and `decode_bf16kv.py`; a shape package is imported on the first call of its key.
 
 ## Performance
 
@@ -27,6 +31,7 @@ call; no new measurement. The package's README holds its kernel times.
 ## Tests
 
 ```bash
-HIP_VISIBLE_DEVICES= python3 -m pytest tests/attention/swa_decode_common/test_routing.py -q   # host only
+HIP_VISIBLE_DEVICES= python3 -m pytest tests/attention/swa_decode_common/test_routing.py \
+    tests/attention/swa_decode_common/test_routing_bf16kv.py -q   # host only
 python3 -m pytest tests/attention/swa_decode_common -q
 ```

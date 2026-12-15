@@ -45,9 +45,15 @@ def test_matches_reference_and_repeats(experts, n, dist):
     ids, wt = make_routes(n, dist, seed=n)
     got = check(experts, xc, xs, ids, wt)
     assert torch.equal(got, mxfp4_experts(xc, xs, w, wt, ids, ns, EPS))
-    # the fused launch (GEMM1, GEMM2 and combine) equals the separate launches bit for bit and leaves its counters at 0
+    # the fused launch (GEMM1, GEMM2 and combine) equals the separate launches bit for bit and leaves its counters at 0;
+    # the split combine (up to COMBINE_SPLIT_TOKENS) and the prefill launches (above PREFILL_ABOVE) sum each row's
+    # squares in another order
     slots = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True)
-    assert torch.equal(got, host.combine_slots(slots, ids, wt, ns, EPS))
+    combined = host.combine_slots(slots, ids, wt, ns, EPS)
+    if host.COMBINE_SPLIT_TOKENS < n <= host.PREFILL_ABOVE:
+        assert torch.equal(got, combined)
+    else:
+        assert torch.equal(got, combined) or cosine(got, combined) >= 0.999999
     assert not host.ready_counters(xc.device).any()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -121,7 +127,7 @@ def experts64():
 
 
 @pytest.mark.parametrize("dist", ["uniform", "local"])
-@pytest.mark.parametrize("n", [1, 16, 448, 1024])
+@pytest.mark.parametrize("n", [1, 16, 448, 1024, 2048])
 @torch.inference_mode()
 def test_sixty_four_local_experts(experts64, n, dist):
     """TP4 + EP4: 64 of 256 experts per rank, the sort's full wave of counters."""
@@ -130,12 +136,13 @@ def test_sixty_four_local_experts(experts64, n, dist):
     check(experts64, xc, xs, ids, wt)
 
 
-@pytest.mark.parametrize("dist", ["uniform", "skew"])
-@pytest.mark.parametrize("n", [1025, 2048, 4096])
+@pytest.mark.parametrize("n,dist", [(1025, "uniform"), (1025, "skew"), (2048, "uniform"), (2048, "skew"),
+                                    (4096, "uniform"), (4096, "skew"), (8192, "uniform"), (16384, "skew"),
+                                    (32768, "uniform"), (3000, "local")])
 @torch.inference_mode()
 def test_prefill_size_calls(experts, n, dist):
-    """Above ``MAX_TOKENS`` (separate launches, device-side sort): against the reference, with bf16 rows quantized by
-    the kernel equal to MXFP8 rows passed in, and the router's global ids with ``expert_offset``."""
+    """Above ``MAX_TOKENS`` (the prefill launches): against the reference, with bf16 rows quantized by the kernel equal
+    to MXFP8 rows passed in, and the router's global ids with ``expert_offset``."""
     raw, w, ns = experts
     g = torch.Generator(device="cuda").manual_seed(n)
     x = torch.randn((n, 8192), device="cuda", generator=g).bfloat16()
@@ -149,26 +156,74 @@ def test_prefill_size_calls(experts, n, dist):
     # the per-row floor of the 1,024-token tests, one decade lower: thousands of rows reach further into the tail
     row = torch.nn.functional.cosine_similarity(got.double(), expected.double(), dim=1)
     assert row[live].min() >= 0.9998
+    del expected
     assert torch.equal(mxfp4_experts(x, None, w, wt, ids, ns, EPS), got)
     glob = torch.where(ids >= 0, ids + 96, torch.full_like(ids, 7))  # rank 3's experts, others on rank 0
     assert torch.equal(mxfp4_experts(xc, xs, w, wt, glob, ns, EPS, expert_offset=96), got)
 
 
+@pytest.mark.parametrize("n", [1025, 4096, 32768])
+@pytest.mark.parametrize("dist", ["uniform", "local"])
 @torch.inference_mode()
-def test_prefill_path_equals_fused_launch(experts):
-    """The separate launches of prefill-size calls give the fused launch's bits at 1,024 tokens."""
+def test_route_sort_places_every_local_pair_once(n, dist):
+    require_gfx950()
+    ids, wt = make_routes(n, dist, seed=n)
+    bm = host.PREFILL_CONFIG[0]
+    sid, wts, eids, nv, pos, _, _ = host.route_sort(ids, wt, bm)
+    rows = int(nv)
+    local = ids >= 0
+    counts = torch.bincount(ids[local].long(), minlength=ref.E)
+    assert rows == int(((counts + bm - 1) // bm * bm).sum())
+    token, slot = (sid[:rows] & 0xFFFFFF).long(), (sid[:rows] >> 24).long()
+    real = token < n
+    assert int(real.sum()) == int(local.sum()) and (token[~real] == n).all() and (wts[:rows][~real] == 0).all()
+    block_expert = eids[: rows // bm].long().repeat_interleave(bm)
+    assert torch.equal(ids[token[real], slot[real]].long(), block_expert[real])
+    assert torch.equal(wts[:rows][real], wt[token[real], slot[real]])
+    r = torch.arange(rows, device=sid.device)
+    assert torch.equal(pos[token[real], slot[real]].long(), r[real]) and (pos[~local] == -1).all()
+
+
+@pytest.mark.parametrize("n", [2048, 9000])
+@torch.inference_mode()
+def test_prefill_graph_replay(experts, n):
+    """The prefill launches under CUDA graph capture replay the eager bits, with global ids and ``expert_offset``."""
+    _, w, ns = experts
+    g = torch.Generator(device="cuda").manual_seed(n)
+    x = torch.randn((n, 8192), device="cuda", generator=g).bfloat16()
+    ids, wt = make_routes(n, "skew", seed=n)
+    glob = torch.where(ids >= 0, ids + 96, torch.full_like(ids, 7))
+    want = mxfp4_experts(x, None, w, wt, glob, ns, EPS, expert_offset=96)
+    out = torch.empty_like(want)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mxfp4_experts(x, None, w, wt, glob, ns, EPS, out=out, expert_offset=96)
+    for _ in range(3):
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, want)
+
+
+@torch.inference_mode()
+def test_prefill_path_matches_fused_launch(experts):
+    """The prefill launches at 1,024 tokens match the fused launch's GEMMs and combine (the row square sums take another
+    tree)."""
     _, w, ns = experts
     n = 1024
     xc, xs = make_activation(n, seed=11)
     ids, wt = make_routes(n, "skew", seed=11)
-    out = torch.empty((n, 8192), dtype=torch.bfloat16, device="cuda")
-    host._experts_large(xc, xs, w, wt, ids, ns, EPS, out, 0)
-    assert torch.equal(out, mxfp4_experts(xc, xs, w, wt, ids, ns, EPS))
+    out = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS)
+    fused = host.combine_slots(mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True), ids, wt, ns, EPS)
+    dead = (fused == 0).all(1)
+    assert dead.any() and (out[dead] == 0).all()
+    assert cosine(out, fused) >= 0.999999
 
 
 @torch.inference_mode()
-def test_prefill_above_2gib_slots_boundary(experts):
-    """Calls at n >= 16384 (where unchunked SLOTS would exceed 0x7FFFFFFF bytes) chunk cleanly without corruption."""
+def test_prefill_rows_do_not_depend_on_the_batch(experts):
+    """A token's output does not depend on the other tokens of the call: 16,384 tokens equal their two halves bit for
+    bit."""
     _, w, ns = experts
     n = 16384
     xc, xs = make_activation(n, seed=16384)

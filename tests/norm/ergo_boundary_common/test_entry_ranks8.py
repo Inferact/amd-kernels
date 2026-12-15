@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""On 8 and 4 ranks: the communicator from the entry is the package's; at the smallest and the largest row count
-where the fused call wins (with the shared expert's partial) the reason is None and the call matches the reference;
+"""On 8 and 4 ranks: the communicator from the entry is the package's; at two row counts where the fused call wins
+(with the shared expert's partial) the reason is None and the call matches the reference;
 row counts where the stock path is faster, unsupported arguments and a closed communicator get a reason."""
 import importlib
 
@@ -13,7 +13,7 @@ from tests.multi_gpu8 import run_on_8_gpus
 from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.test_allreduce import check
 from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import EPS, H, make
 
-SERVED = {8: (1, 144), 4: (18, 144)}
+SERVED = {8: (1, 288), 4: (7, 288)}
 
 
 def body(rank, errors):
@@ -45,12 +45,12 @@ def body(rank, errors):
         except AssertionError as e:
             errors.append(f"rank {rank}: {e}")
 
-    parts, shared, residual, pw, bc, rc, nw, ss = make(200, 3, dev, world)
+    parts, shared, residual, pw, bc, rc, nw, ss = make(200, 3, dev, world)  # 200 rows: the stock path without shared
     a = (parts[rank], residual, pw, bc, rc, nw, EPS)
     m_ok = SERVED[world][0]
     a_ok = (parts[rank][:m_ok], residual[:m_ok], pw, bc, rc, nw, EPS)
     reasons = {
-        "stock faster": N.allreduce_residual_norm_blocker(comm, *a, shared[rank], ss),
+        "stock faster": N.allreduce_residual_norm_blocker(comm, *a),
         "stock faster without shared": N.allreduce_residual_norm_blocker(comm, parts[rank][:1], residual[:1],
                                                                          *a[2:]),
         "dtypes": N.allreduce_residual_norm_blocker(comm, parts[rank], residual.bfloat16(), *a[2:]),
@@ -89,7 +89,8 @@ def body(rank, errors):
             errors.append(f"rank {rank}: {tag}: did not raise ValueError")
         except ValueError:
             pass
-    if host._mode(comm, *a_ok) != (world, False) or host._mode(comm, *a_ok, shared[rank][:m_ok], ss) != (world, True):
+    if host._mode(comm, *a_ok) != (world, False, False) or host._mode(
+            comm, *a_ok, shared[rank][:m_ok], ss) != (world, True, False):
         errors.append(f"rank {rank}: _mode did not include world={world}")
     comm.close()
     r = N.allreduce_residual_norm_blocker(comm, *a)

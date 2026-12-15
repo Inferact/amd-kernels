@@ -2,59 +2,57 @@
 
 ## What it does
 
-`ErgoBoundaryComm.allreduce_residual_norm` fuses what an Amazon Ergo TP8 (or TP4) decode layer runs after its
-row-parallel outputs: the all-reduce of the bf16 branch partial (and of the shared expert's, after an MoE layer) and the sublayer
+`ErgoBoundaryComm.allreduce_residual_norm` fuses what an Amazon Ergo TP8 (or TP4) layer runs after its row-parallel
+outputs: the all-reduce of the bf16 branch partial (and of the shared expert's, after an MoE layer) and the sublayer
 boundary that follows, in one launch. Per row in fp32: with a shared expert,
 `branch = bf16(branch + bf16(shared * rsqrt(mean(shared^2) + eps) * shared_scale))`; then
 `residual_out = branch_coef * branch * rsqrt(mean(branch^2) + eps) * post_weight + residual_coef * residual` (fp32,
 stored) and `next_input = bf16(residual_out * rsqrt(mean(residual_out^2) + eps) * next_weight)`. Partials bf16
-`[M, 8192]`, residual and weights fp32, M 1..1024, one workgroup per row. `reference.py` is the contract: the
-partials are added in rank order in fp32 and rounded once; the outputs are within one bf16 ulp (the residual within its
-rounding of the branch) of the fp64 evaluation; deterministic, no atomic adds into outputs.
+`[M, 8192]`, residual and weights fp32, M 1..32768 (decode steps and prefill chunks). `reference.py` is the contract:
+the partials are added in rank order in fp32 and rounded once; the outputs are within one bf16 ulp (the residual within
+its rounding of the branch) of the fp64 evaluation; deterministic, no atomic adds into outputs.
 
-The exchange is that of `norm/allreduce_attnres_rmsnorm_h7168_ranks8` (module docstring of `kernel.py`), for one or
-two inputs per call: nothing is registered per graph, no flags, no host work.
+Two-shot exchange by posted writes into mailboxes (protocol, mailbox reuse and the `combined` variant: module docstring
+of `kernel.py`); from 28 rows the owner of a column slice finishes the shared-expert term before phase 2, so a third
+fewer bytes travel. Nothing is registered per graph, no host work.
 
 ## Entry points
 
 - `ErgoBoundaryComm`: the communicator, a collective on the four or eight TP ranks of its group (CPU group needed);
-  128 MiB of mailboxes per rank. The rank count is a build parameter of the kernel (slices of 8192 / ranks columns).
+  32 MiB of mailboxes per rank. The rank count is a build parameter of the kernel (slices of 8192 / ranks columns).
 - `ErgoBoundaryComm.allreduce_residual_norm` / `allreduce_residual_norm`: the fused call -> (residual_out, next_input).
 - `ErgoBoundaryComm.close`: collective, after the last call completed.
 
-One communicator per stream; every rank makes the same calls in the same order with the same row count. No row-count
-dispatch (one workgroup per row); the two variants (with or without the shared expert) are the entry's warm-up modes.
+One communicator per stream; every rank makes the same calls in the same order with the same row count. The variant
+(`host.combined`) and the grid (`kernel.grid_for`) follow the row count; the warm-up modes are (ranks, shared,
+combined).
 
 ## Performance
 
-MI350X, 8 ranks, graphs of 8-100 distinct input sets, MAX over ranks, median of 5 alternated rounds, us per call.
-Baseline: AITER's custom all-reduce of each partial, then vLLM's Triton `ergo_residual_norm`.
+8 x MI355X, graph replay of 17-100 distinct input sets (decode) or eager event timing (prefill), MAX over ranks, median
+of 5 (3) alternated rounds, us per call. Stock: vLLM's custom all-reduce of each partial (RCCL `all_reduce` from 64 MiB
+a partial, as vLLM picks), then vLLM's Triton `ergo_residual_norm`.
 
-| M | 1 | 9 | 36 | 72 | 144 | 288 |
-|---:|---:|---:|---:|---:|---:|---:|
-| with the shared expert: stock | 13.5 | 18.7 | 23.1 | 31.6 | 43.8 | 70.6 |
-| with the shared expert: fused | 12.8 | 14.0 | 16.0 | 21.4 | 37.2 | 76.0 |
-| branch only: stock | 7.9 | 10.8 | 12.9 | 17.9 | 24.2 | 39.3 |
-| branch only: fused | 9.6 | 10.9 | 12.5 | 16.1 | 25.1 | 48.6 |
+| M | 1 | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 | 512 | 2048 | 8192 | 16384 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| with the shared expert: stock | 13.1 | 17.9 | 18.7 | 20.7 | 27.2 | 31.3 | 38.0 | 43.8 | 57.6 | 71.8 | 105.7 | 413 | 1621 | 3051 |
+| with the shared expert: fused | 11.7 | 12.6 | 13.1 | 14.2 | 18.4 | 20.7 | 28.0 | 34.5 | 47.4 | 56.6 | 99.8 | 327 | 1103 | 2161 |
+| branch only: stock | 7.8 | 10.2 | 10.8 | 11.8 | 15.3 | 17.7 | 21.5 | 24.3 | 31.5 | 40.3 | 59.2 | 233 | 871 | 1633 |
+| branch only: fused | 8.2 | 8.8 | 9.2 | 10.5 | 13.4 | 15.5 | 19.6 | 23.3 | 32.0 | 39.2 | 68.1 | 222 | 742 | 1465 |
 
-The two-input call saves one all-reduce: 1.06-1.48x up to 144 rows. A single input only matches the custom all-reduce
-plus the separate boundary kernel; from 288 rows the one workgroup per row loses to both.
+With the shared expert the fused call wins at every measured row count (1.27-1.52x from 7 to 288 rows, 1.41x at 16K).
+A single input wins from 4 to 144 rows and on prefill chunks from 2048 rows; at 1-2 and 224-1024 rows the custom
+all-reduce's exchange plus the separate boundary is as fast or faster. In the model the spans are narrower: branch
+only is 0.91-0.97x from 144 to 2048 rows (vLLM serves it at 4-112 and >= 4096 rows), and against a stock path that
+overlaps the shared all-reduce with the routed experts the post-MoE call is slower from 2048 rows (370 / 2206 us
+against 301 / 1782 at 2K / 16K).
 
-Four ranks (same setup, `--ranks 4`):
-
-| M | 1 | 9 | 36 | 72 | 144 | 288 |
-|---:|---:|---:|---:|---:|---:|---:|
-| with the shared expert: stock | 13.0 | 18.0 | 25.0 | 37.8 | 58.8 | 104.5 |
-| with the shared expert: fused | 16.6 | 18.6 | 23.4 | 32.9 | 59.8 | 120.8 |
-| branch only: stock | 7.7 | 10.4 | 14.0 | 20.8 | 31.8 | 56.4 |
-| branch only: fused | 8.9 | 10.5 | 13.5 | 19.8 | 34.2 | 65.1 |
-
-On four ranks the custom all-reduce is cheaper, so the fused call pays off only between about 18 and 144 rows with
-the shared expert (1.07-1.15x at 36-72 rows; 0.79x at one row).
+Four ranks (7 / 72 / 144 / 288 rows): with the shared expert 16.9 / 38.4 / 61.2 / 111.0 stock against 11.2 / 26.0 /
+49.7 / 88.2 fused; branch only 9.9 / 21.1 / 32.8 / 58.7 against 8.2 / 19.9 / 35.5 / 59.3.
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8 -q                       # 8 GPUs (4- and 8-rank cases)
-PYTHONPATH=. python3 benchmarks/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/benchmark_allreduce.py [--shared] [--ranks 4]
+PYTHONPATH=. python3 benchmarks/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/benchmark_allreduce.py [--shared] [--variants] [--prefill] [--ranks 4]
 ```

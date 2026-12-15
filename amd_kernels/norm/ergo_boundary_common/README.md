@@ -10,7 +10,8 @@ Ergo layer's row-parallel partials fused with its sublayer boundary), keyed by (
 
 - `ergo_boundary_comm`: the communicator (a collective); `ergo_boundary_comm_blocker`, `prepare_ergo_boundary_comm`.
 - `comm.allreduce_residual_norm(...)`: the op, checked by `allreduce_residual_norm_blocker`, which also declines row
-  counts where the custom all-reduces and the separate boundary kernel are faster (`_ROWS`, from the package README);
+  counts where the stock all-reduces and the separate boundary kernel are faster (`_ROWS`, from the package README:
+  8 ranks with the shared expert 1-16384 rows, branch only 4-144 and 2048-16384);
   `allreduce_residual_norm_shapes`.
 
 Callers import the names from the category (`amd_kernels.norm`).

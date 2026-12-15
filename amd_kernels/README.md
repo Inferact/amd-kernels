@@ -88,6 +88,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   columns plus 32 bf16 weight columns, one launch.
 - [`gemm/bf16_n129280_k5120`](gemm/bf16_n129280_k5120/README.md): the full-vocabulary lm_head, N 129280 x K 5120,
   bf16.
+- [`gemm/bf16_n32768_k8192`](gemm/bf16_n32768_k8192/README.md): the TP8 lm_head vocabulary shard, N 32768 x K 8192,
+  bf16.
 - [`gemm/bf16_skinny_common`](gemm/bf16_skinny_common/README.md): the dense bf16 linears of a 1-192 row decode step
   (attention in/out projections, shared experts, latent down, lm_head, drafter context projection) on a load-time
   packed weight, one tuned tile table.
@@ -133,12 +135,16 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   the reason a call has no kernel.
 - [`moe/mxfp4_h3584_i3072_e896_top16`](moe/mxfp4_h3584_i3072_e896_top16/README.md): routed MXFP4 experts (A4W4, SiTUv2)
   of one TP8 rank: activation quant, GEMM1 + GEMM2 in one launch, deterministic top-16 sum.
+- [`moe/router_sigmoid_bias_top8_e256_h8192`](moe/router_sigmoid_bias_top8_e256_h8192/README.md): the Ergo MoE
+  routing of one EP rank: gate GEMM, sigmoid + bias top-8, the local experts' sort and the MXFP8 rows they take.
 - [`moe/router_sigmoid_bias_top16_e896_h7168`](moe/router_sigmoid_bias_top16_e896_h7168/README.md): the MoE router,
   bf16 gate GEMM + sigmoid + correction bias + top-16 + renormalisation, two launches.
 - [`moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8`](moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8/README.md):
   the MoE tail on eight ranks: latent all-reduce + RMSNorm + the hidden-shard up projection of the shared output.
 - [`moe/layer_tail_k2_h7168_ranks8`](moe/layer_tail_k2_h7168_ranks8/README.md): one decode layer's whole tail in one
   persistent kernel on eight ranks: o_proj, AttnRes, router, shared + routed MXFP4 experts, latent norm, up projection.
+- [`moe/expert_routing_common`](moe/expert_routing_common/README.md): the expert routing entry (`expert_routing`,
+  `prepare_expert_routing`): gate, top-k, a rank's expert sort and MXFP8 rows.
 - [`moe/router_topk_common`](moe/router_topk_common/README.md): the sqrt-softplus top-k router entry (`router_topk`,
   `prepare_router_topk`).
 - [`moe/mxfp4_experts_common`](moe/mxfp4_experts_common/README.md): MXFP8 x MXFP4 routed-expert entries
@@ -150,6 +156,20 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 
 ## Attention
 
+- [`attention/bf16_qkv_norm_rope_insert_common`](attention/bf16_qkv_norm_rope_insert_common/README.md): the bf16 QKV
+  projection with q / k norm, RoPE and the K / V insert in one launch (`bf16_qkv_norm_rope_insert`), routed by (N, K).
+- [`attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128`](attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128/README.md):
+  Ergo TP8 attention prologue: QKV GEMM (N 1280, K 8192) + q / k RMS norm + interleaved RoPE + bf16 / e4m3 K / V
+  insert, 1-512 rows, one launch.
+- [`attention/fp8kv_prefill_common`](attention/fp8kv_prefill_common/README.md): the paged FP8-KV prefill attention
+  entry, routed by (query dtype, head_dim, query heads per KV head, page size).
+- [`attention/fp8kv_prefill_bf16mfma_gqa8_d128_p32`](attention/fp8kv_prefill_bf16mfma_gqa8_d128_p32/README.md):
+  causal prefill of bf16 queries over a paged e4m3 cache (prefix + new block in one launch, K/V dequantized once per
+  workgroup into bf16 LDS operand images, BF16 MFMA; the new block optionally from the new tokens' bf16 K/V), 8 query
+  heads per KV head, 32-token pages.
+- [`attention/fp8kv_prefill_gqa8_d128_p32`](attention/fp8kv_prefill_gqa8_d128_p32/README.md): causal prefill of e4m3
+  queries over a paged e4m3 cache (prefix + new block in one launch, FP8 MFMA), 8 query heads per KV head, 32-token
+  pages.
 - [`attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16`](attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16/README.md):
   sparse prefill attention over the NVFP4 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2; bf16, fp16 or fp8 compute).
 - [`attention/nvfp4_sparse_decode_gqa16_d128_p128_top16`](attention/nvfp4_sparse_decode_gqa16_d128_p128_top16/README.md):
@@ -163,8 +183,15 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`attention/nvfp4_sparse_layer_gqa16_d128_p128_top16`](attention/nvfp4_sparse_layer_gqa16_d128_p128_top16/README.md):
   one NVFP4 sparse attention layer at its served dtypes, TP4 and TP2: the indexer, the warm-up, the decode / prefill
   calls.
+- [`attention/verify_fp8kv_gqa8_d128`](attention/verify_fp8kv_gqa8_d128/README.md): speculative-verify attention
+  of full-attention layers over an fp8 KV cache, 8 query heads per KV head (Ergo global layers, TP8).
+- [`attention/swa_draft_block_bf16kv_gqa8_d128_w32k`](attention/swa_draft_block_bf16kv_gqa8_d128_w32k/README.md): the
+  TP8 Ergo DSpark draft's sliding-window draft-block attention (bf16 KV, 8 q heads per KV head, 32K window, 6-8 rows per
+  request).
 - [`attention/swa_decode_fp8kv_gqa16_d128`](attention/swa_decode_fp8kv_gqa16_d128/README.md): the draft's
   sliding-window decode attention over an fp8 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2).
+- [`attention/swa_decode_bf16kv_gqa8_d128`](attention/swa_decode_bf16kv_gqa8_d128/README.md): Ergo's sliding-window
+  verify attention (window 512, 1-9 rows per request) over a bf16 KV cache, 8 query heads per KV head (TP8).
 - [`attention/norm_rope_fp8_insert_d128_rot64`](attention/norm_rope_fp8_insert_d128_rot64/README.md): the draft's
   norm + RoPE + fp8 KV insert, 1 or 2 KV heads per GPU (TP4 / TP2).
 - [`attention/rope_fp8_kv_insert_h64_d512_rot64`](attention/rope_fp8_kv_insert_h64_d512_rot64/README.md): query RoPE +
@@ -178,6 +205,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   call has no kernel.
 - [`attention/norm_rope_insert_d64_rot64`](attention/norm_rope_insert_d64_rot64/README.md): the Kimi-K3.1 draft's
   RMS norm + NeoX RoPE + bf16 / fp8 KV insert of 64-dim heads: one layer's qkv rows, the context rows of all layers.
+- [`attention/norm_rope_insert_d128_rot128`](attention/norm_rope_insert_d128_rot128/README.md): the Ergo DSpark
+  draft's K norm + NeoX RoPE + bf16 K / V insert of the context rows of all 5 layers (prefill chunks, decode steps).
 - [`attention/mla_decode_common`](attention/mla_decode_common/README.md): DSA / MLA decode entries
   (`qkv_a_norm_kv_insert`, `indexer_prep`, `q_bproj_wuk_gather`, `fp8_sparse_mla_decode`, `lse_combine_vup`,
   `fp8_dense_mla_decode`): the shape -> package routing and the reason a call has no kernel.
@@ -221,6 +250,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   attention entries (decode, index + decode, prefill) and the layer object (`prepare_nvfp4_sparse_layer`).
 - [`attention/swa_decode_common`](attention/swa_decode_common/README.md): the sliding-window decode entry (o_proj
   input).
+- [`attention/verify_decode_common`](attention/verify_decode_common/README.md): the full-attention speculative-verify
+  entry.
 
 ## Indexer
 
@@ -263,6 +294,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   lookup over eight shards without an all-reduce.
 - [`embedding/vocab_gather_gemma_mxfp8_h6144`](embedding/vocab_gather_gemma_mxfp8_h6144/README.md): the same lookup +
   Gemma norm + MXFP8 quant in one launch.
+- [`embedding/vocab_embed_rmsnorm_f32_h8192`](embedding/vocab_embed_rmsnorm_f32_h8192/README.md): fp32 vocabulary
+  lookup (replicated table or mapped shards, no all-reduce) + the first input RMSNorm, hidden 8192.
 - [`activation/swiglu_oai_mxfp8_i3072`](activation/swiglu_oai_mxfp8_i3072/README.md): SwiGLU + MXFP8 quant for the
   TP4 down GEMM (I 3072).
 - [`activation/swiglu_oai_mxfp8_i6144`](activation/swiglu_oai_mxfp8_i6144/README.md): SwiGLU + MXFP8 quant for the
@@ -372,10 +405,16 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   vocabulary (163840, 200064) -> package and the reason a call has no kernel.
 - [`sampling/top_p_mask_f32_v200064`](sampling/top_p_mask_f32_v200064/README.md): vLLM's top-p without top-k on fp32
   logits rows, bit for bit: the split chain (<= 64 rows) in one launch, the one-program-per-row kernel above.
+- [`sampling/markov_chain_gumbel_bf16_v262144_r256`](sampling/markov_chain_gumbel_bf16_v262144_r256/README.md): the
+  Ergo DSpark drafter's 6- or 8-step Markov chain over the 262144 vocabulary in one launch.
 - [`sampling/markov_chain_gumbel_bf16_v129280_r256_s5`](sampling/markov_chain_gumbel_bf16_v129280_r256_s5/README.md):
   5-step Markov draft chain for every request of the batch in one launch.
 - [`sampling/rejection_standard_v129280_s5`](sampling/rejection_standard_v129280_s5/README.md): standard rejection
   sampling of 5 draft tokens, two launches.
+- [`sampling/rejection_synthetic_sharded_v262144_ranks8`](sampling/rejection_synthetic_sharded_v262144_ranks8/README.md):
+  synthetic rejection sampling over 8 vocabulary shards (no logits all-gather), two launches, two scalar hand-offs.
+- [`sampling/markov_gumbel_sharded_v262144_r256_ranks8`](sampling/markov_gumbel_sharded_v262144_r256_ranks8/README.md):
+  the DSpark Markov draft chain over 8 vocabulary shards, one launch and one scalar hand-off per step.
 - [`sampling/top_p_mask_f32_v163840`](sampling/top_p_mask_f32_v163840/README.md): top-p mask of <= 64 fp32 logits rows,
   vocabulary 163840: vLLM's split top-p chain in one launch.
 - [`sampling/markov_chain_common`](sampling/markov_chain_common/README.md): the one-launch Markov draft chain entry.
@@ -391,10 +430,14 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   decoder layers around their attention, two ranks (and the TP2 target's dense MLP).
 - [`decoder/bf16_dense_mlp_common`](decoder/bf16_dense_mlp_common/README.md): the dense bf16 MLP shard entry
   (`bf16_dense_mlp`): (hidden, inter) -> package and the reason a call has no kernel.
+- [`decoder/bf16_relu2_mlp_h8192`](decoder/bf16_relu2_mlp_h8192/README.md): Ergo's shared expert (I 1024, bf16 or
+  MXFP8 weights) and layer-0 dense FFN (I 4096) per TP8 rank: up + ReLU², down for 1-288 decode rows.
 - [`decoder/bf16_dense_mlp_h7168_i1792`](decoder/bf16_dense_mlp_h7168_i1792/README.md): the DSpark drafter's dense
   MLP shard (gate_up + SwiGLU, down) on packed bf16 operands.
 - [`decoder/dense_mxfp8_decoder_common`](decoder/dense_mxfp8_decoder_common/README.md): the dense MXFP8 decoder
   entry (`prepare_dense_decoder`).
+- [`decoder/aux_hidden_store_bf16_h8192`](decoder/aux_hidden_store_bf16_h8192/README.md): a target layer's fp32
+  residual as bf16 into its column slice of the draft's aux staging buffer, hidden 8192.
 
 ## Shared code
 

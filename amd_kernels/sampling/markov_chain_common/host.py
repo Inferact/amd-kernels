@@ -5,10 +5,14 @@ the shape package (``_ROUTES``)."""
 
 from amd_kernels.routes import Routes, Rows, check, first
 
-_ROUTES = Routes("markov_chain", {(129280, 256, 5): "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5"},
-                 ("vocab", "rank", "steps"))
-# requests at which the one launch beat the sequential draft steps on MI355X (vLLM DeepSeek-V4.1 DEP8 routes)
-_REQUESTS = Rows((1, 160))
+_ROUTES = Routes("markov_chain", {
+    (129280, 256, 5): "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5",
+    (262144, 256, 6): "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256",
+    (262144, 256, 8): "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256",
+}, ("vocab", "rank", "steps"))
+# requests at which the one launch beat the sequential draft steps on MI355X, per vocabulary
+# (v129280: vLLM DeepSeek-V4.1 DEP8 routes; v262144: Ergo DSpark at TP8, benchmark_markov_chain.py)
+_REQUESTS = {129280: Rows((1, 160)), 262144: Rows((1, 16))}
 
 
 def markov_chain_shapes() -> frozenset:
@@ -29,7 +33,8 @@ def _supported(w1, idx_map) -> str | None:
 def markov_chain_blocker(base, w1, w2, input_ids, anchor_idx, idx_map, *args) -> str | None:
     """None when a package serves the Markov draft chain over ``w1`` [vocab, rank] for ``idx_map`` [requests, steps]
     and beats the sequential steps at that many requests."""
-    return first(_supported(w1, idx_map), _REQUESTS.blocker("markov_chain", idx_map.shape[0]))
+    reason = _supported(w1, idx_map)
+    return first(reason, None if reason else _REQUESTS[w1.shape[0]].blocker("markov_chain", idx_map.shape[0]))
 
 
 def markov_chain(base, w1, w2, input_ids, anchor_idx, idx_map, *args):
@@ -42,5 +47,8 @@ def markov_chain(base, w1, w2, input_ids, anchor_idx, idx_map, *args):
 def warmup_markov_chain(device, vocab: int, rank: int, steps: int, idx_dtype=None, ids_dtype=None) -> None:
     import torch
 
-    _ROUTES.package((vocab, rank, steps)).warmup_markov_chain(device, idx_dtype or torch.int64,
-                                                               ids_dtype or torch.int32)
+    pkg = _ROUTES.package((vocab, rank, steps))
+    if vocab == 262144:
+        pkg.warmup_markov_chain(device, steps, idx_dtype or torch.int64, ids_dtype or torch.int32)
+    else:
+        pkg.warmup_markov_chain(device, idx_dtype or torch.int64, ids_dtype or torch.int32)

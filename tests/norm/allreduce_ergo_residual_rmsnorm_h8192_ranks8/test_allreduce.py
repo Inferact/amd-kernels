@@ -12,7 +12,7 @@ from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.reference imp
 
 from tests.multi_gpu import run_on_gpus
 from tests.multi_gpu8 import run_on_8_gpus
-from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import EPS, SERVED_ROWS, make
+from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import EPS, PREFILL_ROWS, SERVED_ROWS, make
 
 
 def bits(t):
@@ -24,14 +24,23 @@ def check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, t
     s = reduce_reference(shared) if with_shared else None
     res, y = boundary_reference(b, residual, pw, bc, rc, nw, EPS, s, ss if with_shared else None)
     # the branch is a rounded bf16 value: where kernel and reference round the shared term one ulp apart, the branch
-    # term ``branch_coef * post`` of the residual moves by up to one bf16 ulp (2^-7) of itself
+    # moves by up to one bf16 ulp (2^-7) of itself and of the shared term, so the residual by that much times
+    # ``branch_coef * rstd(branch) * post_weight``
     branch_term = (res - rc.double() * residual.double()).abs()
+    shared_term = torch.zeros_like(res)
+    if with_shared:
+        sd = s.double()
+        s_n = (sd * torch.rsqrt((sd * sd).mean(-1, keepdim=True) + EPS) * ss.double()).float().bfloat16().double()
+        bd = (b.double() + s_n).float().bfloat16().double()
+        rstd = torch.rsqrt((bd * bd).mean(-1, keepdim=True) + EPS)
+        shared_term = (bc.double() * pw.double()).abs() * rstd * s_n.abs()
     err = (rout.double() - res).abs()
-    tol = 2.0**-8 * res.abs() + 2.0**-7 * branch_term + 1e-6 * res.abs().amax(-1, keepdim=True)
+    tol = (2.0**-8 * res.abs() + 2.0**-7 * (branch_term + shared_term)
+           + 1e-6 * res.abs().amax(-1, keepdim=True))
     assert bool((err <= tol).all()), ("residual", tag, float(err.max()), float((err / tol).max()))
     gain = torch.where(res != 0, (y / res).abs(), torch.zeros_like(y))  # rstd * next_weight per element
     err = (nxt.double() - y).abs()
-    tol = 2.0**-7 * y.abs() + 2.0**-7 * branch_term * gain + 1e-5 * y.abs().amax(-1, keepdim=True)
+    tol = 2.0**-7 * y.abs() + 2.0**-7 * (branch_term + shared_term) * gain + 1e-5 * y.abs().amax(-1, keepdim=True)
     assert bool((err <= tol).all()), ("next", tag, float(err.max()), float((err / tol).max()))
     cos = torch.nn.functional.cosine_similarity(nxt.double(), y, dim=1)
     assert float(cos.min()) >= 0.99999, ("cos", tag, float(cos.min()))
@@ -81,13 +90,61 @@ def test_allreduce_contract_ranks4():
     run_on_gpus(worker, world=4, timeout=900)
 
 
+def call_variant(comm, combined, x, residual, pw, bc, rc, nw, shared, ss):
+    """The kernel with the ``combined`` choice forced (the host picks it by row count)."""
+    from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8 import kernel as K
+    from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.ipc import _f32_bits, _run_compiled
+
+    m = x.shape[0]
+    rout, nxt = torch.empty_like(residual), torch.empty_like(x)
+    _run_compiled(K.compile_allreduce_ergo_residual_rmsnorm(True, comm.world, combined), m, K.grid_for(m), comm.rank,
+                  x.data_ptr(), shared.data_ptr(), comm.buf_table.data_ptr(), comm.counts.data_ptr(),
+                  residual.data_ptr(), rout.data_ptr(), pw.data_ptr(), bc.data_ptr(), rc.data_ptr(), nw.data_ptr(),
+                  ss.data_ptr(), nxt.data_ptr(), _f32_bits(EPS), torch.cuda.current_stream())
+    return rout, nxt
+
+
+def worker_variants(rank, errors):
+    """Both shared-expert variants at every served row count and at prefill sizes, eager and replayed."""
+    dev = torch.device("cuda", rank)
+    c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
+    for m in SERVED_ROWS + PREFILL_ROWS:
+        for combined in (False, True):
+            parts, shared, residual, pw, bc, rc, nw, ss = make(m, 7 * m + combined, dev, dist.get_world_size())
+            rout, nxt = call_variant(c, combined, parts[rank], residual, pw, bc, rc, nw, shared[rank], ss)
+            torch.cuda.synchronize()
+            check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, True, ("variant", m, combined))
+            if m <= 1024:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    grout, gnxt = call_variant(c, combined, parts[rank], residual, pw, bc, rc, nw, shared[rank], ss)
+                for it in range(2):
+                    gnxt.view(torch.uint8).fill_(255)
+                    g.replay()
+                    torch.cuda.synchronize()
+                    assert torch.equal(bits(gnxt), bits(nxt)) and torch.equal(bits(grout), bits(rout)), (
+                        "replay", it, m, combined)
+            del parts, shared
+    for m in PREFILL_ROWS:
+        parts, shared, residual, pw, bc, rc, nw, ss = make(m, 11 * m, dev, dist.get_world_size())
+        rout, nxt = c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS)
+        torch.cuda.synchronize()
+        check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, False, ("prefill branch", m))
+        del parts, shared
+    c.close()
+
+
+def test_variants_and_prefill_rows():
+    run_on_8_gpus(worker_variants, timeout=900)
+
+
 def worker_skew(rank, errors):
     """Calls queued back to back, variants alternating, a different rank delayed before each, rows changing: the
     parity sets and the per-row counters stay in step; every output is checked after the whole sequence."""
     dev = torch.device("cuda", rank)
     c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
     history = []
-    rows = (9, 1, 72, 576, 18, 144, 36, 1024)
+    rows = (9, 1, 72, 576, 18, 144, 36, 1024, 288, 7)
     for call in range(48):
         m = rows[call % len(rows)]
         with_shared = call % 3 != 0

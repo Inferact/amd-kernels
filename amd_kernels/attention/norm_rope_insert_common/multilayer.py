@@ -9,7 +9,8 @@ import torch
 from amd_kernels import routes
 from amd_kernels.routes import Routes
 
-_ROUTES = Routes("kv_norm_rope_insert_multilayer", {(64, 64): "amd_kernels.attention.norm_rope_insert_d64_rot64"},
+_ROUTES = Routes("kv_norm_rope_insert_multilayer", {(64, 64): "amd_kernels.attention.norm_rope_insert_d64_rot64",
+                                                   (128, 128): "amd_kernels.attention.norm_rope_insert_d128_rot128"},
                  ("head_dim", "rotary_dim"))
 _OP = _ROUTES.op
 

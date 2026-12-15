@@ -15,6 +15,7 @@ _ROUTES = Routes(
         (50016, 6144): "amd_kernels.gemm.bf16_n50016_k6144",
         (100032, 6144): "amd_kernels.gemm.bf16_n100032_k6144",
         (129280, 5120): "amd_kernels.gemm.bf16_n129280_k5120",
+        (32768, 8192): "amd_kernels.gemm.bf16_n32768_k8192",
     },
     ("n", "k"),
 )

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Entry of the all-reduce + Ergo sublayer boundary, routed by (hidden, world size). The communicator is built per
 key; the op is its method ``comm.allreduce_residual_norm(...)``, which ``allreduce_residual_norm_blocker`` checks
-(``_ROWS``: the row counts where it beats the custom all-reduces and the separate boundary kernel)."""
+(``_ROWS``: the row counts where it beats the stock all-reduces and the separate boundary kernel)."""
 
 import torch
 import torch.distributed as dist
@@ -15,13 +15,14 @@ _HOST = "amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.host"
 _ROUTES = Routes("allreduce_residual_norm", {(8192, 4): _HOST, (8192, 8): _HOST}, _NAMES)
 _COMM = Routes("ergo_boundary_comm", _ROUTES.hosts, _NAMES)
 _OP = _ROUTES.op
-# (world, with the shared expert's partial): measured against AITER's custom all-reduce of each partial and the
-# Triton boundary on MI350X (the package README)
+# (world, with the shared expert's partial): measured on MI355X against vLLM's custom all-reduce of each partial (RCCL
+# from 64 MiB a partial) and the Triton boundary, op against op (the package README, which also gives the narrower
+# in-model spans)
 _ROWS = {
-    (8, True): Rows((1, 144)),
-    (8, False): Rows((36, 72)),
-    (4, True): Rows((18, 144)),
-    (4, False): Rows((36, 72)),
+    (8, True): Rows((1, 16384)),
+    (8, False): Rows((4, 144), (2048, 16384)),
+    (4, True): Rows((7, 288)),
+    (4, False): Rows((7, 72)),
 }
 
 

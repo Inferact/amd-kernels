@@ -7,7 +7,7 @@ import torch
 from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.reference import E, H, I, TOPK, quantize_mxfp8
 
 # TP8 + EP8: every rank sees all tokens and owns 32 of 256 experts, so ~1 of 8 routes is local
-TOKENS = (1, 16, 64, 128, 192, 448, 1024)
+TOKENS = (1, 7, 16, 64, 72, 128, 192, 288, 448, 1024)
 EPS = 1e-12
 
 

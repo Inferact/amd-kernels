@@ -126,6 +126,20 @@ def test_uncovered_keys_decline_with_a_reason():
         gemm.bf16_gemm_weight_blocker(meta(100000, 6144)),
         gemm.bf16_gemm_f32_bf16_blocker(meta(4, 7168), meta(1056, 7168), None, meta(4, 32)),
         linear(16, 999, 5120),
+        attention.bf16_qkv_norm_rope_insert_blocker(meta(4, 8192), meta(1536, 8192), meta(4, 1536),
+                                                    meta(4, dtype=torch.int64), meta(4, dtype=torch.int64), None,
+                                                    meta(128, dtype=torch.float32), meta(128, dtype=torch.float32),
+                                                    1e-12, meta(8, 32, 1, 128), meta(8, 32, 1, 128),
+                                                    meta(1, dtype=torch.float32), meta(1, dtype=torch.float32),
+                                                    sliding=True),
+        attention.fp8kv_prefill_blocker(meta(16, 8, 64), meta(4, 1, 32, 128, dtype=F8), meta(1, 4, dtype=torch.int32),
+                                        meta(2, dtype=torch.int32), meta(1, dtype=torch.int32), 16, 16,
+                                        meta(16, 8, 64)),
+        attention.verify_fp8kv_blocker(meta(16, 8, 64), meta(4, 1, 32, 128, dtype=F8), None, None, 2, 1.0, None, None,
+                                       meta(16, 8, 64)),
+        attention.swa_decode_bf16kv_blocker(meta(16, 8, 64), meta(4, 1, 32, 128), None, None, None, 2, 1.0, 128, True),
+        moe.expert_routing_blocker(meta(4, 7168), meta(256, 7168), meta(256, dtype=torch.float32), 8),
+        sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None, meta(4, 7, dtype=torch.int64)),
     ]
     for i, reason in enumerate(cases):
         assert isinstance(reason, str) and reason, i
@@ -140,6 +154,11 @@ def test_limits_decline(stub):
     assert "rows" in norm.mhc_post_pre_rmsnorm_blocker(meta(norm.MHC_MAX_ROWS + 1, 4, 5120))
     assert "requests" in sampling.rejection_sample_blocker(None, meta(1025, 5, 129280), None, None, meta(1025), None,
                                                            None)
+    assert "rows" in sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None,
+                                                   meta(17, 6, dtype=torch.int64))
+    assert sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None,
+                                         meta(16, 8, dtype=torch.int64)) is None
+    assert "rows" in moe.expert_routing_blocker(meta(512, 8192), meta(256, 8192), meta(256, dtype=torch.float32), 8)
     assert ep(6, 48, 1024) is None
     assert ep(3, 16, 1024) is None
     assert postmix(192, 2304, routed=True) is None
@@ -172,12 +191,23 @@ def test_entries_route_to_the_shape_package(stub):
     gemm.mxfp8_grouped_gemm_mxfp8(meta(16, 8 * 4096), 1, meta(8192, 4096), meta(8, 32, 128))
     gemm.bf16_gemm(meta(16, 5120), meta(129280, 5120))
     gemm.bf16_gemm_f32_bf16(meta(16, 5120), meta(1056, 5120), 1, meta(16, 32, dtype=torch.bfloat16))
+    attention.bf16_qkv_norm_rope_insert(meta(16, 8192), meta(1280, 8192), *range(11), sliding=True)
+    gemm.bf16_gemm(meta(16, 8192), meta(32768, 8192))
+    sampling.markov_chain(1, meta(262144, 256), 2, 3, 4, meta(16, 6, dtype=i64), 5, 6, 7, 8, 9)
+    sampling.markov_chain(1, meta(262144, 256), 2, 3, 4, meta(16, 8, dtype=i64), 5, 6, 7, 8, 9)
+    attention.fp8kv_prefill(meta(16, 8, 128), meta(4, 1, 32, 256, dtype=F8), *range(10))
+    attention.fp8kv_prefill(meta(16, 8, 128, dtype=F8), meta(4, 1, 32, 256, dtype=F8), *range(10))
+    moe.expert_routing(meta(16, 8192), meta(256, 8192), meta(256, dtype=f32), 8)
+    attention.verify_fp8kv(meta(16, 8, 128), meta(4, 1, 32, 256, dtype=F8), *range(7))
+    attention.swa_decode_bf16kv(meta(16, 8, 128), meta(4, 1, 32, 256), *range(7))
     called = [name for name, _, _ in stub.calls]
     assert called == [
         "sparse_mla_decode", "rope_fp8_kv_insert", "compressor_insert", "indexer_topk", "q_rope_mxfp4_quant",
         "router_topk", "router_topk", "rmsnorm_mxfp8", "rmsnorm_dual_mxfp8", "mhc_post_pre_rmsnorm",
         "mhc_post_collapse_rmsnorm", "mhc_gate_finish", "clamp_silu_mul_mxfp8", "markov_chain", "rejection_sample",
         "gated_post", "postmix_gemm", "postmix_gemm", "grouped_gemm_mxfp8", "bf16_gemm_n129280_k5120", "gemm",
+        "qkv_norm_rope_insert", "bf16_gemm_n32768_k8192", "markov_chain", "markov_chain", "fp8kv_prefill",
+        "fp8kv_prefill", "router_sigmoid_bias_top8_e256_h8192", "verify_fp8kv", "swa_decode_bf16kv",
     ]  # fmt: skip
     # the routed add goes in the package's argument order (residual, routed, post_mix, comb_mix)
     assert stub.calls[17][1][4:8] == (3, 6, 4, 5)
@@ -187,6 +217,8 @@ def test_entries_route_to_the_shape_package(stub):
 def test_uncovered_call_raises_the_reason():
     with pytest.raises(ValueError, match="no kernel for"):
         norm.rmsnorm_mxfp8(meta(4, 7168), meta(7168), 1e-6)
+    with pytest.raises(ValueError, match="no kernel for"):
+        attention.verify_fp8kv(meta(16, 8, 64), meta(4, 1, 32, 128, dtype=F8), *range(7))
 
 
 def test_mxfp8_linear_registry_covers_the_new_shapes():

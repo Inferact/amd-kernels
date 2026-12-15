@@ -5,8 +5,9 @@ only (``amd_kernels/README.md``, "Op entries"); each family's ``__all__`` is re-
 
 from amd_kernels.routes import available
 
-from . import (latent_moe_common, mxfp4_experts_common, mxfp4_moe_common, relu2_norm_experts_common,  # noqa: F401
-               router_topk_common)
+from . import (expert_routing_common, latent_moe_common, mxfp4_experts_common, mxfp4_moe_common,  # noqa: F401
+               relu2_norm_experts_common, router_topk_common)
+from .expert_routing_common import *  # noqa: F403
 from .latent_moe_common import *  # noqa: F403
 from .mxfp4_experts_common import *  # noqa: F403
 from .mxfp4_moe_common import *  # noqa: F403
@@ -15,6 +16,7 @@ from .router_topk_common import *  # noqa: F403
 
 __all__ = sorted({
     "available",
+    *expert_routing_common.__all__,
     *latent_moe_common.__all__,
     *mxfp4_experts_common.__all__,
     *mxfp4_moe_common.__all__,

@@ -4,7 +4,8 @@
 `y [M, N] = x [M, K] @ W^T`, bf16 operands, fp32 sums, one bf16 rounding, M = 1..192 rows (more rows: more M tiles), for
 the 15 dense weight shapes of a Kimi-K3.1 TP8 decode step (`SHAPES`: KDA in_proj 6288x7168, o_proj 7168x1536, DSA
 qkv_a / q_b / g_proj / wq_index / wk_index / wv_index, latent down_proj 3584x7168, shared gate_up / down, layer-0 MLP,
-lm_head shard 20480x7168, drafter context_proj 7168x35840 and context_kv 2880x7168). W is read from HBM in a load-time
+lm_head shard 20480x7168, drafter context_proj 7168x35840 and context_kv 2880x7168), plus Ergo's TP8 attention `wo` 8192x1024 (M 1-288; a
+table value with 7 entries names a smaller fragment count than the tier, the rows taking more M tiles). W is read from HBM in a load-time
 packed layout (`pack_weight`, a permutation: every 16-byte lane load is one piece of a 1 KB run). Contract
 (`reference.py`): the fp64 product rounded once to bf16; every element within one bf16 ulp (plus fp32 noise of
 cancelling sums), per-row cosine >= 0.99999, deterministic bits (K split across workgroups is summed in split order by
@@ -44,6 +45,9 @@ stock (vLLM `rocm_unquantized_gemm_impl`, AITER on: wvSplitKrc, hipBLASLt, AITER
 | 7168x4224 | layer-0 down | 10.7 / 12.4 (97%) | 12.2 / 13.4 (85%) | 13.4 / 14.9 (78%) | 14.7 / 16.1 (72%) | 15.8 / 17.6 (67%) | 18.8 / 20.0 (57%) | 20.6 / 22.7 (52%) | 23.6 / 24.2 (46%) | 26.3 / 23.8 (42%) |
 | 2880x7168 | drafter context_kv | 9.2 / 12.4 (82%) | 9.6 / 15.7 (80%) | 10.8 / 20.5 (71%) | 12.5 / 16.8 (62%) | 13.3 / 23.6 (59%) | 14.5 / 19.7 (54%) | 16.2 / 21.2 (49%) | 18.7 / 24.2 (43%) | 22.0 / 25.7 (37%) |
 | 7168x35840 | drafter context_proj | 79.2 / 89.5 (96%) | 78.4 / 89.4 (97%) | 81.7 / 91.8 (94%) | 85.2 / 110.5 (90%) | 88.5 / 124.0 (87%) | 92.7 / 127.5 (83%) | 101.2 / 141.5 (77%) | 115.5 / 287.7 (68%) | 123.1 / 277.3 (64%) |
+
+Ergo `wo` 8192x1024, same method, M -> this / stock us: 7 4.42 / 4.33, 14 4.44 / 6.82, 28 4.91 / 5.07, 42 5.30 / 8.18,
+56 5.37 / 7.44, 72 6.36 / 6.49, 112 6.71 / 7.00, 144 7.01 / 8.33, 224 8.93 / 9.20, 288 8.97 / 11.10.
 
 ## Tests
 - `python3 -m pytest tests/gemm/bf16_skinny_common -q` (every shape x 21 row counts against the fp64 reference,

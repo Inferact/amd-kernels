@@ -55,9 +55,11 @@ def m_tier(m: int) -> int:
 
 
 def config_for(n: int, k: int, mt: int) -> tuple:
-    """(wn, wk, ng, s, depth, ring) of the tile: the tuned entry of the smallest tuned tier >= mt."""
+    """(mt, (wn, wk, ng, s, depth, ring)) of the tile: the tuned entry of the smallest tuned tier >= mt; a 7-entry
+    table value names its own (smaller) fragment count, the rest of the rows taking more M tiles."""
     table = CONFIGS[(n, k)]
-    return table[min(t for t in table if t >= mt)]
+    cfg = table[min(t for t in table if t >= mt)]
+    return (cfg[0], cfg[1:]) if len(cfg) == 7 else (mt, cfg)
 
 
 def _geometry(n: int, k: int, mt: int, cfg: tuple, mtiles: int):
@@ -108,8 +110,7 @@ def _bf16_linear(x: torch.Tensor, wp: torch.Tensor, out: torch.Tensor | None = N
     assert out.shape == (m, n) and out.dtype == torch.bfloat16 and out.is_contiguous()
     if m == 0:
         return out
-    mt = m_tier(m)
-    cfg = config_for(n, k, mt)
+    mt, cfg = config_for(n, k, m_tier(m))
     mtiles = -(-m // (16 * mt))
     slab, cnt = workspace if workspace is not None else _workspace(x.device, n, k, mt, cfg, mtiles)
     exe = _kernel(n, k, mt, cfg)
@@ -120,8 +121,7 @@ def _bf16_linear(x: torch.Tensor, wp: torch.Tensor, out: torch.Tensor | None = N
 
 def new_workspace(dev: torch.device, n: int, k: int, m: int) -> tuple:
     """A private (slab, counters) pair for calls of (n, k) with up to ``m`` rows."""
-    mt = m_tier(m)
-    cfg = config_for(n, k, mt)
+    mt, cfg = config_for(n, k, m_tier(m))
     slab_floats, counters = _geometry(n, k, mt, cfg, -(-m // (16 * mt)))
     return torch.empty(slab_floats, dtype=torch.float32, device=dev), torch.zeros(counters * 32, dtype=torch.int32, device=dev)
 

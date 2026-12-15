@@ -14,9 +14,16 @@ from amd_kernels.common import hip_runtime as ops
 
 from . import kernel as K
 from .ipc import _f32_bits, _run_compiled, exchange
-from .kernel import BUF_BYTES, H, MAX_ROWS, WORLDS
+from .kernel import BUF_BYTES, H, MAX_SLOTS, WORLDS, grid_for
 
 NAME = "norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8"
+MAX_ROWS = 32768
+COMBINED_MIN_ROWS = 28  # measured: two slices faster at 7 and 14 rows, combined at 28 (benchmark --variants)
+
+
+def combined(m: int, shared: bool) -> bool:
+    """Whether an ``m``-row call with the shared expert runs the ``combined`` kernel variant."""
+    return shared and m >= COMBINED_MIN_ROWS
 
 
 class _DevicePointer:
@@ -37,11 +44,11 @@ def _release(ptr, peer):
 def _mode(comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared=None,
           shared_scale=None, residual_out=None, next_input=None):
     """What a call fixes about its kernel besides the row count (``amd_kernels.warm_up``)."""
-    return (comm.world, shared is not None)
+    return (comm.world, shared is not None, combined(partial.shape[0], shared is not None))
 
 
 def _sizes(mode):
-    return (1,)
+    return (COMBINED_MIN_ROWS if mode[2] else 1,)
 
 
 def _inputs(mode, n, comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared=None,
@@ -63,8 +70,8 @@ def allreduce_residual_norm(comm, partial, residual, post_weight, branch_coef, r
 
 class ErgoBoundaryComm:
     """One communicator per stream, created collectively on four or eight ranks (``dist`` group with a CPU backend).
-    Every call runs on the current stream, in the same order on every rank, with the same row count (1 .. 1024).
-    Nothing is registered for graph capture; 128 MiB of mailboxes per rank."""
+    Every call runs on the current stream, in the same order on every rank, with the same row count (1 ..
+    ``MAX_ROWS``). Nothing is registered for graph capture; 32 MiB of mailboxes per rank."""
 
     def __init__(self, rank, group, device):
         self.world = dist.get_world_size(group)
@@ -81,7 +88,7 @@ class ErgoBoundaryComm:
         self.bufs = [ptr if r == rank else ops.open_mem_handle(peers[r]) for r in range(self.world)]
         torch.as_tensor(_DevicePointer(ptr, BUF_BYTES), device=device).fill_(255)
         self.buf_table = torch.tensor(self.bufs, dtype=torch.int64, device=device)
-        self.counts = torch.zeros(MAX_ROWS, dtype=torch.int32, device=device)
+        self.counts = torch.zeros(MAX_SLOTS, dtype=torch.int32, device=device)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
@@ -114,7 +121,8 @@ class ErgoBoundaryComm:
                 and next_input.is_contiguous() and next_input.device == dev):
             raise ValueError("residual_out fp32 and next_input bf16, contiguous [rows, 8192] on the device")
         _run_compiled(
-            K.compile_allreduce_ergo_residual_rmsnorm(shared is not None, self.world), m, self.rank, x.data_ptr(),
+            K.compile_allreduce_ergo_residual_rmsnorm(shared is not None, self.world, combined(m, shared is not None)),
+            m, grid_for(m), self.rank, x.data_ptr(),
             shared.data_ptr() if shared is not None else 0, self.buf_table.data_ptr(), self.counts.data_ptr(),
             residual.data_ptr(), residual_out.data_ptr(), post_weight.data_ptr(), branch_coef.data_ptr(),
             residual_coef.data_ptr(), next_weight.data_ptr(), shared_scale.data_ptr() if shared is not None else 0,
