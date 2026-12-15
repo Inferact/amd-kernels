@@ -36,8 +36,8 @@ class DcpContextGather:
     """One uncached workspace per rank, directly writable by every peer."""
 
     def __init__(self, nbytes: int, group, rank: int, device: torch.device):
-        if group is None or dist.get_backend(group) != "gloo":
-            raise ValueError("context gather requires a Gloo process group")
+        if group is None or "cpu:gloo" not in dist.get_backend_config(group).split(","):
+            raise ValueError("context gather requires Gloo for CPU collectives")
         if dist.get_world_size(group) != WORLD or rank != dist.get_rank(group):
             raise ValueError("context gather requires eight ranks and the group-local rank")
         if nbytes <= 0 or nbytes % 16 or nbytes >= 2**32:

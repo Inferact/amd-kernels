@@ -177,8 +177,22 @@ def test_context_gather_prevalidated_padded_pages():
     run_on_8_gpus(worker, None, None, None, None, True, False)
 
 
+def _check_cpu_backend(rank, errors):
+    for backend in ("cpu:gloo", "cpu:gloo,cuda:nccl"):
+        group = dist.new_group(backend=backend)
+        try:
+            comm = DcpContextGather(4096, group, rank, torch.device("cuda", rank))
+            comm.close()
+        finally:
+            dist.destroy_process_group(group)
+
+
+def test_explicit_cpu_gloo_backend():
+    run_on_8_gpus(_check_cpu_backend)
+
+
 def test_reject_gpu_group_before_allocation():
-    with patch.object(dist, "get_backend", return_value="nccl"), pytest.raises(ValueError, match="Gloo"):
+    with patch.object(dist, "get_backend_config", return_value="cuda:nccl"), pytest.raises(ValueError, match="Gloo"):
         DcpContextGather(4096, object(), 0, torch.device("cuda", 0))
 
 

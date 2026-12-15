@@ -2,7 +2,7 @@
 
 ## Contract
 
-Eight gfx950 ranks push byte-preserving MLA and indexer context rows into peer workspaces. Pass an explicit eight-rank Gloo group for CPU collectives. All ranks must participate in the same collective order. Indexer values and scales retain their packed page layout. Workspace allocation and teardown are collective; callers must keep buffers alive until all GPU work completes.
+Eight gfx950 ranks push byte-preserving MLA and indexer context rows into peer workspaces. Pass an explicit eight-rank group with Gloo for CPU collectives. The group may also register a GPU backend. All ranks must participate in the same collective order. Indexer values and scales retain their packed page layout. Workspace allocation and teardown are collective; callers must keep buffers alive until all GPU work completes.
 
 Caches are three-dimensional tensors with packed rows and non-overlapping page strides. Cache addresses and page strides must be 4-byte aligned. Padding between pages is supported. Index blocks have 64 rows and MLA blocks a multiple of 64 rows. Tables and length vectors are int32 on the communicator device. MLA/value rows are 16-byte aligned, with four scale bytes per index row; tiled FP4 uses 64 value bytes. The workspace must be smaller than 4 GiB because buffer offsets are 32-bit. The current HIP device must match the communicator for construction, use and close.
 
@@ -19,7 +19,7 @@ Gather and barrier calls must use one ordered stream per workspace. Warm each us
 
 `pytest -q tests/attention/dcp8_context_gather_mla_idx/test_gather.py` checks eight ranks against a byte-exact reference, padded page strides, page boundaries, packed scales, changing inputs across graph replays, a delayed rank, immediate GPU consumption without an extra barrier, invalid metadata and teardown. CI assigns this target eight GPUs.
 
-`AKR_COMPILE_ONLY=1 pytest -q tests/attention/dcp8_context_gather_mla_idx/test_compile.py` compiles the three supported production layouts without launching peer writes.
+`AKR_COMPILE_ONLY=1 pytest -q tests/attention/dcp8_context_gather_mla_idx/test_compile.py` compiles all four combinations of 576/656-byte MLA rows and linear FP8 or tiled FP4 index layouts with synchronization both enabled and disabled.
 
 ## Performance
 
