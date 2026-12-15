@@ -137,9 +137,9 @@ def test_ranks8_experts63():
 
 def shared_worker(rank, errors, epr, cases, graph_counts):
     """The FP8 shared expert in the same launch (MXFP8 rows): ``ep_reference(shared_expert=...)`` where
-    ``ExpertParallel.shares`` holds, else the routed experts alone (``w.routed()``), with the group's largest count as
-    the hint or (``hinted`` False) each rank's own count, so the ranks may decide differently; two runs and a graph
-    replay bit for bit; nothing compiles after the warm-up."""
+    ``ExpertParallel.runs_shared_expert`` holds, else the routed experts alone (``w.routed()``), with the group's
+    largest count as the hint or (``hinted`` False) each rank's own count, so the ranks may decide differently; two
+    runs and a graph replay bit for bit; nothing compiles after the warm-up."""
     from flydsl.compiler.jit_function import MlirCompiler
 
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -161,7 +161,7 @@ def shared_worker(rank, errors, epr, cases, graph_counts):
             _, codes, scales = wl.make_tokens(max(m, 1), 77 * ci + rank, dev)
             ids, tw, codes, scales = ids[:m], tw[:m], codes[:m], scales[:m]
             hint = max(counts) if hinted else None
-            sh = ep.shares(w, m, hint)
+            sh = ep.runs_shared_expert(w, m, hint)
             wc = w if sh else w.routed()
             out = ep(codes, scales, wc, tw, ids, rows_hint=hint)
             again = ep(codes, scales, wc, tw, ids, rows_hint=hint)

@@ -22,7 +22,7 @@ caller's own); a pool with it takes MXFP8 rows only and at most 62 (`NE_MAX - 1`
   expert, in new tensors: the load holds a transient copy of the local experts).
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
   process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows (`shared_expert=True`: + shared;
-  `shares` says per call whether it runs, else call with `w.routed()`).
+  `runs_shared_expert` says per call whether it runs, else call with `w.routed()`).
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
 
 `host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count: tiles are sized for twice the rank's tokens

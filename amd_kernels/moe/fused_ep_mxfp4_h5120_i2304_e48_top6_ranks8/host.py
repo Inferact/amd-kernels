@@ -113,8 +113,8 @@ class ExpertWeights:
         """From the checkpoint layouts of ``reference`` (uint8 views of the packed FP4 and e8m0 tensors); once, before
         graph capture. Same bytes as AITER's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4``. ``shared_expert``:
         the layer's FP8 shared expert ``(w13, w13_scale, w2, w2_scale)`` as ``fp8_shared_layout`` takes it, which calls
-        of an ``ExpertParallel(shared_expert=True)`` add to every token where ``ExpertParallel.shares`` holds (new
-        tensors: the load holds a transient copy of the local experts, ``with_shared_expert``)."""
+        of an ``ExpertParallel(shared_expert=True)`` add to every token where ``ExpertParallel.runs_shared_expert``
+        holds (new tensors: the load holds a transient copy of the local experts, ``with_shared_expert``)."""
         from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
         n = w13.shape[0]
@@ -227,7 +227,7 @@ class ExpertParallel:
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
-    def shares(self, w: ExpertWeights, m: int, rows_hint=None) -> bool:
+    def runs_shared_expert(self, w: ExpertWeights, m: int, rows_hint=None) -> bool:
         """Whether a call on ``m`` tokens runs ``w``'s shared expert: ``m`` and ``rows_hint`` up to ``SHARED_TOKENS``,
         in the tiers of at most ``SHARED_MAX_BM`` rows; else the caller runs the shared expert itself and calls with
         ``w.routed()``. The ranks may decide differently (every call keeps the pool's inbox rows)."""
@@ -240,15 +240,15 @@ class ExpertParallel:
         dev = self.device
         first = {}
         for m in range(1, MAX_TOKENS + 1):  # a tier the shared bound splits is warmed with and without it
-            first.setdefault((config_for(sized_tokens(m)), self.shared_expert and self.shares(w, m)), m)
+            first.setdefault((config_for(sized_tokens(m)), self.shared_expert and self.runs_shared_expert(w, m)), m)
         for m in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
             if not self.shared_expert:
                 self(torch.zeros((m, H), dtype=torch.bfloat16, device=dev), None, w, tw, ids)
             self(torch.zeros((m, H), dtype=torch.float8_e4m3fn, device=dev),
-                 torch.zeros((m, H // 32), dtype=torch.uint8, device=dev), w if self.shares(w, m) else w.routed(), tw,
-                 ids)
+                 torch.zeros((m, H // 32), dtype=torch.uint8, device=dev),
+                 w if self.runs_shared_expert(w, m) else w.routed(), tw, ids)
         torch.cuda.synchronize(dev)
         dist.barrier(group=self.group)
 
@@ -258,8 +258,8 @@ class ExpertParallel:
         ``topk_ids`` ``[m, 6]`` int32 physical expert ids, rank-major (an id outside [0, epr * world) is not routed),
         ``topk_weights`` FP32. Every rank calls it once per layer, idle ranks with ``m`` = 0 included. ``rows_hint``: a
         token count the tiles are sized for at least (a rank receives about ``6 x`` the mean count over the ranks).
-        ``w.shared_expert`` (``shared_expert=True``, MXFP8 ``x``, where ``shares`` holds): the output also holds the
-        shared expert of every token."""
+        ``w.shared_expert`` (``shared_expert=True``, MXFP8 ``x``, where ``runs_shared_expert`` holds): the output also
+        holds the shared expert of every token."""
         m = x.shape[0]
         assert 0 <= m <= MAX_TOKENS and x.shape[1] == H
         quant_in = x.dtype == torch.bfloat16
@@ -276,7 +276,7 @@ class ExpertParallel:
         sh = w.shared_expert
         assert w.w13.numel() == (self.epr + 2 * int(sh)) * 2 * I * (H // 2), (w.w13.shape, self.epr)
         assert not sh or self.shared_expert, "a shared expert needs ExpertParallel(shared_expert=True)"
-        assert not sh or _shared_fits(m, rows_hint), "the shared expert runs up to SHARED_TOKENS tokens (shares)"
+        assert not sh or _shared_fits(m, rows_hint), "the shared expert runs up to SHARED_TOKENS tokens"
         kwargs = {"nslot": self.nslot} if self.shared_expert else {}
         if sh:
             kwargs["shared_expert"] = True

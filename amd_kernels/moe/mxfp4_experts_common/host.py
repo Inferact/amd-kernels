@@ -118,8 +118,8 @@ def expert_parallel_blocker(rank: int, world: int, group, device, *, hidden: int
     """None when the fused EP MoE serves this layer on one node for up to ``max_tokens`` rows per rank. A collective:
     decide it the same on every rank (from the global maximum of tokens per rank), or the ranks that run it wait for
     the ones that do not. ``shared_expert``: also the layer's FP8 shared expert (packages with one, at most
-    ``NE_MAX - 1`` local experts, MXFP8 rows only); per call it runs where ``ep.shares(w, m, rows_hint)`` holds (the
-    ranks may differ), other calls pass ``w.routed()``."""
+    ``NE_MAX - 1`` local experts, MXFP8 rows only); per call it runs where ``ep.runs_shared_expert(w, m, rows_hint)``
+    holds (the ranks may differ), other calls pass ``w.routed()``."""
     return _ep_static(world, hidden, inter, top_k, experts_per_rank, max_tokens, shared_expert)
 
 
@@ -129,8 +129,8 @@ def expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter:
     capture, one per process for every layer. ``ep(x, x_scales, w, topk_weights, topk_ids, out=None,
     rows_hint=None)`` runs a layer; every rank calls every layer (an idle rank with 0 rows), one call in flight per
     device; ``ep.warm_up(w)`` compiles every token tier (a collective). ``shared_expert``: calls may also run the
-    layer's shared expert (``fused_ep_expert_weights(shared_expert=...)``, where ``ep.shares(w, m, rows_hint)``
-    holds)."""
+    layer's shared expert (``fused_ep_expert_weights(shared_expert=...)``, where
+    ``ep.runs_shared_expert(w, m, rows_hint)`` holds)."""
     key = (world, hidden, inter, top_k)
     kw = {"shared_expert": True} if shared_expert else {}
     return _FUSED_EP.package(key).ExpertParallel(rank, world, group, device, epr=experts_per_rank, **kw)
