@@ -5,6 +5,7 @@
 import time
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.distributed as dist
 
@@ -26,7 +27,7 @@ def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, que
         else:
             errors.append(f"rank {rank}: invalid allocation accepted")
     if layouts is None:
-        layouts = ((576, False), (656, False), (576, True))
+        layouts = ((576, False), (656, False), (576, True), (656, True))
     for width, tiled in layouts:
         index_width = 64 if tiled else 128
         lengths = torch.tensor([1, 63, 64, 65, 511, 512, 513, 2048]
@@ -44,7 +45,8 @@ def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, que
         pages = (int(lengths.max()) + 511) // 512
         blocks = lengths.numel() * pages
         gen = torch.Generator().manual_seed(19)
-        mla = [torch.randint(256, (blocks, 64, width), dtype=torch.uint8, generator=gen) for _ in range(8)]
+        mla_rows = 128 if width == 656 and tiled else 64
+        mla = [torch.randint(256, (blocks, mla_rows, width), dtype=torch.uint8, generator=gen) for _ in range(8)]
         index = [torch.randint(256, (blocks, 64, index_width + 4), dtype=torch.uint8, generator=gen) for _ in range(8)]
         tables = [torch.arange(blocks, dtype=torch.int32).flip(0).reshape(-1, pages) for _ in range(8)]
         destination_stride = max(40, (int(lengths.max()) + 63) // 64 + 1)
@@ -80,6 +82,17 @@ def worker(rank, errors, measure=None, requested_lengths=None, layouts=None, que
                 pass
             else:
                 errors.append(f"rank {rank}: invalid input accepted: {list(invalid)}")
+        for key in ("mla_cache", "index_cache"):
+            cache = args[key]
+            shifted = torch.empty(cache.numel() + 1, dtype=cache.dtype, device=device)[1:].view_as(cache)
+            stride = (cache.stride(0) + 1, *cache.stride()[1:])
+            padded = torch.empty_strided(cache.shape, stride, dtype=cache.dtype, device=device)
+            for invalid_cache in (shifted, padded, cache[:, :63]):
+                with pytest.raises(ValueError):
+                    comm.gather(**(args | {key: invalid_cache, "max_local_pages": 0}))
+        with patch("amd_kernels.attention.dcp8_context_gather_mla_idx.comm._push_kernel") as push:
+            comm.gather(**(args | {"max_local_pages": -1, "validate": False}))
+            push.assert_not_called()
         args["validate"] = validate
         comm.data.copy_(initial)
         comm.gather(**args)
@@ -162,3 +175,25 @@ def test_context_gather_prevalidated():
 
 def test_context_gather_prevalidated_padded_pages():
     run_on_8_gpus(worker, None, None, None, None, True, False)
+
+
+def test_reject_gpu_group_before_allocation():
+    with patch.object(dist, "get_backend", return_value="nccl"), pytest.raises(ValueError, match="Gloo"):
+        DcpContextGather(4096, object(), 0, torch.device("cuda", 0))
+
+
+def test_peer_cleanup_on_agreement_error():
+    from amd_kernels.common.mono import peer
+
+    with (
+        patch("aiter.ops.flydsl.quick_allreduce_int4_ipc.UncachedIpcHeap") as heap,
+        patch.object(torch, "as_tensor"),
+        patch.object(peer, "tp_agree", side_effect=RuntimeError("agreement failed")),
+    ):
+        heap.alloc_uncached.return_value = 4096
+        heap.gather_object_list_via_broadcast.return_value = [b"local", b"peer"]
+        heap.open_mem_handle.return_value = 8192
+        with pytest.raises(RuntimeError, match="agreement failed"):
+            peer.PeerBuffer(256, object(), 0, 2, torch.device("cuda", 0))
+        heap.close_mem_handle.assert_called_once_with(8192)
+        heap.free_device_mem.assert_called_once_with(4096)

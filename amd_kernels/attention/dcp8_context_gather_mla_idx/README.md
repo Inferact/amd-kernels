@@ -2,9 +2,9 @@
 
 ## Contract
 
-Eight gfx950 ranks push byte-preserving MLA and indexer context rows into peer workspaces. All ranks must participate in the same collective order. Indexer values and scales retain their packed page layout. Workspace allocation and teardown are collective; callers must keep buffers alive until all GPU work completes.
+Eight gfx950 ranks push byte-preserving MLA and indexer context rows into peer workspaces. Pass an explicit eight-rank Gloo group for CPU collectives. All ranks must participate in the same collective order. Indexer values and scales retain their packed page layout. Workspace allocation and teardown are collective; callers must keep buffers alive until all GPU work completes.
 
-Caches are three-dimensional tensors with packed rows and non-overlapping page strides; padding between pages is supported. Index blocks have 64 rows and MLA blocks a multiple of 64 rows. Tables and length vectors are int32 on the communicator device. MLA/value rows are 16-byte aligned, with four scale bytes per index row; tiled FP4 uses 64 value bytes. The workspace must be smaller than 4 GiB because buffer offsets are 32-bit. The current HIP device must match the communicator for construction, use and close.
+Caches are three-dimensional tensors with packed rows and non-overlapping page strides. Cache addresses and page strides must be 4-byte aligned. Padding between pages is supported. Index blocks have 64 rows and MLA blocks a multiple of 64 rows. Tables and length vectors are int32 on the communicator device. MLA/value rows are 16-byte aligned, with four scale bytes per index row; tiled FP4 uses 64 value bytes. The workspace must be smaller than 4 GiB because buffer offsets are 32-bit. The current HIP device must match the communicator for construction, use and close.
 
 The caller supplies valid block IDs, monotone query offsets and sufficient page/workspace capacity. Destination pages for each request are consecutive from its first table entry and must not overlap other requests. Metadata checks do not read GPU contents. All ranks must agree on valid inputs and empty calls before launch.
 

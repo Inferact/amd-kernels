@@ -36,6 +36,8 @@ class DcpContextGather:
     """One uncached workspace per rank, directly writable by every peer."""
 
     def __init__(self, nbytes: int, group, rank: int, device: torch.device):
+        if group is None or dist.get_backend(group) != "gloo":
+            raise ValueError("context gather requires a Gloo process group")
         if dist.get_world_size(group) != WORLD or rank != dist.get_rank(group):
             raise ValueError("context gather requires eight ranks and the group-local rank")
         if nbytes <= 0 or nbytes % 16 or nbytes >= 2**32:
@@ -52,15 +54,19 @@ class DcpContextGather:
         self._closed = False
         self.nbytes = nbytes
         self.peer = PeerBuffer(DATA_OFF + nbytes, group, rank, WORLD, self.device)
-        self.data = self.peer.bytes[DATA_OFF:]
-        self.data_ptrs = self.peer.addresses + DATA_OFF
-        self.exchange_epoch = torch.zeros(1, dtype=torch.int32, device=self.device)
-        self.state = torch.zeros(2, dtype=torch.int32, device=self.device)
-        # PeerBuffer memory is not guaranteed zeroed.  Only flags require an
-        # initial value; data rows are fully populated before consumption.
-        self.peer.bytes[:DATA_OFF].zero_()
-        torch.cuda.synchronize(self.device)
-        dist.barrier(group=group)
+        try:
+            self.data = self.peer.bytes[DATA_OFF:]
+            self.data_ptrs = self.peer.addresses + DATA_OFF
+            self.exchange_epoch = torch.zeros(1, dtype=torch.int32, device=self.device)
+            self.state = torch.zeros(2, dtype=torch.int32, device=self.device)
+            # PeerBuffer memory is not guaranteed zeroed.  Only flags require an
+            # initial value; data rows are fully populated before consumption.
+            self.peer.bytes[:DATA_OFF].zero_()
+            torch.cuda.synchronize(self.device)
+            dist.barrier(group=group)
+        except BaseException:
+            self.peer.close()
+            raise
 
     def gather(
         self,
@@ -120,21 +126,24 @@ class DcpContextGather:
                         or strides[0] < shape[1] * shape[2]):
                     raise ValueError("caches must have packed rows and non-overlapping page strides")
                 itemsize = cache.element_size()
-                cache_layouts.append((shape[1], shape[2] * itemsize, strides[0] * itemsize))
-            if not max_local_pages or not num_requests:
-                return
+                page_stride = strides[0] * itemsize
+                if page_stride % 4 or cache.data_ptr() % 4:
+                    raise ValueError("cache pointers and page strides must be 4-byte aligned")
+                cache_layouts.append((shape[1], shape[2] * itemsize, page_stride))
             # Kernel addresses and strides are bytes; no dtype view is needed.
             mla_rows, mla_row_bytes, mla_page_stride = cache_layouts[0]
             index_rows, index_bytes, index_page_stride = cache_layouts[1]
             if mla_rows == 0 or mla_rows % 64 or index_rows != 64:
                 raise ValueError("MLA blocks must contain whole 64-row pages; index blocks have 64 rows")
+            if max_local_pages <= 0 or not num_requests:
+                return
             index_scale_bytes = index_bytes - index_row_bytes
             if (table_shapes[0][1] * (mla_rows // 64) < max_local_pages or
                     table_shapes[1][1] < max_local_pages or table_shapes[2][1] < 1):
                 raise ValueError("block tables do not cover the requested page bound")
         else:
             num_requests = seq_lens.numel()
-            if not max_local_pages or not num_requests:
+            if max_local_pages <= 0 or not num_requests:
                 return
             mla_size, index_size = mla_cache.element_size(), index_cache.element_size()
             mla_rows = mla_cache.shape[1]
