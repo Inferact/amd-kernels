@@ -1078,14 +1078,129 @@ def _quant_tile(row, X, XQ, XS, m):
                                 mask=ok & (tx % 4 == 0))
 
 
+# The ring placement (``compile_sort(ring=True)``): rank r holds block r of the RING_E experts and copies of some of
+# block r - 1's experts in local slots RING_BLOCK.. . Its int32 table: the half in force (T_PHASE); per half and layer
+# each block's copied experts as a mask (T_MASK) and the copy slot of each expert of block r - 1 (T_SLOT, -1: none);
+# per layer the counts of picked experts the rank ran (T_COUNT; the host sums them over the ranks). The serving host
+# owns the copies and both halves.
+RING_E, RING_NB = 256, 8
+RING_BLOCK = RING_E // RING_NB
+RING_LAYERS = 64
+T_PHASE, T_MASK = 64, 128
+T_SLOT = T_MASK + 2 * RING_LAYERS * RING_NB
+T_COUNT = T_SLOT + 2 * RING_LAYERS * RING_BLOCK
+T_WORDS = T_COUNT + RING_LAYERS * RING_E
+# ceil(2^16 / d): floor(x M_d / 2^16) = floor(x / d) for x < 2^13
+_RCP16 = {d: -(-(1 << 16) // d) for d in range(2, RING_NB + 1)}
+
+
+def _ctpop64(v):
+    return fx.Int32(fx.Int64(llvm.call_intrinsic(T.i64, "llvm.ctpop.i64", [fx.Int64(v).ir_value()], [], [])))
+
+
+def _bpermute(src_lane, v):
+    return fx.Int32(fx.rocdl.ds_bpermute(T.i32, fx.Int32(src_lane) * 4, fx.Int32(v)))
+
+
+def _ballot(pred):
+    return fx.Int64(fx.rocdl.ballot(T.i64, fx.as_ir_value(pred)))
+
+
+@flyc.jit
+def _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave):
+    """``smem.emap[e]``: the local slot that runs global expert e on this rank, -1 where another rank does. Of block
+    b's picked experts with a copy, the ``moved[b]`` highest-indexed run on rank b + 1, the rest of its picks on rank
+    b; ``moved`` is the smallest flow on the ring whose busiest rank reaches the min-max bound: the smallest T from
+    Tm (the largest of ceil(arc / min(n + 1, ranks)) over every arc of n consecutive blocks) whose minimal flow (the
+    largest arc excess over n T, at least 0) fits each block's copied picks; none within 8: nothing moves. Adds the
+    picked experts this rank runs to ``layer``'s counts (summed over the ranks: the step's picks)."""
+    nb, blk_e = RING_NB, RING_BLOCK
+    flag, pv = smem.flag.ptr, smem.pv.ptr
+    # both halves' words, issued ahead of the barriers; the half in force picks after
+    lane = tx % 64
+    blk = lane % nb
+    i = tx % blk_e
+    mw = [fx.Int32(RING[T_MASK + (q * RING_LAYERS + layer) * nb + blk]) for q in range_constexpr(2)]
+    sw = [fx.Int32(RING[T_SLOT + (q * RING_LAYERS + layer) * blk_e + i]) for q in range_constexpr(2)]
+    half = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.as_ir_value(fx.Int32(RING[T_PHASE]))))
+    flag[tx] = 0
+    fx.gpu.barrier()
+    for k, e in enumerate(tids):
+        if tx + k * THREADS < n_pairs:
+            flag[e] = 1
+    fx.gpu.barrier()
+    rank = e_off // blk_e
+    prev = (rank + (nb - 1)) % nb
+    h1 = half == 1
+    if wave == 0:
+        words = [_ballot(fx.Int32(flag[lane + 64 * j]) != 0) for j in range_constexpr(RING_E // 64)]
+
+        def block_mask(b):
+            w = words[0]
+            for j in range_constexpr(1, RING_E // 64):
+                w = ((b // 2) == j).select(words[j], w)
+            return (w >> fx.Int64((b % 2) * blk_e)) & fx.Int64((1 << blk_e) - 1)
+
+        hw = h1.select(mw[1], mw[0])
+        hmask = fx.Int64(fx.Uint32(hw))
+        bm = block_mask(blk)
+        cap = _ctpop64(bm & hmask)
+        pinc = _wave_incl_scan((lane < 2 * nb).select(_ctpop64(bm), fx.Int32(0)))
+        n = lane // nb + 1
+        arc = _bpermute(blk + nb, pinc) - _bpermute(blk + nb - n, pinc)
+        rcp = fx.Int32(_RCP16[nb])
+        for d in range_constexpr(2, nb):
+            rcp = (n + 1 == d).select(fx.Int32(_RCP16[d]), rcp)
+        reach = fx.min(n + 1, fx.Int32(nb))
+        tm = ((arc + reach - 1) * rcp) >> 16
+        for off in range_constexpr(6):
+            tm = fx.max(tm, _bpermute(lane ^ (1 << off), tm))
+        moved = fx.Int32(0)
+        for t in range_constexpr(7, -1, -1):
+            v = arc - n * (tm + t)
+            for off in range_constexpr(3, 6):
+                v = fx.max(v, _bpermute(lane ^ (1 << off), v))
+            v = fx.max(v, fx.Int32(0))
+            ok = _ballot(v > cap) == fx.Int64(0)
+            moved = ok.select(v, moved)
+        own_m, prev_m = block_mask(rank), block_mask(prev)
+        own_h = fx.Int64(fx.Uint32(fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(hw), fx.as_ir_value(rank)))))
+        prev_h = fx.Int64(fx.Uint32(fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(hw), fx.as_ir_value(prev)))))
+        own_mv = fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(moved), fx.as_ir_value(rank)))
+        prev_mv = fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(moved), fx.as_ir_value(prev)))
+        if lane == 0:
+            pv[0] = fx.Int32(own_m & own_h)
+            pv[1] = fx.Int32(prev_m & prev_h)
+            pv[2] = own_mv
+            pv[3] = prev_mv
+    fx.gpu.barrier()
+    # one thread an expert (THREADS == RING_E)
+    b = tx // blk_e
+    own_hm, prev_hm = fx.Int64(fx.Uint32(fx.Int32(pv[0]))), fx.Int64(fx.Uint32(fx.Int32(pv[1])))
+    above = fx.Int64(i + 1)
+    mv_own = (((own_hm >> fx.Int64(i)) & fx.Int64(1)) != fx.Int64(0)) & (_ctpop64(own_hm >> above) < fx.Int32(pv[2]))
+    mv_prev = (((prev_hm >> fx.Int64(i)) & fx.Int64(1)) != fx.Int64(0)) & (
+        _ctpop64(prev_hm >> above) < fx.Int32(pv[3]))
+    slot = h1.select(sw[1], sw[0])
+    m1 = (b == prev).select(mv_prev.select(blk_e + slot, fx.Int32(-1)), fx.Int32(-1))
+    mine = (b == rank).select(mv_own.select(fx.Int32(-1), i), m1)
+    smem.emap.ptr[tx] = mine
+    if (fx.Int32(flag[tx]) != 0) & (mine >= 0):
+        _atomic_agent(llvm.AtomicBinOp.add, _tensor_addr(RING) + fx.Int64(T_COUNT + layer * RING_E + tx) * 4, 1)
+    fx.gpu.barrier()
+
+
 @functools.cache
 @launcher
-def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
+def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False):
     """Workgroup 0: histogram, padded-count scan and placement of at most ``max_tokens * 8`` pairs into blocks of
     ``block_m`` rows. Outputs: ``ids[row] = token | slot << 24`` (padding rows: token ``n_tokens``), ``w[row]``
     (padding 0), ``eids[block]``, ``nv[0]`` = padded row count. Rows of an expert come out in LDS-atomic arrival
     order; a pair owns its GEMM2 output row, so the order cannot change any bit. ``quant``: workgroups 1..n_tokens
-    quantize the bf16 activation rows ``X`` into ``XQ`` / ``XS`` (``_quant_tile``) in the same launch."""
+    quantize the bf16 activation rows ``X`` into ``XQ`` / ``XS`` (``_quant_tile``) in the same launch. ``ring``: ids
+    are global; workgroup 0 first plans the step's ring placement from the table ``RING`` of MoE layer ``layer``
+    (``_ring_plan``; rank ``e_off // RING_BLOCK``), writes every pair's local slot (-1: another rank runs it) to ``RID``
+    and adds the picked experts it runs to the layer's counts."""
     assert block_m in (16, 32, 64, 128)
     pairs = max_tokens * TOPK
     ppt = (pairs + THREADS - 1) // THREADS
@@ -1093,7 +1208,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
     nb = max_blocks(max_tokens, block_m, ne)
     ms = nb * block_m
     shift = block_m.bit_length() - 1
-    name = f"moe_sort_e{ne}_top8_bm{block_m}_ppt{ppt}" + ("_quant" if quant else "")
+    name = f"moe_sort_e{ne}_top8_bm{block_m}_ppt{ppt}" + ("_quant" if quant else "") + ("_ring" if ring else "")
 
     @fx.struct
     class Shared:
@@ -1103,10 +1218,14 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
         ids: fx.Array[fx.Int32, ms + 1]
         wts: fx.Array[fx.Int32, ms + 1]
         blk: fx.Array[fx.Int32, nb + 1]
+        flag: fx.Array[fx.Int32, RING_E if ring else 1]
+        emap: fx.Array[fx.Int32, RING_E if ring else 1]
+        pv: fx.Array[fx.Int32, 4 if ring else 1]
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(TID: fx.Tensor, TW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
-               X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, e_off: fx.Int32):
+               X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, RING: fx.Tensor, RID: fx.Tensor,
+               n_tok: fx.Int32, e_off: fx.Int32, layer: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tx = fx.thread_idx.x
         bid = fx.Int32(fx.block_idx.x)
@@ -1119,10 +1238,21 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
             w_r = buffer_ops.create_buffer_resource(WT, max_size=False, num_records_bytes=ms * 4)
             e_r = buffer_ops.create_buffer_resource(EIDS, max_size=False, num_records_bytes=nb * 4)
             pr = []
+            if const_expr(ring):
+                tids = []
+                for k in range_constexpr(ppt):
+                    p = tx + k * THREADS
+                    tids.append(fx.Int32(TID[(p < n_pairs).select(p, n_pairs - 1)]))
+                _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave)
             for k in range_constexpr(ppt):
                 p = tx + k * THREADS
                 pc = (p < n_pairs).select(p, n_pairs - 1)
-                e_p = fx.Int32(TID[pc]) - e_off
+                if const_expr(ring):
+                    e_p = fx.Int32(smem.emap.ptr[tids[k]])
+                    if p < n_pairs:
+                        RID[p] = e_p
+                else:
+                    e_p = fx.Int32(TID[pc]) - e_off
                 valid = (p < n_pairs) & (e_p >= 0) & (e_p < ne)  # an id outside [0, ne) is not routed here
                 pr.append((p, valid, e_p, fx.Float32(TW[pc])))
             for j in range_constexpr((ms + 1 + THREADS - 1) // THREADS):
@@ -1165,8 +1295,9 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
 
     @flyc.jit
     def launch_sort(TID: fx.Tensor, TW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor,
-                    X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, e_off: fx.Int32, stream: fx.Stream):
-        kernel(TID, TW, IDS, WT, EIDS, NV, X, XQ, XS, n_tok, e_off).launch(
+                    X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, RING: fx.Tensor, RID: fx.Tensor,
+                    n_tok: fx.Int32, e_off: fx.Int32, layer: fx.Int32, stream: fx.Stream):
+        kernel(TID, TW, IDS, WT, EIDS, NV, X, XQ, XS, RING, RID, n_tok, e_off, layer).launch(
             grid=((1 + n_tok) if quant else 1, 1, 1), block=(THREADS, 1, 1), stream=stream)
     launch_sort.kernel_name = name
     return launch_sort

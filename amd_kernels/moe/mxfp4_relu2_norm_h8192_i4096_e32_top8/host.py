@@ -12,7 +12,7 @@ from amd_kernels.warm_up import entry
 
 from . import prefill
 from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine,
-                     compile_experts, compile_gemm1, compile_gemm2, compile_sort, max_blocks)
+                     RING_BLOCK, compile_experts, compile_gemm1, compile_gemm2, compile_sort, max_blocks)
 
 MAX_TOKENS = 1024
 # Larger batches use the prefill reduction tree (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py).
@@ -66,6 +66,11 @@ class ExpertWeights:
     def n_experts(self) -> int:
         return self.w1.numel() // (I * (H // 2))
 
+    def first(self, n: int) -> "ExpertWeights":
+        """Views of the first ``n`` experts (the layouts keep each expert's bytes contiguous)."""
+        return ExpertWeights(*(t.view(-1)[: t.numel() // self.n_experts * n]
+                               for t in (self.w1, self.w1_scale, self.w2, self.w2_scale)))  # fmt: skip
+
     @classmethod
     def from_row_major(cls, w1, w1_scale, w2, w2_scale) -> "ExpertWeights":
         """From the checkpoint layouts of ``reference`` (uint8 views of the packed FP4 and e8m0 tensors); once, before
@@ -105,9 +110,11 @@ def _activation(x, x_scales):
     return x.view(torch.uint8), x_scales.view(torch.uint8), False
 
 
-def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, expert_offset=0):
+def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, expert_offset=0, ring_tables=None,
+             ring_layer=0, slots=None):
     """Rows sorted by expert in blocks of ``block_m``: (ids, weights, block experts, [padded row count]); local expert
-    ``topk_ids - expert_offset``. With bf16 ``x`` the launch also quantizes its rows into ``xq`` / ``xs``."""
+    ``topk_ids - expert_offset``, or with ``ring_tables`` the ring placement's (``kernel.compile_sort``), written to
+    ``slots`` (int32 like ``topk_ids``). With bf16 ``x`` the launch also quantizes its rows into ``xq`` / ``xs``."""
     n = topk_ids.shape[0]
     tier = next(t for t in SORT_TIERS if n <= t)
     ms = max_blocks(tier, block_m, ne) * block_m
@@ -118,10 +125,13 @@ def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, ex
     nv = torch.empty(1, dtype=torch.int32, device=dev)
     quant = x is not None
     flat = topk_ids.contiguous().int().view(-1)
-    _run_compiled(compile_sort(block_m=block_m, max_tokens=tier, quant=quant, ne=ne), flat,
+    ring = ring_tables is not None
+    assert not ring or (slots is not None and slots.shape == topk_ids.shape and slots.dtype == torch.int32)
+    _run_compiled(compile_sort(block_m=block_m, max_tokens=tier, quant=quant, ne=ne, ring=ring), flat,
                   topk_weights.contiguous().float().view(-1), ids, wts, eids, nv, x.view(-1) if quant else flat,
-                  xq.view(-1) if quant else flat, xs.view(-1) if quant else flat, n, expert_offset,
-                  torch.cuda.current_stream())
+                  xq.view(-1) if quant else flat, xs.view(-1) if quant else flat,
+                  ring_tables.view(-1) if ring else flat, slots.view(-1) if ring else flat, n, expert_offset,
+                  ring_layer, torch.cuda.current_stream())
     return ids, wts, eids, nv
 
 
@@ -177,20 +187,25 @@ def ready_counters(device):
 
 
 def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_scale, eps, *, return_slots=False,
-                  out=None, expert_offset=0):
+                  out=None, expert_offset=0, ring_tables=None, ring_layer=0):
     """The 8 routed experts of each token, normalized per expert and route-weighted. ``x``: MXFP8 e4m3 ``[n, 8192]``
     with its e8m0 ``x_scales`` ``[n, 256]``, or bf16 ``[n, 8192]`` with ``x_scales`` None (quantized in the sort
     launch); ``topk_ids`` ``[n, 8]`` expert ids, local expert ``topk_ids - expert_offset`` (the first global id of this
     rank's experts, so the router's global ids serve as they are); one outside [0, ne) (padding row, expert of another
     rank) is not routed, ne = ``w.n_experts``; ``topk_weights`` FP32; ``norm_scale`` FP32 ``[ne, 8192]``. Returns bf16
     ``[n, 8192]`` (into ``out`` when given, contiguous), or with ``return_slots`` the unnormalized slots
-    ``[n, 8, 8192]`` (zero where not routed)."""
+    ``[n, 8, 8192]`` (zero where not routed). With ``ring_tables`` (int32, ``kernel`` T_* layout) the global ids run
+    on the ring placement of MoE layer ``ring_layer`` (``kernel.compile_sort``; ``w`` and ``norm_scale`` hold the
+    rank's experts, then its copy slots), and the call adds the experts it runs to the layer's ``T_COUNT`` words of
+    ``ring_tables``; above ``PREFILL_ABOVE`` tokens the rank's own experts run expert-parallel and count nothing."""
     n = x.shape[0]
     ne = w.n_experts
     assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
     assert n <= MAX_TOKENS or not return_slots
     if not return_slots and (n > PREFILL_ABOVE or _use_sorted_decode(n, ne, x.device)):
+        if ring_tables is not None:
+            w, norm_scale = w.first(RING_BLOCK), norm_scale[:RING_BLOCK]
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
@@ -198,8 +213,12 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     cfg = config_for(n)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
+    slots = None if ring_tables is None else torch.empty_like(topk_ids, dtype=torch.int32)
     ids, wts, eids, nv = moe_sort(topk_ids, topk_weights, bm, *((x, xq, xs) if quant else ()), ne=ne,
-                                  expert_offset=expert_offset)
+                                  expert_offset=expert_offset, ring_tables=ring_tables, ring_layer=ring_layer,
+                                  slots=slots)
+    if slots is not None:
+        topk_ids, expert_offset = slots, 0
     if return_slots:
         q, s = gemm1_relu2_quant(xq, xs, w, ids, eids, nv, bm=bm, kw=kw, pf=pf1, rows=ids.numel(), ni=ni, nbuf=nb1,
                                  nwv=nwv, hot=bool(hot & 2))
@@ -301,8 +320,9 @@ def _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, ou
 
 def _mode(x, x_scales, *args, **kwargs):
     """What a call fixes about its kernels besides the row count (``amd_kernels.warm_up``): bf16 or MXFP8 rows,
-    slots or the combined rows, the local expert count."""
-    return x.dtype == torch.bfloat16, bool(kwargs.get("return_slots", False)), args[0].n_experts
+    slots or the combined rows, the local expert count, the ring placement."""
+    return (x.dtype == torch.bfloat16, bool(kwargs.get("return_slots", False)), args[0].n_experts,
+            kwargs.get("ring_tables") is not None)
 
 
 def _inputs(mode, n, x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, **kwargs):

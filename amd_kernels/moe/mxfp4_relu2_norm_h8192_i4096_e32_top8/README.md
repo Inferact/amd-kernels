@@ -15,7 +15,8 @@ slot order (fp32, one rounding). No output atomics: runs are bitwise repeatable,
 
 In: the router's `topk_ids` as local ids (an id outside [0, E), such as -1 or another rank's expert, contributes
 zero), FP32 `topk_weights`, FP32 `norm_scale [E, 8192]`. Out: bf16 `[n, 8192]`, or with `return_slots` the
-unnormalized slots.
+unnormalized slots. With `ring_tables` (contract: `reference.ring_slots`) the ids are global and the rank also holds
+copies of the previous rank's experts, which the sort launch places min-max per step up to `host.PREFILL_ABOVE` tokens.
 
 ## Entry points
 
