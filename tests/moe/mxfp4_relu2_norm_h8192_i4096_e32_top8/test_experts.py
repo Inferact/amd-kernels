@@ -36,6 +36,36 @@ def check(experts, xc, xs, ids, wt):
     return got
 
 
+@pytest.mark.parametrize("n,ne,sorted_decode", [
+    (256, 32, False), (257, 32, True), (448, 32, True), (449, 32, False),
+    (405, 31, False), (405, 33, False), (405, 64, False),
+])
+def test_sorted_decode_dispatch(n, ne, sorted_decode):
+    require_gfx950()
+    assert host._use_sorted_decode(n, ne, torch.device("cuda")) is sorted_decode
+
+
+@pytest.mark.parametrize("n", [257, 387, 405, 423, 448])
+@torch.inference_mode()
+def test_sorted_decode_matches_slots(experts, n):
+    """Sorted GEMMs must preserve the decode reduction order for global and repeated ids."""
+    _, w, ns = experts
+    g = torch.Generator(device="cuda").manual_seed(n)
+    x = torch.randn((n, 8192), device="cuda", generator=g).bfloat16()
+    xc, xs = ref.quantize_mxfp8(x)
+    ids, wt = make_routes(n, seed=n)
+    ids[::5] = -1
+    ids[1::5, :2] = 0
+    slots = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True)
+    expected = host.combine_slots(slots, ids, wt, ns, EPS)
+    glob = torch.where(ids < 0, 7, ids + 96)
+    out = torch.empty_like(x)
+    for act, scales in ((xc, xs), (x, None)):
+        out.fill_(float("nan"))
+        got = mxfp4_experts(act, scales, w, wt, glob, ns, EPS, out=out, expert_offset=96)
+        assert got is out and torch.equal(got, expected)
+
+
 @pytest.mark.parametrize("dist", ["uniform", "skew", "local"])
 @pytest.mark.parametrize("n", TOKENS)
 @torch.inference_mode()
