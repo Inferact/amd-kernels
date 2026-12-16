@@ -15,8 +15,7 @@ from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, TOPK, 
                      compile_experts, compile_gemm1, compile_gemm2, compile_sort, max_blocks)
 
 MAX_TOKENS = 1024
-# Calls above ``PREFILL_ABOVE`` tokens (up to ``MAX_CALL_TOKENS``) take the launches of ``prefill`` (fused launch at 448
-# tokens: 250 us, prefill launches: 232 us; benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py)
+# Larger batches use the prefill reduction tree (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py).
 PREFILL_ABOVE = 448
 MAX_CALL_TOKENS = prefill.MAX_TOKENS
 # the prefill path (``_experts_prefill``): (bm, GEMM1 prefetch, GEMM1 16-column tiles per wave, GEMM1 ring stages,
@@ -39,6 +38,14 @@ WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH}
 
 def config_for(n_tokens: int):
     return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
+
+
+def _use_sorted_decode(n, ne, device):
+    # The first tier splits GEMM1 over four K waves, changing the rounding before ReLU².
+    if ne != E or not DISPATCH[0][0] < n <= PREFILL_ABOVE:
+        return False
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "gcnArchName", "").split(":")[0] == "gfx950"
 
 
 def _eps_bits(eps: float) -> int:
@@ -183,7 +190,7 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
     assert n <= MAX_TOKENS or not return_slots
-    if n > PREFILL_ABOVE and not return_slots:
+    if not return_slots and (n > PREFILL_ABOVE or _use_sorted_decode(n, ne, x.device)):
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
@@ -280,7 +287,8 @@ def _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, e
                   xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), y.view(torch.int32).view(-1), ssq.view(-1), ids, wts, eids, nv,
                   prefill_ready_counters(dev, bm), n, rows, max_blocks(n, bm, ne), stream)
-    _run_compiled(prefill.compile_combine_sorted(parts=H // tn, ne=ne), tid, tw, pos.view(-1), norm_scale.view(-1),
+    combine = prefill.compile_combine_sorted(parts=H // tn, ne=ne, decode_tree=n <= PREFILL_ABOVE)
+    _run_compiled(combine, tid, tw, pos.view(-1), norm_scale.view(-1),
                   y.view(torch.int32).view(-1), ssq.view(-1), out.view(-1), n, rows, _eps_bits(eps), expert_offset,
                   stream)
     return out

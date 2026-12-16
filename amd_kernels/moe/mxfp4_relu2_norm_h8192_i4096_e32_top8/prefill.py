@@ -12,7 +12,8 @@ experts of blocks ``c, c + chunks, ...``. The rank inside a chunk is an LDS atom
 sorted row, so the order cannot change any bit of the result. ``POS[t, s]`` is the sorted row of route ``(t, s)`` or -1.
 
 Combine. Route ``(t, s)``'s row ``y`` is ``bf16(y * rsq(ssq / 8192 + eps) * scale[e])`` with ``ssq`` the sum of the
-GEMM2 tiles' square sums in tile order, then the 8 slots are weighted and summed in slot order in fp32 (one rounding).
+GEMM2 tiles' square sums for prefill or the decode reduction over the bf16 row. The 8 slots are weighted and summed
+in slot order in fp32 (one rounding).
 """
 import functools
 
@@ -242,13 +243,15 @@ def compile_gemms_sorted(*, bm=64, pf1=3, ni=4, nb1=3, tn2=512, pf2=3, nb2=3, nw
 
 @functools.cache
 @launcher
-def compile_combine_sorted(*, parts=16, ne=E):
+def compile_combine_sorted(*, parts=16, ne=E, decode_tree=False):
     """Workgroup ``t`` combines token ``t`` from the sorted rows ``Y`` and the square sums ``SSQ`` (``parts`` per
     row): its routed slots are compacted in slot order into LDS and only those rows are read."""
     cols = 8
     passes = H // cols // THREADS
     assert parts * TOPK <= THREADS and parts & (parts - 1) == 0
-    name = f"moe_combine_rmsnorm_sorted_h8192_top8_p{parts}"
+    name = f"moe_combine_rmsnorm_sorted_h8192_top8_p{parts}" + ("_decode" if decode_tree else "")
+    waves = THREADS // 64
+    assert waves <= TOPK
 
     @fx.struct
     class Shared:
@@ -288,15 +291,17 @@ def compile_combine_sorted(*, parts=16, ne=E):
         sl = (tx // parts) % TOPK
         r_me = fx.Int32(POS[token * TOPK + sl])
         ok_me = (r_me >= 0) & (tx < parts * TOPK)
-        sq = fx.Float32(buffer_ops.buffer_load(qr, ok_me.select(r_me, fx.Int32(0)) * parts + tx % parts,
-                                               vec_width=1, dtype=fx.Float32, mask=ok_me))
-        for sh in range_constexpr(parts.bit_length() - 1):
-            sq = sq + sq.shuffle_xor(1 << sh, 64)
+        if const_expr(not decode_tree):
+            sq = fx.Float32(buffer_ops.buffer_load(qr, ok_me.select(r_me, fx.Int32(0)) * parts + tx % parts,
+                                                   vec_width=1, dtype=fx.Float32, mask=ok_me))
+            for sh in range_constexpr(parts.bit_length() - 1):
+                sq = sq + sq.shuffle_xor(1 << sh, 64)
         d_me = fx.Int32(0)
         for s in range_constexpr(TOPK):
             d_me = (sl == s).select(dst[s], d_me)
         if ok_me & (tx % parts == 0):
-            smem.rstd.ptr[d_me] = fx.Float32(fx.rocdl.rsq(T.f32, _raw(sq / fx.Float32(float(H)) + eps)))
+            if const_expr(not decode_tree):
+                smem.rstd.ptr[d_me] = fx.Float32(fx.rocdl.rsq(T.f32, _raw(sq / fx.Float32(float(H)) + eps)))
             smem.wt.ptr[d_me] = fx.Float32(TW[token * TOPK + sl])
             smem.pos.ptr[d_me] = r_me
             smem.exp.ptr[d_me] = fx.Int32(TID[token * TOPK + sl]) - e_off
@@ -304,7 +309,6 @@ def compile_combine_sorted(*, parts=16, ne=E):
         init = [_raw(fx.Float32(0.0).ir_value()) for _ in range(passes * cols)]
         for i, st in range(0, k, 1, init=init):
             ii = fx.Int32(i)
-            rstd = fx.Float32(smem.rstd.ptr[ii])
             w = fx.Float32(smem.wt.ptr[ii])
             row = fx.Int32(smem.pos.ptr[ii])
             e = fx.Int32(smem.exp.ptr[ii])
@@ -312,6 +316,24 @@ def compile_combine_sorted(*, parts=16, ne=E):
                                                              num_records_bytes=H * 2)
             raw = [Vec(buffer_ops.buffer_load(yr, (tx + p * THREADS) * cols // 2, vec_width=4, dtype=fx.Int32))
                    for p in range_constexpr(passes)]
+            if const_expr(decode_tree):
+                # Match kernel._combine_tile exactly. Tile sums round in a different order.
+                sq = fx.Float32(0.0)
+                for p in range_constexpr(passes):
+                    for x in unpack(raw[p]):
+                        sq = fx.math.fma(x, x, sq)
+                for sh in range_constexpr(6):
+                    sq = sq + sq.shuffle_xor(1 << sh, 64)
+                if tx % 64 == 0:
+                    smem.rstd.ptr[tx // 64] = sq
+                fx.gpu.barrier()
+                total = fx.Float32(smem.rstd.ptr[0])
+                for wave in range_constexpr(1, waves):
+                    total = total + fx.Float32(smem.rstd.ptr[wave])
+                rstd = fx.Float32(fx.rocdl.rsq(T.f32, _raw(total / fx.Float32(float(H)) + eps)))
+                fx.gpu.barrier()
+            else:
+                rstd = fx.Float32(smem.rstd.ptr[ii])
             sc = [[Vec(buffer_ops.buffer_load(scr, e * H + (tx + p * THREADS) * cols + h * 4, vec_width=4,
                                               dtype=fx.Float32)) for h in range_constexpr(2)]
                   for p in range_constexpr(passes)]
