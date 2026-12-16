@@ -20,7 +20,10 @@ def routes(n, dist, seed):
         order = torch.randperm(GLOBAL, device="cuda", generator=g)
         logits[order] = -torch.log(torch.arange(1, GLOBAL + 1, device="cuda").float())
     gumbel = -torch.log(-torch.log(torch.rand((n, GLOBAL), device="cuda", generator=g).clamp_min(1e-20)))
-    return (logits + gumbel).topk(8, dim=1).indices.int(), torch.rand((n, 8), device="cuda", generator=g) * 2
+    ids = (logits + gumbel).topk(8, dim=1).indices.int()
+    if n >= 7:
+        ids[-1] = -1  # a padding row, as the serving engine sends it
+    return ids, torch.rand((n, 8), device="cuda", generator=g) * 2
 
 
 def placement(hot, seed):
@@ -56,13 +59,14 @@ def tables(masks, slots, rank, half, seed):
 @pytest.mark.parametrize("n", [1, 7, 21, 28, 56, 128, 448])
 @torch.inference_mode()
 def test_sort_places_like_reference(n, dist, hot):
-    """Every rank's local slots equal the reference plan in either table half; each rank counts the picked experts it
-    runs, so the ranks' counts sum to the step's picks."""
+    """Every rank's local slots equal the reference plan in either table half (padding ids -1 map to -1); each rank
+    counts the picked experts it runs, so the ranks' counts sum to the step's picks."""
     require_gfx950()
     ids, wt = routes(n, dist, seed=n * 7 + hot)
     masks, slots = placement(hot, seed=n + hot)
     picked = torch.zeros(GLOBAL, dtype=torch.int32)
-    picked[ids.flatten().long().cpu()] = 1
+    flat = ids.flatten().long().cpu()
+    picked[flat[flat >= 0]] = 1
     total = torch.zeros(K.RING_LAYERS, GLOBAL, dtype=torch.int32)
     for rank in range(RANKS):
         half = rank % 2
@@ -73,7 +77,7 @@ def test_sort_places_like_reference(n, dist, hot):
         want = ref.ring_slots(ids.cpu(), masks, slots[(rank - 1) % RANKS], rank)
         assert torch.equal(got.cpu(), want), rank
         ran = torch.zeros(GLOBAL, dtype=torch.int32)
-        ran[ids.flatten().long().cpu()[want.flatten() >= 0]] = 1
+        ran[flat[want.flatten() >= 0]] = 1
         counts = t[K.T_COUNT:].view(K.RING_LAYERS, GLOBAL).cpu()
         assert torch.equal(counts[LAYER], ran)
         total += counts

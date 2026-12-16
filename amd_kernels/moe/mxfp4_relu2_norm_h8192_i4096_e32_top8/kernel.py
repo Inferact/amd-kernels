@@ -1126,7 +1126,7 @@ def _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave):
     flag[tx] = 0
     fx.gpu.barrier()
     for k, e in enumerate(tids):
-        if tx + k * THREADS < n_pairs:
+        if (tx + k * THREADS < n_pairs) & (e >= 0) & (e < RING_E):  # padding rows carry -1
             flag[e] = 1
     fx.gpu.barrier()
     rank = e_off // blk_e
@@ -1248,7 +1248,8 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False):
                 p = tx + k * THREADS
                 pc = (p < n_pairs).select(p, n_pairs - 1)
                 if const_expr(ring):
-                    e_p = fx.Int32(smem.emap.ptr[tids[k]])
+                    live = (tids[k] >= 0) & (tids[k] < RING_E)
+                    e_p = live.select(fx.Int32(smem.emap.ptr[live.select(tids[k], fx.Int32(0))]), fx.Int32(-1))
                     if p < n_pairs:
                         RID[p] = e_p
                 else:
