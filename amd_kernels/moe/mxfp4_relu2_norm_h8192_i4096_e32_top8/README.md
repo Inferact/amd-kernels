@@ -27,8 +27,7 @@ slot over its row (`bf16(y * rsqrt(mean(y^2) + eps) * scale)`), weights it and s
   GEMMs into sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
 - `relu2_gemm1_mxfp8` / `relu2_gemm2_mxfp8` (`host.TP_GEMM*_CONFIG`): a TP rank's GEMM1 into route-major MXFP8 rows;
   its GEMM2 from those rows or an all-gather's `[tp, routes, 4096 / tp]` K blocks (`kernel._gemm2_tile`'s `gather`).
-- `tp.TensorParallelExperts`: a TP group's 1-64-token steps (plus the shared expert's normed rows) in a sort launch and
-  one cross-rank launch (`kernel.compile_tp_fused`), every rank ending with whole rows; `poll_errors` never syncs.
+- `relu2_norm_tensor_parallel` (`tp.TensorParallelExperts`): a TP4 / TP8 group's 1-64-token steps in two launches.
 
 ## Performance
 
@@ -50,7 +49,7 @@ past the MALL), median us per call; skewed: odds ~ 1 / (rank + 1). T 162-256: 64
 Limits: up to T 448 the HBM weight stream (T 72 uniform: 28 experts, 1.0 GB, at 88% of the 6.9 TB/s read ceiling). From
 T 8192 the prefill GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57%, held by the vector memory path (weights straight to
 VGPRs plus the activation DMA); the TP GEMM2 at 1.8-2.2 PFLOP/s, at most 2.5% slower on an all-gather's uncached K
-blocks. TP8 at T 28: 132 us per layer fused, 174 as GEMM1, all-gather, GEMM2 and combine launches.
+blocks. The TP8 sort + fused launches, uniform routes: 138.7 us per layer at T 28.
 
 ## Tests
 
@@ -60,4 +59,5 @@ python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_experts.p
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py   # sweep_prefill.py: PREFILL_CONFIG
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_sorted_decode.py   # SORTED_DECODE_CONFIG
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_tp_gemm1.py   # and benchmark_tp_gemm2.py
+torchrun --nproc-per-node 8 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_tp_fused.py
 ```

@@ -6,7 +6,9 @@ and are bit for bit the same on every rank; two runs, consecutive calls over two
 graph replay with new inputs are bitwise identical to the eager run; thousands of consecutive calls over alternating
 inputs and weights, with one rank delayed now and then and no collective between calls, each equal their first run;
 a rank-divergent routing (different blocks, or the same blocks with routes in other slots) returns and sets the error,
-and the next clean call passes. Skipped with fewer GPUs than the world."""
+which every rank reports after its next call (also without a host sync, ``poll_errors``), and the call after clearing
+it passes. The family entry builds and warms up the object without an error and refuses what it has no kernel for.
+Skipped with fewer GPUs than the world."""
 
 import pytest
 import torch
@@ -155,7 +157,8 @@ def worker(rank, errors, cases, graph_rows, calls):
         errors.append(f"rank {rank}: {bad.item()} of {calls} consecutive calls differ, errors {tp.errors()}")
     # rank-divergent routing on the last rank: (a) a route moved to an unused expert (other blocks), (b) two routes
     # of a token swapped between slots (the same blocks). Every rank returns; the error is set somewhere (a), and on
-    # every rank by the routing hash (b); after the host clears it the next clean call passes.
+    # every rank by the routing hash (b); after the next call every rank reports it (its own, or a peer's raised one),
+    # also through poll_errors; after the host clears it the next clean call passes.
     codes, scales = _tokens(21, 7, dev)
     for kind in ("blocks", "slots"):
         ids, tw = _routes(21, 8, dev)
@@ -172,12 +175,15 @@ def worker(rank, errors, cases, graph_rows, calls):
         dist.all_reduce(seen)
         if seen.item() == 0 or (kind == "slots" and mine == 0):
             errors.append(f"rank {rank}: divergent routing ({kind}) set the error on {seen.item()} ranks, here {mine}")
-        polled = 0  # the asynchronous read lands within a few polls
-        for _ in range(4):
-            polled = tp.poll_errors()
-            torch.cuda.synchronize()
-        if polled != mine:
-            errors.append(f"rank {rank}: poll_errors read {polled}, the error word is {mine}")
+        ids, tw = _routes(21, 9, dev)  # a clean call: its last workgroup sees the peers' raised errors
+        tp(codes, scales, *slices[0], tw, ids, ns, EPS)
+        torch.cuda.synchronize()
+        group = tp.errors()
+        if group == 0:
+            errors.append(f"rank {rank}: divergent routing ({kind}) not reported here after the next call")
+        polled = tp.poll_errors(wait=True)
+        if polled != group:
+            errors.append(f"rank {rank}: poll_errors read {polled}, errors() {group}")
         tp.clear_errors()
         if tp.poll_errors():
             errors.append(f"rank {rank}: poll_errors still reports an error after clear_errors")
@@ -196,6 +202,30 @@ CASES = [(1, E, False, 0), (7, E, True, 1), (16, 40, False, 0), (17, E, True, 0)
          (64, E, False, 0), (64, 8, True, 1), (64, 16, False, 0)]
 
 
+def worker_entry(rank, errors):
+    """The family entry builds the group's object, whose warm-up compiles without launching first and leaves no error;
+    the blocker refuses a group size it has no kernel for and rows outside the measured ones."""
+    from amd_kernels.moe import prepare_relu2_norm_tensor_parallel, relu2_norm_tensor_parallel_blocker
+
+    world = dist.get_world_size()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    kw = dict(hidden=H, inter=I, top_k=TOPK)
+    tp = prepare_relu2_norm_tensor_parallel(rank, world, dist.group.WORLD, dev, **kw)
+    if isinstance(tp, str):
+        errors.append(f"rank {rank}: prepare refused: {tp}")
+        return
+    full = _experts(11, dev)
+    g = torch.Generator(device=dev).manual_seed(4242)
+    tp.warm_up(*_rank_slices(full, rank, world), torch.rand((E, H), device=dev, generator=g) + 0.1,
+               shared_scale=torch.rand(H, device=dev, generator=g) + 0.5)
+    if tp.errors() or tp.poll_errors(wait=True):
+        errors.append(f"rank {rank}: errors after warm_up {tp.errors()}")
+    for bad in (dict(world=2), dict(rows=65), dict(rows=0)):
+        w = bad.get("world", world)
+        if relu2_norm_tensor_parallel_blocker(rank, w, dist.group.WORLD, dev, rows=bad.get("rows"), **kw) is None:
+            errors.append(f"rank {rank}: blocker accepted {bad}")
+
+
 def _need(world):
     if torch.cuda.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
@@ -209,3 +239,8 @@ def test_tp8():
 def test_tp4():
     _need(4)
     run_on_gpus(worker, CASES[::3] + [(64, E, True, 1)], [28], 2000, world=4, timeout=2400)
+
+
+def test_entry_tp8():
+    _need(8)
+    run_on_gpus(worker_entry, world=8, timeout=1200)
