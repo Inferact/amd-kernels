@@ -4,10 +4,11 @@
 
 Served shapes: Ergo's global layers at TP8 (8 query heads, 1 KV head, head dim 128), speculative verify with 7 or 9
 query positions per request (k = 6 or 8), 32-token kernel pages (vLLM's 128-token pages viewed as 4 kernel blocks),
-1 to 64 requests (every combine variant), ragged contexts, CUDA-graph padding requests (seq_len 0). The batches carry
-e4m3 NaN bytes in every slot past a sequence end and garbage block-table entries past a request's last page. Every
-case: each request against the fp64 reference, three launches bit for bit equal, a CUDA graph replayed into
-NaN-filled outputs; small grids exercise the page-table refills (more than 64 chunks per wave) and empty ranges.
+1 to 64 requests (every kernel mode and combine variant), ragged contexts, CUDA-graph padding requests (seq_len 0).
+The batches carry e4m3 NaN bytes in every slot past a sequence end and garbage block-table entries past a request's
+last page. Every case: each request against the fp64 reference, three launches bit for bit equal, a CUDA graph
+replayed into NaN-filled outputs; small grids exercise the page-table refills (more than 64 chunks per wave), large
+ones the equal-range kernel's empty ranges.
 """
 
 import functools
@@ -33,9 +34,12 @@ CASES = [
     ("q7_r4_p128", 4, 7, 128, 1, 9000, None),
     ("q9_r2_grid3_long", 2, 9, 32, 0, 40000, 3),
     ("q7_r40_grid1000_short", 40, 7, 32, 0, 200, 1000),
+    ("q9_r40_grid1000_short", 40, 9, 32, 0, 200, 1000),
     ("q7_r3_grid1000", 3, 7, 32, 1, 9000, 1000),
     ("q1_r8", 8, 1, 32, 0, 9000, None),
     ("q4_r8", 8, 4, 32, 1, 9000, None),
+    ("q7_r62_pad2", 62, 7, 32, 2, 3000, None),
+    ("q8_r24", 24, 8, 32, 1, 9000, None),
 ]
 
 
@@ -90,13 +94,14 @@ def test_verify(name, reqs, ql, page, pad, ctx_hi, grid):
     check_case(name, reqs, ql, page, pad, ctx_hi, grid)
 
 
-@pytest.mark.parametrize("reqs,ql", [(4, 7), (8, 9), (16, 7), (8, 1), (8, 4)])
+@pytest.mark.parametrize("reqs,ql", [(4, 7), (8, 9), (16, 7), (8, 1), (8, 4), (17, 7), (32, 7), (40, 1)])
 @torch.inference_mode()
-def test_equal_range_kernel_small_batches(reqs, ql, monkeypatch):
-    """The equal-range kernel and its small-batch combine at request counts the one-request kernel serves on this
-    GPU (GPUs with fewer CUs per request run them)."""
+def test_equal_range_kernel_forced(reqs, ql, monkeypatch):
+    """The equal-range kernel and both its combines at request counts the one-request kernel serves on this GPU
+    (GPUs with fewer CUs per request run them)."""
     require_gfx950()
-    monkeypatch.setattr(host, "ONE_REQ_MIN_CUS", 1 << 20)
+    for name in ("FOUR_WAVE_MIN_CUS", "LONG_BLOCK_FOUR_WAVE_MIN_CUS", "SINGLE_WAVE_MIN_CUS"):
+        monkeypatch.setattr(host, name, 1 << 20)
     check_case(f"ranges_q{ql}_r{reqs}", reqs, ql, 32, 1, 9000, None)
 
 
@@ -154,15 +159,16 @@ def test_padding_request_inside_batch():
 @pytest.mark.parametrize(
     "reqs,ql,ranges",
     [(2, 7, False), (8, 9, False), (8, 9, True), (40, 7, False)],
-    ids=["one_request_r2", "one_request_r8", "ranges_r8_forced", "ranges_r40"],
+    ids=["one_request_r2", "one_request_r8", "ranges_r8_forced", "single_wave_r40"],
 )
 @torch.inference_mode()
 def test_strided_q(reqs, ql, ranges, monkeypatch):
     """q as a view into a fused qkv output (row stride 1280 = q 1024 + k 128 + v 128): the same bits as contiguous q,
-    on both kernels."""
+    on both kernels and both one-request modes."""
     require_gfx950()
     if ranges:
-        monkeypatch.setattr(host, "ONE_REQ_MIN_CUS", 1 << 20)
+        for name in ("FOUR_WAVE_MIN_CUS", "LONG_BLOCK_FOUR_WAVE_MIN_CUS", "SINGLE_WAVE_MIN_CUS"):
+            monkeypatch.setattr(host, name, 1 << 20)
     pool, bt, seq_lens, q = make_batch(reqs, ql, 32, 1, 9000, torch.Generator().manual_seed(11 + reqs))
     rows = q.shape[0]
     qkv = torch.randn((rows, HG * D + 2 * D), device=q.device).bfloat16()
@@ -199,8 +205,9 @@ def test_q_layouts_refused():
 
 @torch.inference_mode()
 def test_warmup_no_compile_after(monkeypatch):
-    """A served query length compiles the one-request kernel and its combine and the equal-range kernel with one
-    combine per tier (up to 16 requests, 17-64): after calls at 1, 16 and 64 requests, no request count compiles."""
+    """A served query length compiles every kernel / combine tier it reaches (one-request kernel with 4 or 1 waves,
+    combine at 1 or 4 heads, equal-range kernel with either combine): after calls at every power of two up to 64
+    requests, no request count compiles."""
     require_gfx950()
     compiled = []
     real = flyc.compile
@@ -215,11 +222,11 @@ def test_warmup_no_compile_after(monkeypatch):
         full = make_batch(64, ql, 32, 0, 500, gen)
         pool, bt, seq_lens, q = full
         out = torch.empty_like(q)
-        for reqs in (1, 16, 64):
+        for reqs in (1, 2, 4, 8, 16, 32, 64):
             launch([pool, bt[:reqs], seq_lens[:reqs], q[: reqs * ql]], ql, out[: reqs * ql])
         torch.cuda.synchronize()
         before = len(compiled)
-        for reqs in (2, 3, 4, 8, 16, 24, 32, 48, 64):
+        for reqs in (3, 5, 12, 17, 24, 31, 33, 48, 63):
             launch([pool, bt[:reqs], seq_lens[:reqs], q[: reqs * ql]], ql, out[: reqs * ql])
         torch.cuda.synchronize()
         assert len(compiled) == before, compiled[before:]

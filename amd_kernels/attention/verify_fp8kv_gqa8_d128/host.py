@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Compile cache + launch of the verify attention (partials + combine): up to one request per ``ONE_REQ_MIN_CUS`` CUs
-the one-request-per-workgroup kernel (``kernel.py``), above that the equal-range kernel (``kernel_ranges.py``)."""
+"""Compile cache + launch of the verify attention (partials + combine): by CUs per request, the one-request kernel
+(``kernel.py``) with one 4-wave workgroup per CU or four single-wave workgroups per CU, else the equal-range kernel
+(``kernel_ranges.py``)."""
 
 import functools
 
@@ -14,8 +15,17 @@ from . import combine_ranges as _combine_ranges
 from . import kernel as _kernel
 from . import kernel_ranges as _kernel_ranges
 
-# Isolated calls: one-request kernel faster to 24 requests on 256 CUs, slower at 31; served gains measured to 16.
-ONE_REQ_MIN_CUS = 16
+# Crossovers from isolated calls at one KV head per GPU (sweep: benchmark_verify.py --isolated --tier).
+# One 4-wave workgroup per CU while each request has at least this many CUs,
+FOUR_WAVE_MIN_CUS = 16
+# or at least this many with more than SINGLE_WAVE_MAX_TILES query tiles.
+LONG_BLOCK_FOUR_WAVE_MIN_CUS = 32
+# Below that, four single-wave workgroups per CU while each request has at least this many CUs.
+SINGLE_WAVE_MIN_CUS = 4
+# Single-wave workgroups up to this many query tiles; above it the equal-range kernel is faster (empirical).
+SINGLE_WAVE_MAX_TILES = 4
+# The combine takes 4 heads per workgroup while each request has at most this many CUs.
+WIDE_COMBINE_MAX_CUS = 8
 
 
 def _run_compiled(exe, *args):
@@ -29,13 +39,13 @@ def _run_compiled(exe, *args):
 
 
 @functools.cache
-def _get_kernel(ql, block_size):
-    return _kernel.compile_verify(ql, block_size)
+def _get_kernel(ql, block_size, waves):
+    return _kernel.compile_verify(ql, block_size, waves)
 
 
 @functools.cache
-def _get_combine(ql):
-    return _combine.compile_combine(ql, 1, 16)
+def _get_combine(ql, heads):
+    return _combine.compile_combine(ql, heads, 16)
 
 
 @functools.cache
@@ -94,23 +104,31 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
     assert output.is_contiguous()
     num_kv_heads, block_size = kv_cache.shape[1], kv_cache.shape[2]
     assert kv_cache.shape[3] == 2 * _kernel.D and kv_cache.stride(2) == 2 * _kernel.D and kv_cache.stride(3) == 1
-    G = grid or grid_size(num_reqs, _cu_count(q.device))
-    if num_reqs * ONE_REQ_MIN_CUS > _cu_count(q.device):
+    cus = _cu_count(q.device)
+    long_block = _kernel.tiles(ql) > SINGLE_WAVE_MAX_TILES
+    if num_reqs * (LONG_BLOCK_FOUR_WAVE_MIN_CUS if long_block else FOUR_WAVE_MIN_CUS) <= cus:
+        waves = _kernel.NW
+    elif not long_block and num_reqs * SINGLE_WAVE_MIN_CUS <= cus:
+        waves = 1
+    else:
+        G = grid or grid_size(num_reqs, cus)
         _verify_ranges(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_scale, output, G)
         return
+    G = grid or grid_size(num_reqs, cus) * (_kernel.NW // waves)
+    heads = 4 if num_reqs * WIDE_COMBINE_MAX_CUS >= cus else 1
     assert G >= num_reqs
     pf = _kernel.part_floats(ql)
     part = _part_buffer(q.device, G * pf * num_kv_heads + 2 * MAX_REQS)
     c = float(np.float32(sm_scale) * np.float32(_kernel.LOG2E))
     stream = torch.cuda.current_stream(q.device)
     _run_compiled(
-        _get_kernel(ql, block_size),
+        _get_kernel(ql, block_size, waves),
         q.data_ptr(), kv_cache.data_ptr(), block_table.data_ptr(), seq_lens.data_ptr(), k_scale.data_ptr(),
         part.data_ptr(), part.numel() * 4, num_reqs, G, q.stride(0), num_kv_heads, block_table.stride(0),
         kv_cache.stride(0), kv_cache.stride(1), c, stream,
     )
     _run_compiled(
-        _get_combine(ql),
+        _get_combine(ql, heads),
         seq_lens.data_ptr(), v_scale.data_ptr(), part.data_ptr(), part.numel() * 4, output.data_ptr(), num_reqs, G,
         num_heads, num_kv_heads, stream,
     )

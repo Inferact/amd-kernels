@@ -7,7 +7,8 @@ KV cold: a 6 GiB e4m3 pool in vLLM's layout (128-token pages viewed as 32-token 
 per token), random pages, and enough distinct batches per graph (each its own pages, queries and outputs) to stream
 >= 1.5 GiB per replay, past the 256 MB Infinity Cache. Contexts: ``u128k`` / ``u32k`` / ``u300k`` every request,
 ``ragged`` uniform in 30K..300K (seeded). ``--isolated``: a 1 GiB read before every call, as when the call sits between
-other kernels in a step; the read's own time is subtracted."""
+other kernels in a step; the read's own time is subtracted. ``--tier``: force one kernel mode, to sweep the
+crossovers in ``host.py``."""
 
 import argparse
 import math
@@ -16,6 +17,7 @@ import random
 import torch
 
 from amd_kernels.attention import verify_fp8kv
+from amd_kernels.attention.verify_fp8kv_gqa8_d128 import host
 
 D, HQ, BS, PAGE = 128, 8, 32, 128
 
@@ -98,7 +100,13 @@ def main():
     ap.add_argument("--no-baseline", action="store_true")
     ap.add_argument("--page", type=int, default=PAGE, help="vLLM page size (multiple of 32), as 32-token blocks")
     ap.add_argument("--isolated", action="store_true", help="a 1 GiB read before every call (its time subtracted)")
+    ap.add_argument("--tier", choices=("auto", "four", "single", "ranges"), default="auto",
+                    help="force 4-wave or single-wave one-request workgroups, or the equal-range kernel")
     a = ap.parse_args()
+    if a.tier != "auto":
+        host.FOUR_WAVE_MIN_CUS = host.LONG_BLOCK_FOUR_WAVE_MIN_CUS = 1 if a.tier == "four" else 1 << 20
+        host.SINGLE_WAVE_MIN_CUS = 1 if a.tier == "single" else 1 << 20
+        host.SINGLE_WAVE_MAX_TILES = 1 << 20
     globals()["PAGE"] = a.page
     kv = pool(6.0)
     f8 = kv.view(torch.float8_e4m3fn)

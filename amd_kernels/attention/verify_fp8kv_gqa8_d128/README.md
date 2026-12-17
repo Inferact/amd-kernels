@@ -10,18 +10,18 @@ into a fused qkv output); cache `[pages, Hkv, page, 256]` e4m3 (128 K then 128 V
 `seq_len < ql` (graph padding) write nothing. Contract: `reference.py` (exact K / V widened to bf16, bf16 Q and P, fp32
 softmax and sums, bf16 output; cosine >= 0.99998, rel L2 <= 4e-3 vs fp64; deterministic).
 
-Two launches. Up to one request per 16 CUs (16 requests on 256 CUs) `kernel.py`: one request per workgroup, one
-workgroup per CU, the CUs shared out in proportion to the requests' KV; 4 waves split a workgroup's range and merge
-through LDS into one fp16 partial per workgroup; `combine.py` merges a request's partials in workgroup order. Above that
-`kernel_ranges.py`: the requests' 32-key chunks cut into one equal range per CU, one partial per request a range
-touches, merged by `combine_ranges.py`.
+Two launches. `kernel.py`: one request per workgroup (4 waves, one workgroup per CU, or 1 wave, four per CU), the
+workgroups shared out in proportion to the requests' KV; the waves of a workgroup split its range and merge through
+LDS into one fp16 partial per workgroup; `combine.py` merges a request's partials in workgroup order. With fewer CUs
+per request, `kernel_ranges.py`: the requests' 32-key chunks cut into one equal range per CU, one partial per request
+a range touches, merged by `combine_ranges.py`. `host.py` picks the kernel, its mode and the combine width by CUs per
+request (thresholds measured at one KV head per GPU).
 
 ## Entry points
 
 - `verify_fp8kv`: the attention of a step's verify blocks into bf16 (graph-capturable: grid and scratch depend on the
-  request count only; the first call of a query length compiles; up to 18 MB of partials per device).
-
-`host.py` picks the kernel by request count, the grid (one workgroup per CU) and the combine tier.
+  request count only; each kernel and combine variant compiles on its first call; up to 22 MB of partials per KV
+  head).
 
 ## Performance
 
@@ -33,14 +33,14 @@ Baseline: the path vLLM serves today for this layer (paged attention over the e4
 
 | contexts | ql | requests -> baseline / new us |
 |---|---|---|
-| 128K each | 7 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 36.8/19.5, 53.4/25.6, 61.5/30.9, 66.2/36.9, 120.4/62.0, 224.5/107.8, 437.0/207.8 |
-| 128K each | 9 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 50.8/22.2, 57.3/30.2, 83.6/38.1, 104.1/43.3, 166.1/68.2, 305.9/121.0, 587.4/215.4 |
-| 30K..300K | 7 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 62.8/26.7, 70.5/27.0, 108.0/47.0, 130.0/52.1, 194.6/82.2, 367.4/148.4, 732.4/233.8 |
-| 30K..300K | 9 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 92.0/31.6, 72.7/33.7, 149.0/53.6, 171.9/59.3, 251.2/90.8, 481.8/168.7, 850.9/239.1 |
-| 32K each | 7 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 16.6/15.6, 22.3/17.0, 25.8/18.1, 27.4/19.2, 47.1/26.3, 72.0/38.4, 120.4/64.2 |
-| 32K each | 9 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 20.4/16.8, 22.9/20.3, 28.4/21.8, 38.8/23.9, 59.9/30.9, 97.2/43.6, 163.8/69.3 |
-| 300K each | 7 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 74.0/28.8, 109.6/40.4, 122.4/55.4, 157.7/67.7, 279.0/121.8, 532.9/235.5, 1055.0/449.5 |
-| 300K each | 9 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 103.8/32.8, 112.7/45.8, 171.9/63.8, 216.5/76.1, 349.9/138.9, 683.0/262.4, 1401.0/491.3 |
+| 128K each | 7 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 35.9/18.5, 53.9/24.9, 61.4/31.1, 62.6/37.2, 116.1/58.6, 217.2/107.5, 437.5/202.7 |
+| 128K each | 9 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 50.8/22.1, 56.7/29.3, 83.1/37.0, 104.1/42.7, 165.7/68.2, 298.2/115.7, 575.6/220.9 |
+| 30K..300K | 7 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 64.1/26.8, 70.6/26.4, 108.0/47.0, 125.6/53.7, 186.0/82.5, 357.6/148.2, 721.7/223.8 |
+| 30K..300K | 9 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 91.2/31.9, 72.3/32.4, 146.8/52.2, 168.7/59.9, 249.4/88.5, 473.3/160.7, 847.8/246.8 |
+| 32K each | 7 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 15.5/15.1, 23.1/15.8, 26.2/17.8, 27.6/19.1, 47.3/25.3, 69.2/38.1, 117.8/64.7 |
+| 32K each | 9 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 19.7/17.3, 24.6/19.6, 27.0/21.4, 38.8/23.1, 60.1/29.7, 96.1/44.7, 163.6/67.9 |
+| 300K each | 7 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 73.6/27.4, 110.5/41.5, 121.7/54.4, 152.6/68.2, 268.9/122.0, 522.5/229.2, 1077.4/437.0 |
+| 300K each | 9 | 1 / 2 / 3 / 4 / 8 / 16 / 32 -> 103.4/31.2, 110.7/46.5, 170.4/61.3, 215.6/74.2, 344.4/134.3, 670.1/251.9, 1499.5/490.2 |
 
 ## Tests
 

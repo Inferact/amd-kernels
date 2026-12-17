@@ -8,8 +8,8 @@
 """Speculative-verify attention of full-attention layers over fp8 K/V pages (gfx950, FlyDSL).
 
 The per-wave chunk loop (direct K / V loads two chunks ahead, V staged in wave-private LDS and read transposed by
-``ds_read_tr8_b64``, the QK / PV MFMA tiling and the rescale threshold) is adapted from ``gqa_verify_hd128`` in
-vllm-project/vllm#74420.
+``ds_read_tr8_b64``, the QK / PV MFMA tiling and the rescale threshold) and the single-wave mode's length-balanced
+grid of four workgroups per CU are adapted from ``gqa_verify_hd128`` in vllm-project/vllm#74420.
 
 Every request has ``ql`` query positions at the end of its sequence (causal inside the block) and 8 query heads
 per KV head, so its ``8 ql`` query rows share one KV stream. K / V are e4m3 (one per-tensor scale each), stored
@@ -21,12 +21,12 @@ Query columns: an MFMA tile is 16 columns = 2 positions x 8 heads (column n: pos
 head n % 8), ``ceil(ql / 2)`` tiles per request; lane (n, g) of a wave holds column n, head dims 16 dt + 4 g .. + 4
 of O for every d-tile dt.
 
-Work: every workgroup serves one request. The ``G`` workgroups (one per CU) are shared out in proportion to the
-requests' chunk pairs (``_balance``, computed on device from ``seq_lens``), so a request's time tracks its KV bytes
-over its share of the CUs. A workgroup's range is split into 4 contiguous runs of whole chunk pairs, one per wave;
-each wave keeps the next two chunks' K / V loads in flight while it computes the current pair. The 4 waves merge
-through LDS and leave the range's normalized O (fp16 rows) and log2-sum-exp in partial slot ``wg``; ``combine``
-merges a request's slots in workgroup order (deterministic).
+Work: every workgroup serves one request. The ``G`` workgroups (one per CU with 4 waves, four per CU with 1 wave) are
+shared out in proportion to the requests' chunk pairs (``_balance``, computed on device from ``seq_lens``), so a
+request's time tracks its KV bytes over its share of the CUs. A workgroup's range is split into contiguous runs of
+whole chunk pairs, one per wave; each wave keeps the next two chunks' K / V loads in flight while it computes the
+current pair. The waves merge through LDS and leave the range's normalized O (fp16 rows) and log2-sum-exp in partial
+slot ``wg``; ``combine`` merges a request's slots in workgroup order (deterministic).
 """
 
 import flydsl.compiler as flyc
@@ -213,9 +213,10 @@ def _max4(vec):
     return arith.maximumf(arith.maximumf(_raw(vec[0]), _raw(vec[1])), arith.maximumf(_raw(vec[2]), _raw(vec[3])))
 
 
-def compile_verify(ql: int, block_size: int):
-    """``ql``: query positions per request (1..10). ``block_size``: tokens per page (a multiple of 32)."""
-    assert 1 <= ql <= MAX_QL and block_size % CH == 0
+def compile_verify(ql: int, block_size: int, waves: int = NW):
+    """``ql``: query positions per request (1..10). ``block_size``: tokens per page (a multiple of 32). ``waves``: waves
+    per workgroup (4 or 1)."""
+    assert 1 <= ql <= MAX_QL and block_size % CH == 0 and waves in (1, NW)
     QL, BS = ql, block_size
     NT = tiles(QL)
     PF = part_floats(QL)
@@ -226,18 +227,18 @@ def compile_verify(ql: int, block_size: int):
     L_END = T_END + NT
     LOADS = 8  # 16-byte loads per chunk and lane: 4 K, 4 V
     WAVE_B = 2 * CH * D  # V of two chunks in LDS per wave
-    MRG_B = NW * NDT * 64 * 16 + NW * 2 * 64 * 4
+    MRG_B = waves * NDT * 64 * 16 + waves * 2 * 64 * 4
     QROW_B = D * 2 + 16  # LDS bytes per (position, head) Q row, padded against bank conflicts
-    Q0 = max(NW * WAVE_B, MRG_B)
+    Q0 = max(waves * WAVE_B, MRG_B)
     LDS_B = Q0 + QL * HG * QROW_B
     QITEMS = QL * HG * (D * 2 // 16)  # 16-byte Q pieces per workgroup
-    name = f"verify_fp8kv_bf16mfma_gqa8_d128_q{QL}_p{BS}"
+    name = f"verify_fp8kv_bf16mfma_gqa8_d128_q{QL}_p{BS}" + ("" if waves == NW else f"_w{waves}")
 
     @fx.struct
     class Shared:
         v: fx.Array[fx.Int8, LDS_B, 16]
 
-    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[64 * waves, 1, 1])
     def kernel(
         i32_reqs: fx.Int32,
         i32_g: fx.Int32,  # workgroups
@@ -300,10 +301,10 @@ def compile_verify(ql: int, block_size: int):
 
         lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
         o_lds = fx.logical_divide(
-            fx.make_view(fx.recast_iter(fx.Int32, vptr), fx.make_layout(NW * NDT * 64 * 4, 1)),
+            fx.make_view(fx.recast_iter(fx.Int32, vptr), fx.make_layout(waves * NDT * 64 * 4, 1)),
             fx.make_layout(4, 1),
         )
-        ml_base = NW * NDT * 64 * 4  # dwords
+        ml_base = waves * NDT * 64 * 4  # dwords
         ml = fx.recast_iter(fx.Int32, vptr)
 
         if req < i32_reqs:
@@ -327,7 +328,7 @@ def compile_verify(ql: int, block_size: int):
                 ctx = seq_len - QL
                 last_page = (seq_len - 1) // BS
                 last_chunk = nch - 1
-                per = ((b - a + NW - 1) // NW + NS - 1) // NS * NS
+                per = ((b - a + waves - 1) // waves + NS - 1) // NS * NS
                 begin = a + w * per
                 begin = (begin < b).select(begin, b)
                 end = begin + per
@@ -505,9 +506,9 @@ def compile_verify(ql: int, block_size: int):
                 ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
                 qf = []
                 # Q rows (position, head) of this KV head, 16-byte pieces lane-linear into LDS, once per workgroup
-                for k in range_constexpr((QITEMS + 64 * NW - 1) // (64 * NW)):
-                    item = tx + k * (64 * NW)
-                    if fx.const_expr(QITEMS % (64 * NW) == 0) or item < QITEMS:
+                for k in range_constexpr((QITEMS + 64 * waves - 1) // (64 * waves)):
+                    item = tx + k * (64 * waves)
+                    if fx.const_expr(QITEMS % (64 * waves) == 0) or item < QITEMS:
                         r_q = item // (D * 2 // 16)
                         piece = item % (D * 2 // 16)
                         src = (req * QL + r_q // HG) * i32_q_s + (kvh * HG + r_q % HG) * D + piece * 8
@@ -532,7 +533,8 @@ def compile_verify(ql: int, block_size: int):
                     c0 = mid + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
                     fin2 = yield group_step(c0, st, True)
 
-                # merge the waves through LDS, tile by tile; wave w merges d-tiles 2 w, 2 w + 1
+                # merge the waves through LDS, tile by tile: every wave writes its NDT d-tiles, then wave w reduces
+                # and stores d-tiles w NDT / waves .. (w + 1) NDT / waves
                 pbase = (wg * i32_hkv + kvh) * PF
                 for j in range_constexpr(NT):
                     t_j = 2 * j + li // HG
@@ -547,20 +549,20 @@ def compile_verify(ql: int, block_size: int):
                         r_w.store(fx.Vector(fin2[dt * NT + j], shape=4, dtype=fx.Float32).bitcast(fx.Int32))
                         fx.copy(lds_atom, r_w, fx.slice(o_lds, (None, (w * NDT + dt) * 64 + lane)))
                     fx.gpu.barrier()
-                    ms = [_as_f32(ml[ml_base + (ww * 2) * 64 + lane]) for ww in range_constexpr(NW)]
+                    ms = [_as_f32(ml[ml_base + (ww * 2) * 64 + lane]) for ww in range_constexpr(waves)]
                     big = ms[0]
-                    for ww in range_constexpr(1, NW):
+                    for ww in range_constexpr(1, waves):
                         big = _maxf_nn(big, ms[ww])
-                    wt = [_exp2(ms[ww] - big) for ww in range_constexpr(NW)]
+                    wt = [_exp2(ms[ww] - big) for ww in range_constexpr(waves)]
                     l_tot = fx.Float32(0.0)
-                    for ww in range_constexpr(NW):
+                    for ww in range_constexpr(waves):
                         l_tot = l_tot + _as_f32(ml[ml_base + (ww * 2 + 1) * 64 + lane]) * wt[ww]
                     l_tot = _xlane4(l_tot, lambda x_, y_: x_ + y_)
                     inv = (l_tot > fx.Float32(0.0)).select(fx.Float32(1.0) / l_tot, fx.Float32(0.0))
-                    for h2 in range_constexpr(2):
-                        dt = 2 * w + h2
+                    for h2 in range_constexpr(NDT // waves):
+                        dt = (NDT // waves) * w + h2
                         acc = Vec.filled(4, 0.0, fx.Float32)
-                        for ww in range_constexpr(NW):
+                        for ww in range_constexpr(waves):
                             r_c = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                             fx.copy(lds_atom, fx.slice(o_lds, (None, (ww * NDT + dt) * 64 + lane)), r_c)
                             acc = acc + Vec(r_c.load()).bitcast(fx.Float32) * Vec.filled(4, wt[ww], fx.Float32)
@@ -602,7 +604,7 @@ def compile_verify(ql: int, block_size: int):
         kernel(
             i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_q_s, i32_hkv, i32_head_b, f32_c, arg_seq, arg_bt, arg_q,
             arg_cache, arg_ks, arg_part, i64_part_bytes,
-        ).launch(grid=(i32_g, i32_hkv, 1), block=(64 * NW, 1, 1), stream=stream)
+        ).launch(grid=(i32_g, i32_hkv, 1), block=(64 * waves, 1, 1), stream=stream)
 
     launch.kernel_name = name
     launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1}
