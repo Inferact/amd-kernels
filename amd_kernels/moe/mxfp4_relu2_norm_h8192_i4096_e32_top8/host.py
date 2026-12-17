@@ -11,8 +11,9 @@ from amd_kernels.common.tensor_shim import _run_compiled
 from amd_kernels.warm_up import entry
 
 from . import prefill
-from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine,
-                     RING_BLOCK, compile_experts, compile_gemm1, compile_gemm2, compile_sort, max_blocks)
+from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, RING_BLOCK, SSQ_COLS, TOPK, W2R_SLICE,
+                     W2R_SWAP_BIT, compile_combine, compile_experts, compile_gemm1, compile_gemm2, compile_sort,
+                     max_blocks)
 
 MAX_TOKENS = 1024
 # Larger batches use the prefill reduction tree (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py).
@@ -38,8 +39,14 @@ SORT_TIERS = (16, 32, 64, 128, 192, 256, 384, 448, 512, 768, MAX_TOKENS)
 WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH} | {2 * MAX_TOKENS}))
 
 
-def config_for(n_tokens: int):
-    return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
+# w2 in the row layout (``ExpertWeights.w2_rows``): up to 256 tokens, 256-column GEMM2 tiles (whole 128-byte lines of
+# the slice rows) with the weights through a W2R_STAGES-stage LDS ring and the row skip; above, DISPATCH's tiles
+DISPATCH_W2R = ((256, (16, 4, 3, 2, 0, 256, 4, 0, 1, 4, 1)),) + DISPATCH[1:]
+W2R_STAGES = 4  # faster than 3 at 7-112 tokens: benchmark_experts.py --w2-rows --dead 0.75 --stages 3,4
+
+
+def config_for(n_tokens: int, w2_rows: bool = False):
+    return next(cfg for bound, cfg in (DISPATCH_W2R if w2_rows else DISPATCH) if n_tokens <= bound)
 
 
 def _use_sorted_decode(n, ne, device):
@@ -54,6 +61,67 @@ def _eps_bits(eps: float) -> int:
     return struct.unpack("<i", struct.pack("<f", eps))[0]
 
 
+# The row layout of w2's FP4 values (the e8m0 scales keep AITER's shuffled layout): per expert, per slice of W2R_SLICE
+# output columns, one W2R_SLICE / 2-byte row per intermediate index i (byte j: output columns 2 j, low nibble, and
+# 2 j + 1, high nibble, of the slice), so a GEMM2 tile reads only the rows its K steps need. On rows with bit
+# W2R_SWAP_BIT of i set, the two 8-byte halves of every 16-byte chunk are swapped: a 32-lane ds_read_b64_tr_b4 phase
+# covers rows r and r + 32, which then read opposite halves (all 64 banks). Same bytes as the shuffled layout.
+_W2_BYTES = H * (I // 2)  # one expert's w2 codes (every layout)
+
+
+def _w2v_unshuffle(w):
+    """One expert's w2 codes in AITER's ``shuffle_weight_a16w4(.., 16, False)`` layout (flat u8) -> ``[H, I/2]``."""
+    kt = I // 128
+    return w.view(H // 16, kt, 4, 16, 16).permute(0, 3, 1, 2, 4).reshape(H, I // 2)
+
+
+def _w2v_shuffle(w):
+    """Inverse of ``_w2v_unshuffle``: flat u8 in AITER's layout."""
+    kt = I // 128
+    return w.reshape(H // 16, 16, kt, 4, 16).permute(0, 2, 3, 1, 4).reshape(-1)
+
+
+def _w2v_half_swap(v):
+    """``[slices, I, W2R_SLICE / 2]`` u8 -> the same with the 8-byte halves of each 16-byte chunk swapped on rows with
+    bit ``W2R_SWAP_BIT`` of i set (an involution)."""
+    v = v.reshape(H // W2R_SLICE, I, W2R_SLICE // 32, 2, 8)
+    rows = ((torch.arange(I, device=v.device) >> W2R_SWAP_BIT) & 1).bool()
+    out = v.clone()
+    out[:, rows] = v[:, rows].flip(3)
+    return out.reshape(H // W2R_SLICE, I, W2R_SLICE // 2)
+
+
+def _w2v_to_rows(w):
+    """One expert's checkpoint w2 codes ``[H, I/2]`` -> the row layout (flat u8, ``[slices][I][W2R_SLICE / 2]``)."""
+    c = torch.stack((w & 15, w >> 4), dim=2).view(H // W2R_SLICE, W2R_SLICE // 2, 2, I)
+    return _w2v_half_swap((c[:, :, 0] | (c[:, :, 1] << 4)).transpose(1, 2)).reshape(-1)
+
+
+def _w2v_from_rows(v):
+    """Inverse of ``_w2v_to_rows``: the checkpoint codes ``[H, I/2]``."""
+    v = _w2v_half_swap(v.view(H // W2R_SLICE, I, W2R_SLICE // 2))
+    c = torch.stack((v & 15, v >> 4), dim=3).permute(0, 2, 3, 1).reshape(H, I)
+    return c[:, 0::2] | (c[:, 1::2] << 4)
+
+
+def _w2_flat(w2):
+    w = w2.view(torch.uint8).view(-1)
+    n = w.numel() // _W2_BYTES
+    assert w.numel() == n * _W2_BYTES
+    return w, n
+
+
+@torch.inference_mode()
+def w2_shuffled_to_rows_(w2):
+    """Re-lays a layer's w2 codes in place, one expert at a time (transient ~50 MB): AITER's shuffled layout (as vLLM
+    serves it) -> the row layout. Shapes and dtypes stay; the scales are not touched."""
+    w, n = _w2_flat(w2)
+    for e in range(n):
+        we = w[e * _W2_BYTES:(e + 1) * _W2_BYTES]
+        we.copy_(_w2v_to_rows(_w2v_unshuffle(we)))
+
+
+
 @dataclass
 class ExpertWeights:
     """One layer's local experts (32 by default, up to ``NE_MAX`` with redundant experts) in the kernel layouts (a pure
@@ -63,6 +131,7 @@ class ExpertWeights:
     w1_scale: torch.Tensor
     w2: torch.Tensor
     w2_scale: torch.Tensor
+    w2_rows: bool = False  # w2 codes in the row layout (``w2_shuffled_to_rows_``); the scales are always shuffled
 
     @property
     def n_experts(self) -> int:
@@ -71,30 +140,36 @@ class ExpertWeights:
     def first(self, n: int) -> "ExpertWeights":
         """Views of the first ``n`` experts (the layouts keep each expert's bytes contiguous)."""
         return ExpertWeights(*(t.view(-1)[: t.numel() // self.n_experts * n]
-                               for t in (self.w1, self.w1_scale, self.w2, self.w2_scale)))  # fmt: skip
+                               for t in (self.w1, self.w1_scale, self.w2, self.w2_scale)), self.w2_rows)  # fmt: skip
 
     @classmethod
-    def from_row_major(cls, w1, w1_scale, w2, w2_scale) -> "ExpertWeights":
+    def from_row_major(cls, w1, w1_scale, w2, w2_scale, w2_rows=False) -> "ExpertWeights":
         """From the checkpoint layouts of ``reference`` (uint8 views of the packed FP4 and e8m0 tensors); once, before
         graph capture. Same bytes as AITER's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` with
-        ``gate_up=False``."""
+        ``gate_up=False``; ``w2_rows``: w2's codes in the row layout instead."""
         from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
         n = w1.shape[0]
         assert 1 <= n <= NE_MAX and w1.shape[1:] == (I, H // 2) and w2.shape[1:] == (H, I // 2)
         u8 = torch.uint8
+        if w2_rows:
+            w2c = torch.stack([_w2v_to_rows(w2.view(u8)[e]) for e in range(n)]).view(n, H, I // 2)
+        else:
+            w2c = shuffle_weight_a16w4(w2.view(u8), 16, False).view(u8).contiguous()
         return cls(
             shuffle_weight_a16w4(w1.view(u8), 16, False).view(u8).contiguous(),
             shuffle_scale_a16w4(w1_scale.view(u8).reshape(-1, H // 32), n, False).view(u8).contiguous(),
-            shuffle_weight_a16w4(w2.view(u8), 16, False).view(u8).contiguous(),
+            w2c,
             shuffle_scale_a16w4(w2_scale.view(u8).reshape(-1, I // 32), n, False).view(u8).contiguous(),
+            w2_rows,
         )
 
     @classmethod
-    def from_shuffled(cls, w1, w1_scale, w2, w2_scale) -> "ExpertWeights":
-        """Tensors already in those layouts (vLLM's AITER MXFP4 MoE weights): uint8 views, no copy."""
+    def from_shuffled(cls, w1, w1_scale, w2, w2_scale, w2_rows=False) -> "ExpertWeights":
+        """Tensors already in those layouts (vLLM's AITER MXFP4 MoE weights): uint8 views, no copy. ``w2_rows``: w2's
+        codes already re-laid to the row layout (``w2_shuffled_to_rows_``)."""
         u8 = torch.uint8
-        w = cls(w1.view(u8), w1_scale.view(u8), w2.view(u8), w2_scale.view(u8))
+        w = cls(w1.view(u8), w1_scale.view(u8), w2.view(u8), w2_scale.view(u8), w2_rows)
         assert w.w1.numel() == w.n_experts * I * (H // 2) and w.w2.numel() == w.n_experts * H * (I // 2)
         return w
 
@@ -202,6 +277,7 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     ``ring_tables``; above ``PREFILL_ABOVE`` tokens the rank's own experts run expert-parallel and count nothing."""
     n = x.shape[0]
     ne = w.n_experts
+    assert not (w.w2_rows and return_slots)
     assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
     assert n <= MAX_TOKENS or not return_slots
@@ -212,7 +288,7 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
         return _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
-    cfg = config_for(n)
+    cfg = config_for(n, w.w2_rows)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
     slots = None if ring_tables is None else torch.empty_like(topk_ids, dtype=torch.int32)
@@ -228,16 +304,19 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
                            nwv=nwv)
     rows = ids.numel()
     dev = x.device
-    q = torch.empty(rows * I, dtype=torch.uint8, device=dev)
+    skip = w.w2_rows and n <= DISPATCH_W2R[0][0]
+    # with skip, GEMM1's live-column masks (one dword per block and 32-row K block) follow the rows' codes
+    q = torch.empty(rows * I + (rows // bm) * (I // 32) * 4 * skip, dtype=torch.uint8, device=dev)
     s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=dev)
     split = n <= COMBINE_SPLIT_TOKENS
-    ssq = (H // tn) * 2 if split else 0  # bf16 elements of GEMM2's fp32 square sums per slot row
+    ssq = (H // SSQ_COLS) * 2 if split else 0  # bf16 elements of GEMM2's fp32 square sums per slot row
     slots = torch.empty(n * TOPK * (H + ssq), dtype=torch.bfloat16, device=dev)
     if out is None:
         out = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
     assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
     exe = compile_experts(bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, hot=bool(hot & 1),
-                          nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2), split=split)
+                          nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2), split=split,
+                          w2r=int(w.w2_rows), nbw=W2R_STAGES, skip=skip)
     _run_compiled(exe, xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), slots, out.view(-1), topk_ids.contiguous().int().view(-1),
                   topk_weights.contiguous().float().view(-1), norm_scale.view(-1), ids, wts, eids, nv,
@@ -304,7 +383,7 @@ def _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, e
     ssq = torch.empty((rows, H // tn), dtype=torch.float32, device=dev)
     stream = torch.cuda.current_stream()
     _run_compiled(prefill.compile_gemms_sorted(bm=bm, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, nwv=nwv, ne=ne,
-                                               afull=afull, ks=ks),
+                                               afull=afull, ks=ks, w2r=int(w.w2_rows)),
                   xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), y.view(torch.int32).view(-1), ssq.view(-1), ids, wts, eids, nv,
                   prefill_ready_counters(dev, bm), n, rows, max_blocks(n, bm, ne), stream)
@@ -322,9 +401,9 @@ def _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, ou
 
 def _mode(x, x_scales, *args, **kwargs):
     """What a call fixes about its kernels besides the row count (``amd_kernels.warm_up``): bf16 or MXFP8 rows,
-    slots or the combined rows, the local expert count, the ring placement."""
+    slots or the combined rows, the local expert count, the ring placement, the w2 layout."""
     return (x.dtype == torch.bfloat16, bool(kwargs.get("return_slots", False)), args[0].n_experts,
-            kwargs.get("ring_tables") is not None)
+            kwargs.get("ring_tables") is not None, args[0].w2_rows)
 
 
 def _inputs(mode, n, x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, **kwargs):

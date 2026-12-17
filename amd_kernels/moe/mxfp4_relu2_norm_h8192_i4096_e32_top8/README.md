@@ -20,8 +20,8 @@ copies of the previous rank's experts, which the sort launch places min-max per 
 
 ## Entry points
 
-- `ExpertWeights.from_row_major` / `ExpertWeights.from_shuffled`: the checkpoint tensors in the kernel layouts once,
-  or views of tensors already in them.
+- `ExpertWeights.from_row_major` / `.from_shuffled`: the kernel layouts once, or views of tensors already in them;
+  `w2_shuffled_to_rows_` re-lays w2 in place to the row layout (`w2_rows`) whose decode GEMM2 skips dead K rows.
 - `mxfp4_experts`: up to 32768 tokens. With 32 local experts on gfx950, the 257–448 token combined path uses
   sorted GEMMs with the decode RMSNorm reduction order. The host dispatches and warms each mode separately.
 - `kernel.compile_experts` / `host.DISPATCH`: GEMM1, GEMM2 and the normalizing combine in one launch after the sort
