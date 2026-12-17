@@ -11,7 +11,7 @@ Contract: `reference.py` (ids equal outside choices within 1e-5, weights to 1e-6
 the experts' launches on these outputs give the bits of their own path). Deterministic, no atomics into outputs,
 CUDA-graph safe, one call at a time per device (the workspaces).
 
-n <= 288: one launch (`decode.py`: split-K GEMM over 64-256 workgroups, a parity-tagged partial hand-off, one wave per
+n <= 448: one launch (`decode.py`: split-K GEMM over 64-256 workgroups, a parity-tagged partial hand-off, one wave per
 token for the top-8, one workgroup for the sort, the quant from the GEMM's LDS tiles). Above: the routing launch
 (`prefill.py`: 64 rows per workgroup, all 256 experts, quant and top-8 fused, per-tile expert counts) and the sort
 launch (`sort.py`).
@@ -29,12 +29,17 @@ MI355X, graph replay, median us; decode: 80 cold gate copies, prefill: 4 (`bench
 the server runs for this layer today (gate GEMM, top-8 and the experts' sort + quant as separate launches; above 1024
 rows the experts' quant launch and their device-side torch sort).
 
-| n | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 | 2048 | 4096 | 8192 | 16384 | 32768 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| baseline | 10.4 | 11.6 | 14.1 | 16.5 | 17.4 | 17.5 | 17.5 | 18.4 | 22.6 | 222.2 | 250.1 | 302.6 | 411.7 | 616.0 |
-| this | 8.1 | 8.3 | 8.2 | 8.9 | 9.5 | 10.2 | 11.3 | 13.0 | 15.2 | 133.9 | 139.0 | 159.6 | 187.4 | 414.2 |
+| n | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 | 336 | 448 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| baseline | 10.0 | 11.3 | 13.8 | 16.3 | 17.1 | 17.3 | 17.3 | 18.2 | 22.1 | 22.7 | 22.5 |
+| this | 8.0 | 8.1 | 8.2 | 8.6 | 9.6 | 10.0 | 11.1 | 12.9 | 15.2 | 16.6 | 19.8 |
 
-From 289 to 1024 rows the routing launch (about 130 us below 4096 rows: each workgroup streams the whole gate) loses
+| n | 2048 | 4096 | 8192 | 16384 | 32768 |
+|---|---|---|---|---|---|
+| baseline | 222.2 | 250.1 | 302.6 | 411.7 | 616.0 |
+| this | 133.9 | 139.0 | 159.6 | 187.4 | 414.2 |
+
+From 449 to 1024 rows the routing launch (about 130 us below 4096 rows: each workgroup streams the whole gate) loses
 to the experts' fused sort path: callers keep theirs there.
 
 ## Tests

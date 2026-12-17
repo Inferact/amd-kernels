@@ -159,7 +159,7 @@ def sort_routes(topk_ids, topk_weights, block_m: int, expert_offset: int = 0, ou
     return out
 
 
-WARM_UP_TOKENS = tuple(16 * mt for mt in range(1, DECODE_MAX // 16 + 1)) + (257, 289, EXPERTS_FUSED_MAX + 1)
+WARM_UP_TOKENS = tuple(16 * mt for mt in range(1, DECODE_MAX // 16 + 1)) + (EXPERTS_FUSED_MAX + 1,)
 
 
 def _mode(x, w, bias, routed_scaling_factor=1.0, *, expert_offset=0, out=None, sort=True):

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The Ergo router against ``reference.py`` at the served row counts (decode M = 7 .. 288 and the CUDA-graph padding
+"""The Ergo router against ``reference.py`` at the served row counts (decode M = 7 .. 448 and the CUDA-graph padding
 rows, prefill micro-batches), repeated calls and CUDA-graph replay."""
 import pytest
 import torch
@@ -11,8 +11,8 @@ from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192 import (make_routing, q
 from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192.reference import sigmoid_reference, top8_margin, unshuffle_weight
 
 SCALE = 2.828
-DECODE = (1, 7, 14, 16, 28, 33, 56, 64, 72, 112, 144, 160, 224, 256, 257, 288)
-PREFILL = (289, 1024, 1025, 2048, 4096, 16384)
+DECODE = (1, 7, 14, 16, 28, 33, 56, 64, 72, 112, 144, 160, 224, 256, 257, 288, 289, 304, 336, 384, 447, 448)
+PREFILL = (449, 1024, 1025, 2048, 4096, 16384)
 TIE = 1e-5  # choices this close may swap order (or, at the 8th / 9th, membership) with the kernels' fp32 sums
 
 
@@ -73,7 +73,7 @@ def test_rows_grow_and_shrink_in_a_tier(gate):
         check(router_sigmoid_bias_top8_e256_h8192(x, ws, bias, SCALE, expert_offset=32), x, w, bias, 32)
 
 
-@pytest.mark.parametrize("n", (7, 72, 288, 2048))
+@pytest.mark.parametrize("n", (7, 72, 288, 448, 2048))
 def test_repeat_and_graph_replay(gate, n):
     w, ws, bias = gate
     x = make_x(n, 3)

@@ -43,7 +43,7 @@ from .sort import _ballot, _below, _popc, _wave_incl_scan
 
 NB = H // 64
 MAX_GRID = 256
-MAX_M = 288
+MAX_M = 448
 SC1 = 0x10  # agent-scope (cross-XCD) stores and loads of the hand-off
 FLAG_WORDS = MAX_GRID  # one epoch word per workgroup
 KEY_BITS = (NE - 1).bit_length()
