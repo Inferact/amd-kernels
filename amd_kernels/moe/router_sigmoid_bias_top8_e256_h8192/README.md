@@ -18,7 +18,8 @@ launch (`sort.py`).
 
 ## Entry points
 - `router_sigmoid_bias_top8_e256_h8192`: the routing (an `amd_kernels.warm_up` entry: the first call compiles every
-  row tier); `make_routing`: its output buffers for one n (graph capture).
+  row tier); `make_routing`: its output buffers for one n (graph capture). `sort=False` (both) leaves out the local
+  experts' sort, for callers whose experts sort the top-8 themselves.
 - `shuffle_weight`, `shuffle_weight_` (in place), `unshuffle_weight`: the gate's load-time layout.
 - `sort_routes`: the sort alone for a given top-8; `block_m_for`: the experts' row block of n.
 The row-count dispatch is `host._route`; the decode splits are `decode.CONFIG`.

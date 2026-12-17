@@ -98,6 +98,66 @@ def test_repeat_and_graph_replay(gate, n):
         assert torch.equal(ta, tb) and torch.equal(ta, to), f
 
 
+def test_modes_alternate_in_a_tier(gate):
+    """Calls of one decode tier with and without the sort, in either order: the sorting calls stay correct (each mode
+    keeps its own hand-off words)."""
+    w, ws, bias = gate
+    for i, sort in enumerate((False, True, True, False, True, False, False, True)):
+        x = make_x(40, 30 + i)
+        r = router_sigmoid_bias_top8_e256_h8192(x, ws, bias, SCALE, expert_offset=32, sort=sort)
+        if sort:
+            check(r, x, w, bias, 32)
+
+
+@pytest.mark.parametrize("n", DECODE + (1024, 2048))
+def test_without_sort(gate, n):
+    """``sort=False``: the same top-8 and MXFP8 rows bit for bit as with the sort and no sort outputs, eager and in a
+    CUDA graph replayed on new rows."""
+    w, ws, bias = gate
+    x = make_x(n, 21)
+    a = router_sigmoid_bias_top8_e256_h8192(x, ws, bias, SCALE, expert_offset=96)
+    b = router_sigmoid_bias_top8_e256_h8192(x, ws, bias, SCALE, expert_offset=96, sort=False)
+    assert b.ids is None and b.weights is None and b.block_experts is None and b.num_valid is None
+    for f in ("topk_weights", "topk_ids", "codes", "scales"):
+        assert torch.equal(getattr(a, f), getattr(b, f)), f
+    out = make_routing(n, x.device, sort=False)
+    xs = x.clone()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        router_sigmoid_bias_top8_e256_h8192(xs, ws, bias, SCALE, expert_offset=96, out=out, sort=False)
+    for seed in (22, 23):
+        xs.copy_(make_x(n, seed))
+        g.replay()
+        want = router_sigmoid_bias_top8_e256_h8192(xs, ws, bias, SCALE, expert_offset=96)
+        torch.cuda.synchronize()
+        for f in ("topk_weights", "topk_ids", "codes", "scales"):
+            assert torch.equal(getattr(out, f), getattr(want, f)), (seed, f)
+
+
+@pytest.mark.parametrize("n", (7, 288))
+def test_prepared_routing_without_sort(gate, n):
+    """The family entry's handle with ``sort=False`` (``prepare_expert_routing``): the package's top-8 and MXFP8 rows
+    with the sort, bit for bit, eager and through ``make_out`` in a CUDA graph."""
+    from amd_kernels.moe import prepare_expert_routing
+    w, ws, bias = gate
+    h = prepare_expert_routing(w, bias, 8, SCALE, expert_offset=96, sort=False)
+    x = make_x(n, 41)
+    r = h(x)
+    want = router_sigmoid_bias_top8_e256_h8192(x, ws, bias, SCALE, expert_offset=96)
+    assert r.ids is None and r.block_m is None
+    out = h.make_out(n)
+    xs = x.clone()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        h(xs, out=out)
+    g.replay()
+    torch.cuda.synchronize()
+    for f in ("topk_weights", "topk_ids", "codes", "scales"):
+        assert torch.equal(getattr(r, f), getattr(want, f)) and torch.equal(getattr(out, f), getattr(want, f)), f
+
+
 @pytest.mark.parametrize("n", (1, 100, 2049, 32768))
 def test_sort_alone(gate, n):
     g = torch.Generator(device="cuda").manual_seed(n)
