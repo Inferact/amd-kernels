@@ -26,6 +26,13 @@ the exactness check. This reference sums K in another order, so a code near a ro
 the tests require every code of a block with equal e8m0 to be the reference's or one step from it, at most 1e-3 of the
 codes and of the e8m0 to differ, and the mean dequantized row cosine >= 0.99999 (ReLU² can put most of a row's energy
 in a few columns, so a per-row cosine is no bound). Expert ids are in ``[0, E)``.
+
+The TP GEMM2 (``relu2_gemm2_mxfp8``): the rank holds ``cols`` (1024 or 2048) output rows of each expert's W2, ``w2 [E,
+cols, 2048]``, ``w2_scale [E, cols, 128]``, whole along K. Route ``r = token * 8 + slot`` of expert e gets ``bf16(q[r]
+@ w2[e].T)`` from the whole MXFP8 intermediate row ``q[r]``, fp32 sums. The kernel reads the rows, or the same bytes
+as an all-gather's K blocks, in the prefill GEMM2's K order, so its rows equal the expert-parallel GEMM2's columns of
+the same routes bit for bit, and the K-block layout equals the rows bit for bit; those are the exactness checks.
+Against this reference (another summation order) the tests bound each row's cosine >= 0.99999.
 """
 
 import torch
@@ -120,6 +127,18 @@ def relu2_gemm1_mxfp8(x_codes, x_scales, w1, w1_scale, topk_ids) -> tuple[torch.
         q, s = quantize_mxfp8(relu2(x[t] @ dequant_mxfp4(w1[e], w1_scale[e]).t()))
         codes[t * k + j], scales[t * k + j] = q.view(torch.uint8), s
     return codes, scales
+
+
+def relu2_gemm2_mxfp8(codes, scales, w2, w2_scale, topk_ids) -> torch.Tensor:
+    """bf16 ``[n * 8, cols]``: the TP GEMM2 of the route-major MXFP8 rows (u8 / e4m3 ``[n * 8, 4096]``, e8m0
+    ``[n * 8, 128]``)."""
+    q = dequant_mxfp8(codes.view(torch.float8_e4m3fn), scales)
+    flat = topk_ids.reshape(-1)
+    out = torch.zeros((flat.numel(), w2.shape[1]), dtype=torch.bfloat16, device=q.device)
+    for e in flat.unique().tolist():
+        r = (flat == e).nonzero(as_tuple=True)[0]
+        out[r] = (q[r] @ dequant_mxfp4(w2[e], w2_scale[e]).t()).bfloat16()
+    return out
 
 
 def w1_layout(w1: torch.Tensor) -> torch.Tensor:
