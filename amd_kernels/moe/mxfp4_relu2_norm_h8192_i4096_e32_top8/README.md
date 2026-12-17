@@ -29,6 +29,7 @@ copies of the previous rank's experts, which the sort launch places min-max per 
 - `prefill` / `host.PREFILL_CONFIG` (`host.SORTED_DECODE_CONFIG` at decode sizes): routing sort over many workgroups
   with the bf16 -> MXFP8 quant, GEMM1 + GEMM2 into sorted rows with per-tile square sums in one launch, a combine that
   reads each routed row once. One call at a time per device and block size (`host.prefill_ready_counters`).
+- `relu2_gemm1_mxfp8` / `host.TP_GEMM1_CONFIG`: a TP rank's GEMM1 over 512 / 1024 columns of every expert, route-major.
 
 ## Performance
 
@@ -45,6 +46,7 @@ replay of one layer (1.14 GB of weights, past the MALL; `benchmark_experts.py`),
 |---|---|---|---|---|---|---|---|
 | uniform | 229.9 | 233.1 | 284.0 | 377.3 | 635.7 | 1164.2 | 2256.9 |
 | skewed | 238.4 | 228.8 | 273.5 | 373.2 | 654.5 | 755.6 | 1998.1 |
+| TP GEMM1, uniform, 512 / 1024 cols | - | 111 / 195 | 142 / 229 | 192 / 332 | 289 / 537 | 511 / 976 | - |
 
 Limits: up to T 448 the HBM weight stream (35.6 MB per expert); T 72 uniform reads 28 experts (1.0 GB) at 6.0 TB/s,
 88% of the 6.9 TB/s pure-read ceiling of this GPU; the rest is the GEMM1 -> GEMM2 hand-off and the combine tail. At
