@@ -3,8 +3,8 @@
 """Gate-only ReLU² MXFP4 routed experts with each expert's output RMSNorm before the top-k sum (Amazon Ergo): one
 rank's experts, routed by (hidden, per-rank intermediate, top_k) (``_ROUTES``); the fused expert-parallel MoE
 (dispatch, both GEMMs and the normalizing combine in one launch per rank), routed by (ranks, hidden, intermediate,
-top_k) (``_FUSED_EP``); and the GEMM1 of a tensor-parallel rank's column slice of every expert, routed by (hidden,
-columns, top_k) (``_TP_GEMM1``)."""
+top_k) (``_FUSED_EP``); and the GEMM1 and GEMM2 of a tensor-parallel rank's slice of every expert, routed by (hidden,
+columns, top_k) (``_TP_GEMM1``) and (intermediate, columns, top_k) (``_TP_GEMM2``)."""
 
 import torch
 
@@ -25,11 +25,19 @@ _TP_GEMM1 = Routes(
     {(8192, c, 8): "amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8" for c in (512, 1024)},
     ("hidden", "columns", "top_k"),
 )
+_TP_GEMM2 = Routes(
+    "relu2_gemm2_mxfp8",
+    {(4096, c, 8): "amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8" for c in (1024, 2048)},
+    ("inter", "columns", "top_k"),
+)
 # measured against the stage 1 vLLM serves (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_tp_gemm1.py)
 _TP_GEMM1_ROWS = Rows((1024, 16384))
+# measured against the stage 2 vLLM serves (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_tp_gemm2.py)
+_TP_GEMM2_ROWS = Rows((1024, 16384))
 _OP = _ROUTES.op
 _EP_OP = _FUSED_EP.op
 _G1_OP = _TP_GEMM1.op
+_G2_OP = _TP_GEMM2.op
 _SCALE_DTYPES = (torch.uint8,) + ((torch.float8_e8m0fnu,) if hasattr(torch, "float8_e8m0fnu") else ())
 
 
@@ -226,3 +234,60 @@ def relu2_gemm1_mxfp8(x, x_scales, w1, w1_scale, topk_ids, **kwargs):
     ``relu2_gemm1_mxfp8``): ``(codes [routes, columns], scales [routes, columns / 32])``."""
     key = (2 * w1.shape[2], w1.shape[1], topk_ids.shape[1])
     return _TP_GEMM1.package(key).relu2_gemm1_mxfp8(x, x_scales, w1, w1_scale, topk_ids, **kwargs)
+
+
+def relu2_gemm2_mxfp8_shapes() -> frozenset:
+    """(intermediate, output columns of each expert's W2 on the rank, top_k) keys."""
+    return _TP_GEMM2.shapes()
+
+
+def _gemm2_rows_blocker(codes, scales, routes: int, inter: int) -> str | None:
+    """Rows ``[routes, inter]`` / ``[routes, inter / 32]``, or the ``[tp, routes, inter / tp]`` K blocks of slots."""
+    one = codes.element_size() == 1 and scales.element_size() == 1
+    if codes.ndim == 2:
+        ok = (one and tuple(codes.shape) == (routes, inter) and tuple(scales.shape) == (routes, inter // 32)
+              and codes.is_contiguous() and scales.is_contiguous())
+        return None if ok else f"{_G2_OP}: codes / scales must be contiguous 1-byte [routes, {inter}] / [.., /32]"
+    if codes.ndim != 3 or scales.ndim != 3:
+        return f"{_G2_OP}: codes / scales must be rows (2-D) or K blocks (3-D)"
+    tp, width = codes.shape[0], codes.shape[2]
+    if not (one and tp * width == inter and width % 512 == 0 and tuple(codes.shape) == (tp, routes, width)
+            and tuple(scales.shape) == (tp, routes, width // 32)):
+        return (f"{_G2_OP}: K blocks must be 1-byte [tp, routes, {inter} / tp] / [.., {inter // 32} / tp] with "
+                f"{inter} / tp a multiple of 512")
+    stride = codes.stride(0) // width
+    if not (codes.stride()[1:] == (width, 1) and codes.stride(0) == stride * width and stride >= routes
+            and scales.stride() == (stride * (width // 32), width // 32, 1)):
+        return f"{_G2_OP}: K blocks must be dense rows, the blocks of codes and scales the same rows apart"
+    if ((tp - 1) * stride + routes) * width >= 2**31:
+        return f"{_G2_OP}: K blocks span 2 GiB or more"
+    return None
+
+
+def relu2_gemm2_mxfp8_blocker(codes, scales, w2, w2_scale, topk_ids, *, out=None) -> str | None:
+    """None when a package serves this tensor-parallel GEMM2 call, else why not."""
+    if w2.ndim != 3 or topk_ids.ndim != 2:
+        return f"{_G2_OP}: w2 must be [experts, columns, intermediate / 2] and topk_ids [rows, top_k]"
+    inter, cols, top_k = key = (2 * w2.shape[2], w2.shape[1], topk_ids.shape[1])
+    n, routes = topk_ids.shape[0], topk_ids.numel()
+    return first(
+        _TP_GEMM2.blocker(key),
+        _TP_GEMM2_ROWS.blocker(_G2_OP, n),
+        _gemm2_rows_blocker(codes, scales, routes, inter),
+        None if w2.element_size() == 1 and w2.is_contiguous() else f"{_G2_OP}: w2 must be contiguous packed FP4",
+        None if (w2_scale.element_size() == 1 and w2_scale.is_contiguous()
+                 and w2_scale.numel() == w2.shape[0] * cols * (inter // 32))
+        else f"{_G2_OP}: w2_scale must be contiguous e8m0 of [experts, {cols}, {inter // 32}]",
+        None if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+        else f"{_G2_OP}: topk_ids must be contiguous int32",
+        None if out is None or (out.dtype == torch.bfloat16 and out.is_contiguous()
+                                and tuple(out.shape) == (routes, cols))
+        else f"{_G2_OP}: out must be contiguous bf16 [routes, {cols}]",
+    )
+
+
+def relu2_gemm2_mxfp8(codes, scales, w2, w2_scale, topk_ids, **kwargs):
+    """A tensor-parallel rank's GEMM2 over its output columns of every expert from the MXFP8 intermediate, as rows or
+    as an all-gather's K blocks (the package's ``relu2_gemm2_mxfp8``): unnormalized bf16 ``[routes, columns]``."""
+    key = (2 * w2.shape[2], w2.shape[1], topk_ids.shape[1])
+    return _TP_GEMM2.package(key).relu2_gemm2_mxfp8(codes, scales, w2, w2_scale, topk_ids, **kwargs)

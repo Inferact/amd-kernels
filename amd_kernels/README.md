@@ -119,7 +119,7 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   experts, top 3, H 5120 I 2304.
 - [`moe/mxfp4_relu2_norm_h8192_i4096_e32_top8`](moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/README.md): routed
   MXFP8 x MXFP4 gate-only ReLU² experts, 32 local experts, top 8, H 8192 I 4096, with each expert's output
-  RMSNorm and the route weights in the combine; and a TP rank's GEMM1 over 512 / 1024 columns of 256 experts.
+  RMSNorm and the route weights in the combine; and a TP rank's GEMM1 and GEMM2 over its slice of 256 experts.
 - [`moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/README.md):
   one-launch expert-parallel MoE on eight ranks: dispatch, experts, combine.
 - [`moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8`](moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8/README.md):
@@ -153,7 +153,7 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   (`mxfp4_moe`, `prepare_mxfp4_moe_weights`).
 - [`moe/relu2_norm_experts_common`](moe/relu2_norm_experts_common/README.md): gate-only ReLU² MXFP4 routed-expert
   entries with per-expert output RMSNorm (`relu2_norm_experts`, `prepare_relu2_norm_expert_weights`) and a TP rank's
-  GEMM1 (`relu2_gemm1_mxfp8`).
+  GEMM1 and GEMM2 (`relu2_gemm1_mxfp8`, `relu2_gemm2_mxfp8`).
 
 ## Attention
 

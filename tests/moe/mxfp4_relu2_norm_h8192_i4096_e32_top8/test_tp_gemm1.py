@@ -31,7 +31,7 @@ def _shuffled(w, s):
 
     u8 = torch.uint8
     return (shuffle_weight_a16w4(w, 16, False).view(u8).contiguous(),
-            shuffle_scale_a16w4(s.reshape(-1, H // 32), w.shape[0], False).view(u8).contiguous())
+            shuffle_scale_a16w4(s.reshape(-1, s.shape[-1]), w.shape[0], False).view(u8).contiguous())
 
 
 def _check_codes(got, want):
