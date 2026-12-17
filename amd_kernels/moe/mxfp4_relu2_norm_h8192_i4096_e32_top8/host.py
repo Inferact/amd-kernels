@@ -49,9 +49,9 @@ def config_for(n_tokens: int, w2_rows: bool = False):
     return next(cfg for bound, cfg in (DISPATCH_W2R if w2_rows else DISPATCH) if n_tokens <= bound)
 
 
-def _use_sorted_decode(n, ne, device):
+def _use_sorted_decode(n, ne, device, ring=False):
     # A tier that splits GEMM1 over K waves rounds differently before ReLU²: it keeps the fused launch.
-    if ne != E or n > PREFILL_ABOVE or config_for(n)[1] != 1:
+    if (ne != E and not ring) or n > PREFILL_ABOVE or config_for(n)[1] != 1:
         return False
     props = torch.cuda.get_device_properties(device)
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx950"
@@ -281,6 +281,17 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
     assert n <= MAX_TOKENS or not return_slots
+    ring_sorted = ring_tables is not None and n <= PREFILL_ABOVE and _use_sorted_decode(n, ne, x.device, ring=True)
+    if not return_slots and ring_sorted:
+        # the sort launch places the routes on the ring (every pair's local slot), the sorted GEMMs run every slot
+        xq, xs, quant = _activation(x, x_scales)
+        slots = torch.empty_like(topk_ids, dtype=torch.int32)
+        moe_sort(topk_ids, topk_weights, config_for(n)[0], *((x, xq, xs) if quant else ()), ne=ne,
+                 expert_offset=expert_offset, ring_tables=ring_tables, ring_layer=ring_layer, slots=slots)
+        if out is None:
+            out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
+        assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
+        return _experts_prefill(xq, xs, w, topk_weights, slots, norm_scale, eps, out, 0)
     if not return_slots and (n > PREFILL_ABOVE or _use_sorted_decode(n, ne, x.device)):
         if ring_tables is not None:
             w, norm_scale = w.first(RING_BLOCK), norm_scale[:RING_BLOCK]

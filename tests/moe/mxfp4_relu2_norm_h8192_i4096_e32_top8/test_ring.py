@@ -95,7 +95,7 @@ def ring_weights():
     return raw, ns
 
 
-@pytest.mark.parametrize("n", [7, 28, 112, 224, 300, 1024])
+@pytest.mark.parametrize("n", [7, 28, 112, 224, 300, 336, 448, 1024])
 @torch.inference_mode()
 def test_experts_on_the_ring_sum_like_expert_parallelism(ring_weights, n):
     """The 8 ranks' outputs on the ring (H=8) sum to the expert-parallel sum; each rank's output equals the experts
