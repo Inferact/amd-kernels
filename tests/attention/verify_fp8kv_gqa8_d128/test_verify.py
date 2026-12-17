@@ -163,3 +163,22 @@ def test_warmup_no_compile_after(monkeypatch):
             launch([pool, bt[:reqs], seq_lens[:reqs], q[: reqs * ql]], ql, out[: reqs * ql])
         torch.cuda.synchronize()
         assert len(compiled) == before, compiled[before:]
+
+
+@pytest.mark.parametrize("reqs", [4, 9, 16, 17])
+@torch.inference_mode()
+def test_ranges_stage_count_keeps_bits(reqs, monkeypatch):
+    """The LDS stage count of the equal-range kernel (3 up to 16 requests, 4 above) does not change a bit of the output."""
+    require_gfx950()
+    ql = 9
+    batch = make_batch(reqs, ql, 32, 0, 40000, torch.Generator().manual_seed(reqs))
+    out = torch.empty_like(batch[3])
+    launch(batch, ql, out)
+    torch.cuda.synchronize()
+    for stages in (2, 3, 4):
+        monkeypatch.setattr(host, "_get_kernel_ranges", functools.cache(
+            lambda ql_, bs, _st, stages=stages: host._kernel_ranges.compile_verify(ql_, bs, stages, True)))
+        other = torch.empty_like(out)
+        launch(batch, ql, other)
+        torch.cuda.synchronize()
+        assert same_bits(other, out), f"{reqs} requests: {stages} stages differ"
