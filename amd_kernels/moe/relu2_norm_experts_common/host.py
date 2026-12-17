@@ -3,8 +3,10 @@
 """Gate-only ReLU² MXFP4 routed experts with each expert's output RMSNorm before the top-k sum (Amazon Ergo): one
 rank's experts, routed by (hidden, per-rank intermediate, top_k) (``_ROUTES``); the fused expert-parallel MoE
 (dispatch, both GEMMs and the normalizing combine in one launch per rank), routed by (ranks, hidden, intermediate,
-top_k) (``_FUSED_EP``); and the GEMM1 and GEMM2 of a tensor-parallel rank's slice of every expert, routed by (hidden,
-columns, top_k) (``_TP_GEMM1``) and (intermediate, columns, top_k) (``_TP_GEMM2``)."""
+top_k) (``_FUSED_EP``); the GEMM1 and GEMM2 of a tensor-parallel rank's slice of every expert, routed by (hidden,
+columns, top_k) (``_TP_GEMM1``) and (intermediate, columns, top_k) (``_TP_GEMM2``); and a tensor-parallel group's whole
+routed experts (sort, both GEMMs and the combine, every exchange inside one launch), routed by (ranks, hidden,
+intermediate, top_k) (``_TP_FUSED``)."""
 
 import torch
 
@@ -30,6 +32,13 @@ _TP_GEMM2 = Routes(
     {(4096, c, 8): "amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8" for c in (1024, 2048)},
     ("inter", "columns", "top_k"),
 )
+_TP_FUSED = Routes(
+    "relu2_norm_tensor_parallel",
+    {(r, 8192, 4096, 8): "amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8" for r in (4, 8)},
+    ("ranks", "hidden", "inter", "top_k"),
+)
+# the rows measured faster than vLLM's TP chain, per group size (vllm-project/vllm#75153)
+_TP_FUSED_ROWS = {8: Rows((1, 56)), 4: Rows((21, 56))}
 # measured against the stage 1 vLLM serves (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_tp_gemm1.py)
 _TP_GEMM1_ROWS = Rows((1024, 16384))
 # measured against the stage 2 vLLM serves (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_tp_gemm2.py)
@@ -38,6 +47,7 @@ _OP = _ROUTES.op
 _EP_OP = _FUSED_EP.op
 _G1_OP = _TP_GEMM1.op
 _G2_OP = _TP_GEMM2.op
+_TPF_OP = _TP_FUSED.op
 _SCALE_DTYPES = (torch.uint8,) + ((torch.float8_e8m0fnu,) if hasattr(torch, "float8_e8m0fnu") else ())
 
 
@@ -164,6 +174,41 @@ def prepare_relu2_norm_expert_parallel(rank: int, world: int, group, device, *, 
     kw = dict(hidden=hidden, inter=inter, top_k=top_k, experts_per_rank=experts_per_rank, max_tokens=max_tokens)
     return prepare(relu2_norm_expert_parallel_blocker(rank, world, group, device, **kw),
                    lambda: relu2_norm_expert_parallel(rank, world, group, device, **kw))
+
+
+def relu2_norm_tensor_parallel_shapes() -> frozenset:
+    """(ranks, hidden, per-expert intermediate, top_k) keys."""
+    return _TP_FUSED.shapes()
+
+
+def relu2_norm_tensor_parallel_blocker(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
+                                       rows: int | None = None) -> str | None:  # fmt: skip
+    """None when the tensor-parallel fused launch serves this layer on one node (with ``rows``: a step of that many
+    rows, identical on every rank). A collective: decide it the same on every rank."""
+    key = (world, hidden, inter, top_k)
+    reason = _TP_FUSED.blocker(key)
+    if reason is not None or rows is None:
+        return reason
+    return _TP_FUSED_ROWS[world].blocker(_TPF_OP, rows)
+
+
+def relu2_norm_tensor_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int):
+    """One rank's tensor-parallel fused MoE (IPC pool, control words, scratch): a collective, created on every rank
+    before graph capture, one per process for every layer. ``tp(x_codes, x_scales, w1, w1_scale, w2, w2_scale,
+    topk_weights, topk_ids, norm_scale, eps, shared=None, shared_scale=None, out=None)`` runs a layer;
+    ``tp.warm_up(...)`` compiles every variant and checks the group (a collective); ``tp.poll_errors()`` reads the
+    group's sticky error without a host sync."""
+    key = (world, hidden, inter, top_k)
+    return _TP_FUSED.module(key, "tp").TensorParallelExperts(rank, world, group, device)
+
+
+def prepare_relu2_norm_tensor_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int,
+                                       top_k: int):  # fmt: skip
+    """``relu2_norm_tensor_parallel``'s object, or the reason the tensor-parallel fused launch does not serve this
+    layer."""
+    kw = dict(hidden=hidden, inter=inter, top_k=top_k)
+    return prepare(relu2_norm_tensor_parallel_blocker(rank, world, group, device, **kw),
+                   lambda: relu2_norm_tensor_parallel(rank, world, group, device, **kw))
 
 
 def relu2_gemm1_mxfp8_shapes() -> frozenset:

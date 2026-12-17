@@ -76,13 +76,15 @@ TP_BLOCKS = TP_ROWS // TP_BM
 TP_READY = 0  # [block][source]: the source's GEMM1 tiles of the block stored their columns
 TP_DONE = TP_READY + TP_BLOCKS * 32  # [source]: every GEMM2 block of the source stored its square sums
 TP_HASH = TP_DONE + 64  # [source]: the source's routing hash of the call (sort launch)
-TP_LAND = TP_HASH + 64  # [token][source part]: the source's columns of the token landed
-TP_CTL = (TP_LAND + TP_MAX_TOKENS * 32 + 4095) // 4096 * 4096
+TP_ERRW = TP_HASH + 64  # [source]: 1 once the source's sticky error is set (raised at the end of its call)
+TP_LANDW = TP_ERRW + 64  # [token][source part]: the source's columns of the token landed
+TP_CTL = (TP_LANDW + TP_MAX_TOKENS * 32 + 4095) // 4096 * 4096
 # This rank's own state (``LOC``, i32 device words): the call epoch (bumped by the call's last combine workgroup), the
-# sticky error (a wait passed its deadline or the ranks' routing hashes differ: later waits are skipped), and local
-# last-arriver counts that always complete within a call (their arrivals never wait)
-LOC_EP, LOC_ERR, LOC_RET, LOC_BRET = 0, 16, 32, 48
-LOC_G1C = 64  # [block] GEMM1 tiles done, 16 words apart
+# sticky error (a wait passed its deadline or the ranks' routing hashes differ: later waits are skipped), whether a
+# peer raised its error (``TP_ERRW``, read at the end of a call), and local last-arriver counts that always complete
+# within a call (their arrivals never wait)
+LOC_EP, LOC_ERR, LOC_RET, LOC_BRET, LOC_PEER = 0, 16, 32, 48, 64
+LOC_G1C = 80  # [block] GEMM1 tiles done, 16 words apart
 LOC_G2C = LOC_G1C + 16 * TP_BLOCKS  # [block] GEMM2 tiles done
 LOC_WORDS = LOC_G2C + 16 * TP_BLOCKS
 TP_DEADLINE = 200_000_000  # s_memrealtime ticks (100 MHz): 2 s
@@ -1479,7 +1481,7 @@ def _combine_tp_tile(*, peers, tn2, shared):
     ``H / tn2`` square-sum partials (rank-major, in order), ``bf16(y * rstd * scale)`` weighted and summed in slot order
     (``_combine_split_tile``'s math), rounded; with ``shared``, plus the shared expert's normed term ``bf16(s / rms *
     shared_scale)`` (rms from the ranks' partials at ``TP_SHSSQ``) and rounded again. The bf16 columns go to every
-    rank's landing rows (``TP_LAND``), then the epoch into every rank's ``TP_LAND`` word of (token, rank, part); once
+    rank's landing rows (``TP_LAND``), then the epoch into every rank's ``TP_LANDW`` word of (token, rank, part); once
     every rank's columns of the token landed, the workgroup copies its share of the whole row to ``OUT``. Ranks whose
     routing hash differs set the sticky error. The call's last workgroup bumps the epoch."""
     n2 = H // peers
@@ -1590,9 +1592,9 @@ def _combine_tp_tile(*, peers, tn2, shared):
                 buffer_ops.buffer_store(word, lr, off, cache_modifier=SYS)
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
-            _signal_words(ctls, wid, fx.Int64(TP_LAND) + fx.Int64(token) * 32 + fx.Int64(me * cs + part) * 4,
+            _signal_words(ctls, wid, fx.Int64(TP_LANDW) + fx.Int64(token) * 32 + fx.Int64(me * cs + part) * 4,
                           ep + 1)
-            _await_words(ctl + TP_LAND + fx.Int64(token) * 32, peers * cs, ep + 1, err, bail)
+            _await_words(ctl + TP_LANDW + fx.Int64(token) * 32, peers * cs, ep + 1, err, bail)
             own = buffer_ops.create_buffer_resource_from_addr(_raw(pool + TP_LAND), num_records_bytes=m * H * 2)
             outr = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=m * H * 2)
             c0 = (wid % cs) * (H // cs) + tx * rcols
@@ -1600,9 +1602,18 @@ def _combine_tp_tile(*, peers, tn2, shared):
                 row = buffer_ops.buffer_load(own, (token * H + c0 + j * 8) // 2, vec_width=4, dtype=fx.Int32)
                 buffer_ops.buffer_store(row, outr, (token * H + c0 + j * 8) // 2)
             fx.gpu.barrier()
-            # the call's last combine workgroup bumps the epoch (every workgroup of the call read it before)
+            # the call's last combine workgroup bumps the epoch (every workgroup of the call read it before), raises
+            # this rank's sticky error in every rank's control words and records whether a peer raised one
             if _last_arriver(loc + fx.Int64(4 * LOC_RET), m * cs) == 1:
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + fx.Int64(4 * LOC_EP), ep + 1)
+                if _load_sys(err) != 0:
+                    for j in range_constexpr(peers):
+                        _store_sys(ctls[j] + (TP_ERRW + fx.Int64(me) * 4), 1)
+                raised = fx.Int32(0)
+                for j in range_constexpr(peers):
+                    raised = raised | _load_sys(ctl + (TP_ERRW + 4 * j))
+                if raised != 0:
+                    _atomic_agent(llvm.AtomicBinOp.xchg, loc + fx.Int64(4 * LOC_PEER), 1)
 
     return tile, (TOPK + 1) * 4, cs
 

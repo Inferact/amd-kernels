@@ -25,8 +25,7 @@ Contract: `reference.py`. EP: local `topk_ids` (outside [0, E) contributes zero)
   sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
 - `relu2_gemm1_mxfp8` / `relu2_gemm2_mxfp8` (`host.TP_GEMM*_CONFIG`): a TP rank's GEMM1 into route-major MXFP8 rows;
   its GEMM2 from those rows or an all-gather's `[tp, routes, 4096 / tp]` K blocks (`kernel._gemm2_tile`'s `gather`).
-- `tp.TensorParallelExperts`: a TP group's 1-64-token steps (plus the shared expert's normed rows) in a sort launch and
-  one cross-rank launch (`kernel.compile_tp_fused`), every rank ending with whole rows; `poll_errors` never syncs.
+- `relu2_norm_tensor_parallel` (`tp.TensorParallelExperts`): a TP4 / TP8 group's 1-64-token steps in two launches.
 
 ## Performance
 
@@ -48,8 +47,8 @@ One MI355X, one TP8 + EP8 rank (32 of 256 experts local), bf16 tokens, graph rep
 Limits: up to T 448 the HBM weight stream; T 72 uniform reads 29.4 experts (1.05 GB) at 5.95 TB/s, 86% of the 6.9 TB/s
 pure-read ceiling. From T 8192 the prefill GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57%, held by the vector memory path
 (weights straight to VGPRs plus the activation DMA). The TP GEMM2 reaches 1.8-2.1 PFLOP/s from T 8192, within 1.5% on an
-all-gather's uncached K blocks of its time on rows; its XCD-contiguous tile order is worth 1.6x at 1024 columns and T
-8192. TP8 at T 28: 132 us per layer fused, 174 as GEMM1, all-gather, GEMM2 and combine launches.
+all-gather's uncached K blocks; its XCD-contiguous tile order is worth 1.6x at 1024 columns, T 8192. The TP8 sort +
+fused launches, uniform routes: 138.7 us per layer at T 28.
 
 ## Tests
 
@@ -57,4 +56,5 @@ all-gather's uncached K blocks of its time on rows; its XCD-contiguous tile orde
 python3 -m pytest tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8 -q
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_experts.py   # sweep_dispatch.py: the tile table
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py   # sweep_prefill.py: PREFILL_CONFIG
+torchrun --nproc-per-node 8 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_tp_fused.py
 ```
