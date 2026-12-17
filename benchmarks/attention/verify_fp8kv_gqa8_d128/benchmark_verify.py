@@ -6,7 +6,8 @@ with fp8 K / V descales), CUDA-graph replay, us per call.
 KV cold: a 6 GiB e4m3 pool in vLLM's layout (128-token pages viewed as 32-token kernel blocks, 128 K then 128 V bytes
 per token), random pages, and enough distinct batches per graph (each its own pages, queries and outputs) to stream
 >= 1.5 GiB per replay, past the 256 MB Infinity Cache. Contexts: ``u128k`` / ``u32k`` / ``u300k`` every request,
-``ragged`` uniform in 30K..300K (seeded)."""
+``ragged`` uniform in 30K..300K (seeded). ``--isolated``: a 1 GiB read before every call, as when the call sits between
+other kernels in a step; the read's own time is subtracted."""
 
 import argparse
 import math
@@ -59,7 +60,9 @@ def make_batch(kv, ctxs, ql, seed):
     )
 
 
-def graph_us(fns, iters):
+def graph_us(fns, iters, flush=None):
+    if flush is not None:
+        fns = [(lambda f=f: (flush(), f())) for f in fns]
     for f in fns:
         f()
     torch.cuda.synchronize()
@@ -94,6 +97,7 @@ def main():
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--no-baseline", action="store_true")
     ap.add_argument("--page", type=int, default=PAGE, help="vLLM page size (multiple of 32), as 32-token blocks")
+    ap.add_argument("--isolated", action="store_true", help="a 1 GiB read before every call (its time subtracted)")
     a = ap.parse_args()
     globals()["PAGE"] = a.page
     kv = pool(6.0)
@@ -102,6 +106,14 @@ def main():
     ks = torch.tensor(1.0, device="cuda")
     vs = torch.tensor(1.0, device="cuda")
     scale = D**-0.5
+    flush = read_us = None
+    if a.isolated:
+        buf, sink = torch.empty(1 << 28, device="cuda"), torch.empty(1, device="cuda")
+
+        def flush():
+            torch.sum(buf.view(1, -1), dim=1, out=sink)
+
+        read_us = graph_us([lambda: None] * 8, a.iters, flush)
     print("case    ql reqs rows  KV MB  baseline_us  new_us  speedup  new_TB/s")
     for kind in a.kinds.split(","):
         for ql in map(int, a.qls.split(",")):
@@ -112,8 +124,8 @@ def main():
                 bs = [make_batch(kv, ctxs, ql, 17 * i + n) for i in range(copies)]
                 new = graph_us(
                     [lambda b=b: verify_fp8kv(b["q"], kv, b["bt"], b["seq"], ql, scale, ks, vs, b["out"]) for b in bs],
-                    a.iters,
-                )
+                    a.iters, flush,
+                ) - (read_us or 0.0)
                 base = float("nan")
                 if not a.no_baseline:
                     from aiter.ops.triton.attention.unified_attention import unified_attention
@@ -125,7 +137,7 @@ def main():
                             alibi_slopes=None, window_size=(-1, -1), block_table=b["bt"], softcap=0.0, q_descale=None,
                             k_descale=ks.expand((n, 1)), v_descale=vs.expand((n, 1)), sinks=None)
 
-                    base = graph_us([lambda b=b: ua(b) for b in bs], a.iters)
+                    base = graph_us([lambda b=b: ua(b) for b in bs], a.iters, flush) - (read_us or 0.0)
                 print(f"{kind:7s} {ql:2d} {n:4d} {n * ql:4d} {mb:7.1f} {base:11.2f} {new:7.2f} {base / new:8.2f} "
                       f"{mb / new:8.2f}", flush=True)
 

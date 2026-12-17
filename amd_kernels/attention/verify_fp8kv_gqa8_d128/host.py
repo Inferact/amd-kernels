@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Compile cache + launch of the verify attention (partials + combine): up to ``ONE_REQ_MAX_REQS`` requests the
-one-request-per-workgroup kernel (``kernel.py``), above that the equal-range kernel (``kernel_ranges.py``)."""
+"""Compile cache + launch of the verify attention (partials + combine): up to one request per ``ONE_REQ_MIN_CUS`` CUs
+the one-request-per-workgroup kernel (``kernel.py``), above that the equal-range kernel (``kernel_ranges.py``)."""
 
 import functools
 
@@ -14,9 +14,8 @@ from . import combine_ranges as _combine_ranges
 from . import kernel as _kernel
 from . import kernel_ranges as _kernel_ranges
 
-# The one-request kernel is faster up to 3 requests at every context mix and page size measured; from 4 it is not
-# (benchmark_verify.py --page 32 / 64 / 128).
-ONE_REQ_MAX_REQS = 3
+# Isolated calls: one-request kernel faster to 24 requests on 256 CUs, slower at 31; served gains measured to 16.
+ONE_REQ_MIN_CUS = 16
 
 
 def _run_compiled(exe, *args):
@@ -96,7 +95,7 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
     num_kv_heads, block_size = kv_cache.shape[1], kv_cache.shape[2]
     assert kv_cache.shape[3] == 2 * _kernel.D and kv_cache.stride(2) == 2 * _kernel.D and kv_cache.stride(3) == 1
     G = grid or grid_size(num_reqs, _cu_count(q.device))
-    if num_reqs > ONE_REQ_MAX_REQS:
+    if num_reqs * ONE_REQ_MIN_CUS > _cu_count(q.device):
         _verify_ranges(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_scale, output, G)
         return
     assert G >= num_reqs

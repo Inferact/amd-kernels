@@ -25,7 +25,7 @@ SM_SCALE = D**-0.5
 
 # (id, requests, query positions, page, padding requests, context upper bound, grid (None: the host's))
 CASES = [
-    (f"q{ql}_r{r}", r, ql, 32, 0, 9000, None) for ql in (7, 9) for r in (1, 2, 5, 8, 17, 32)
+    (f"q{ql}_r{r}", r, ql, 32, 0, 9000, None) for ql in (7, 9) for r in (1, 2, 5, 8, 16, 17, 32)
 ] + [
     ("q7_r3_pad2", 3, 7, 32, 2, 9000, None),
     ("q9_r6_pad3", 6, 9, 32, 3, 9000, None),
@@ -87,6 +87,20 @@ def same_bits(a, b):
 @torch.inference_mode()
 def test_verify(name, reqs, ql, page, pad, ctx_hi, grid):
     require_gfx950()
+    check_case(name, reqs, ql, page, pad, ctx_hi, grid)
+
+
+@pytest.mark.parametrize("reqs,ql", [(4, 7), (8, 9), (16, 7), (8, 1), (8, 4)])
+@torch.inference_mode()
+def test_equal_range_kernel_small_batches(reqs, ql, monkeypatch):
+    """The equal-range kernel and its small-batch combine at request counts the one-request kernel serves on this
+    GPU (GPUs with fewer CUs per request run them)."""
+    require_gfx950()
+    monkeypatch.setattr(host, "ONE_REQ_MIN_CUS", 1 << 20)
+    check_case(f"ranges_q{ql}_r{reqs}", reqs, ql, 32, 1, 9000, None)
+
+
+def check_case(name, reqs, ql, page, pad, ctx_hi, grid):
     gen = torch.Generator().manual_seed(reqs * 31 + ql)
     batch = make_batch(reqs, ql, page, pad, ctx_hi, gen)
     pool, bt, seq_lens, q = batch
@@ -137,12 +151,18 @@ def test_padding_request_inside_batch():
     assert torch.isnan(out[ql:2 * ql].float()).all(), "padding rows must stay untouched"
 
 
-@pytest.mark.parametrize("reqs,ql", [(2, 7), (8, 9), (40, 7)], ids=["one_request_r2", "ranges_r8", "ranges_r40"])
+@pytest.mark.parametrize(
+    "reqs,ql,ranges",
+    [(2, 7, False), (8, 9, False), (8, 9, True), (40, 7, False)],
+    ids=["one_request_r2", "one_request_r8", "ranges_r8_forced", "ranges_r40"],
+)
 @torch.inference_mode()
-def test_strided_q(reqs, ql):
+def test_strided_q(reqs, ql, ranges, monkeypatch):
     """q as a view into a fused qkv output (row stride 1280 = q 1024 + k 128 + v 128): the same bits as contiguous q,
     on both kernels."""
     require_gfx950()
+    if ranges:
+        monkeypatch.setattr(host, "ONE_REQ_MIN_CUS", 1 << 20)
     pool, bt, seq_lens, q = make_batch(reqs, ql, 32, 1, 9000, torch.Generator().manual_seed(11 + reqs))
     rows = q.shape[0]
     qkv = torch.randn((rows, HG * D + 2 * D), device=q.device).bfloat16()
@@ -179,8 +199,8 @@ def test_q_layouts_refused():
 
 @torch.inference_mode()
 def test_warmup_no_compile_after(monkeypatch):
-    """A served query length compiles the one-request kernel and its combine (1-3 requests) and the equal-range kernel
-    with one combine per tier (4-16, 17-64): after one call per tier, no request count compiles."""
+    """A served query length compiles the one-request kernel and its combine and the equal-range kernel with one
+    combine per tier (up to 16 requests, 17-64): after calls at 1, 16 and 64 requests, no request count compiles."""
     require_gfx950()
     compiled = []
     real = flyc.compile
@@ -195,7 +215,7 @@ def test_warmup_no_compile_after(monkeypatch):
         full = make_batch(64, ql, 32, 0, 500, gen)
         pool, bt, seq_lens, q = full
         out = torch.empty_like(q)
-        for reqs in (1, 5, 17):
+        for reqs in (1, 16, 64):
             launch([pool, bt[:reqs], seq_lens[:reqs], q[: reqs * ql]], ql, out[: reqs * ql])
         torch.cuda.synchronize()
         before = len(compiled)
