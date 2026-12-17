@@ -14,7 +14,8 @@ slot over its row (`bf16(y * rsqrt(mean(y^2) + eps) * scale)`), weights it and s
   (`reference.ring_slots`) global ids and copies of the previous rank's experts, which the sort launch places min-max
   per step up to `host.PREFILL_ABOVE` tokens.
 - Tensor-parallel rank, a slice of all 256 experts (`topk_ids` in [0, 256)): GEMM1 over its 512 / 1024 intermediate
-  columns; GEMM2 over its 1024 / 2048 hidden rows from the whole gathered intermediate, unnormalized.
+  columns; GEMM2 over its 1024 / 2048 hidden rows from the whole gathered intermediate, unnormalized; or the group's
+  whole chain.
 
 ## Entry points
 
@@ -26,6 +27,8 @@ slot over its row (`bf16(y * rsqrt(mean(y^2) + eps) * scale)`), weights it and s
   GEMMs into sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
 - `relu2_gemm1_mxfp8` / `relu2_gemm2_mxfp8` (`host.TP_GEMM*_CONFIG`): a TP rank's GEMM1 into route-major MXFP8 rows;
   its GEMM2 from those rows or an all-gather's `[tp, routes, 4096 / tp]` K blocks (`kernel._gemm2_tile`'s `gather`).
+- `tp.TensorParallelExperts`: a TP group's 1-64-token steps (plus the shared expert's normed rows) in a sort launch and
+  one cross-rank launch (`kernel.compile_tp_fused`), every rank ending with whole rows; `poll_errors` never syncs.
 
 ## Performance
 
@@ -47,7 +50,7 @@ past the MALL), median us per call; skewed: odds ~ 1 / (rank + 1). T 162-256: 64
 Limits: up to T 448 the HBM weight stream (T 72 uniform: 28 experts, 1.0 GB, at 88% of the 6.9 TB/s read ceiling). From
 T 8192 the prefill GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57%, held by the vector memory path (weights straight to
 VGPRs plus the activation DMA); the TP GEMM2 at 1.8-2.2 PFLOP/s, at most 2.5% slower on an all-gather's uncached K
-blocks.
+blocks. TP8 at T 28: 132 us per layer fused, 174 as GEMM1, all-gather, GEMM2 and combine launches.
 
 ## Tests
 
