@@ -140,6 +140,8 @@ def test_uncovered_keys_decline_with_a_reason():
         attention.swa_decode_bf16kv_blocker(meta(16, 8, 64), meta(4, 1, 32, 128), None, None, None, 2, 1.0, 128, True),
         moe.expert_routing_blocker(meta(4, 7168), meta(256, 7168), meta(256, dtype=torch.float32), 8),
         sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None, meta(4, 7, dtype=torch.int64)),
+        moe.relu2_gemm1_mxfp8_blocker(meta(4, 8192, dtype=F8), meta(4, 256, dtype=U8), meta(256, 768, 4096, dtype=U8),
+                                      meta(256 * 768 * 256, dtype=U8), meta(4, 8, dtype=torch.int32)),
     ]
     for i, reason in enumerate(cases):
         assert isinstance(reason, str) and reason, i
@@ -162,6 +164,11 @@ def test_limits_decline(stub):
     assert ep(6, 48, 1024) is None
     assert ep(3, 16, 1024) is None
     assert postmix(192, 2304, routed=True) is None
+    for rows, served in ((1023, False), (1024, True), (16384, True), (16385, False)):
+        reason = moe.relu2_gemm1_mxfp8_blocker(meta(rows, 8192, dtype=F8), meta(rows, 256, dtype=U8),
+                                               meta(256, 512, 4096, dtype=U8), meta(256 * 512 * 256, dtype=U8),
+                                               meta(rows, 8, dtype=torch.int32))
+        assert (reason is None) == served, (rows, reason)
 
 
 def test_entries_route_to_the_shape_package(stub):
@@ -200,6 +207,7 @@ def test_entries_route_to_the_shape_package(stub):
     moe.expert_routing(meta(16, 8192), meta(256, 8192), meta(256, dtype=f32), 8)
     attention.verify_fp8kv(meta(16, 8, 128), meta(4, 1, 32, 256, dtype=F8), *range(7))
     attention.swa_decode_bf16kv(meta(16, 8, 128), meta(4, 1, 32, 256), *range(7))
+    moe.relu2_gemm1_mxfp8(meta(16, 8192, dtype=F8), 1, meta(256, 512, 4096, dtype=U8), 2, meta(16, 8, dtype=torch.int32))
     called = [name for name, _, _ in stub.calls]
     assert called == [
         "sparse_mla_decode", "rope_fp8_kv_insert", "compressor_insert", "indexer_topk", "q_rope_mxfp4_quant",
@@ -208,6 +216,7 @@ def test_entries_route_to_the_shape_package(stub):
         "gated_post", "postmix_gemm", "postmix_gemm", "grouped_gemm_mxfp8", "bf16_gemm_n129280_k5120", "gemm",
         "qkv_norm_rope_insert", "bf16_gemm_n32768_k8192", "markov_chain", "markov_chain", "fp8kv_prefill",
         "fp8kv_prefill", "router_sigmoid_bias_top8_e256_h8192", "verify_fp8kv", "swa_decode_bf16kv",
+        "relu2_gemm1_mxfp8",
     ]  # fmt: skip
     # the routed add goes in the package's argument order (residual, routed, post_mix, comb_mix)
     assert stub.calls[17][1][4:8] == (3, 6, 4, 5)

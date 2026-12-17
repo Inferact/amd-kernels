@@ -13,9 +13,8 @@ its row with its expert's scale (`bf16(y * rsqrt(mean(y^2) + eps) * scale)`), we
 slot order (fp32, one rounding). No output atomics: runs are bitwise repeatable, graph replay equals eager. Contract:
 `reference.py` (cosine >= 0.99999).
 
-In: the router's `topk_ids` as local ids (an id outside [0, E), such as -1 or another rank's expert, contributes
-zero), FP32 `topk_weights`, FP32 `norm_scale [E, 8192]`. Out: bf16 `[n, 8192]`, or with `return_slots` the
-unnormalized slots.
+In: the router's `topk_ids` as local ids (an id outside [0, E), such as -1 or another rank's expert, contributes zero),
+FP32 `topk_weights`, FP32 `norm_scale [E, 8192]`. Out: bf16 `[n, 8192]`, or with `return_slots` the unnormalized slots.
 
 ## Entry points
 
@@ -27,6 +26,7 @@ unnormalized slots.
   launch; the token count -> tile table. One call at a time per device (`host.ready_counters`).
 - `prefill` / `host.PREFILL_CONFIG`: routing sort over many workgroups with the bf16 -> MXFP8 quant, GEMM1 + GEMM2
   into sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
+- `relu2_gemm1_mxfp8` / `host.TP_GEMM1_CONFIG`: a TP rank's GEMM1 over 512 / 1024 columns of every expert, route-major.
 
 ## Performance
 
@@ -43,6 +43,7 @@ over the 256 experts.
 |---|---|---|---|---|---|---|---|
 | uniform | 229.9 | 233.1 | 284.0 | 377.3 | 635.7 | 1164.2 | 2256.9 |
 | skewed | 238.4 | 228.8 | 273.5 | 373.2 | 654.5 | 755.6 | 1998.1 |
+| TP GEMM1, uniform, 512 / 1024 cols | - | 111 / 195 | 142 / 229 | 192 / 332 | 289 / 537 | 511 / 976 | - |
 
 Limits: up to T 448 the HBM weight stream (35.6 MB per expert); T 72 uniform reads 29.4 experts (1.05 GB) at
 5.95 TB/s, 86% of the 6.9 TB/s pure-read ceiling of this GPU; the rest is the GEMM1 -> GEMM2 hand-off and the combine
