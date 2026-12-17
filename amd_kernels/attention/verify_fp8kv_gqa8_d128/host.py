@@ -72,7 +72,7 @@ def _verify_ranges(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_
     _run_compiled(
         _get_kernel_ranges(ql, kv_cache.shape[2], 3 if num_reqs <= 16 else 4),  # 2-5% faster, same bits, up to 16 requests
         q.data_ptr(), kv_cache.data_ptr(), block_table.data_ptr(), seq_lens.data_ptr(), k_scale.data_ptr(),
-        part.data_ptr(), part.numel() * 4, num_reqs, G, num_heads, num_kv_heads, block_table.stride(0),
+        part.data_ptr(), part.numel() * 4, num_reqs, G, q.stride(0), num_kv_heads, block_table.stride(0),
         kv_cache.stride(0), kv_cache.stride(1), c, stream,
     )
     _run_compiled(
@@ -83,13 +83,16 @@ def _verify_ranges(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_
 
 
 def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_scale, output, grid=None):
-    """Request r's rows r ql .. r ql + ql are the last positions of its sequence; row p sees keys k <= p."""
+    """Request r's rows r ql .. r ql + ql are the last positions of its sequence; row p sees keys k <= p. q: heads
+    packed, rows 16-byte aligned and not overlapping (e.g. a view into a fused qkv output)."""
     rows, num_heads, head_dim = q.shape
     num_reqs = seq_lens.shape[0]
     if num_reqs == 0:
         return
     assert num_reqs <= MAX_REQS and rows == num_reqs * ql
-    assert q.is_contiguous() and output.is_contiguous()
+    assert q.stride(2) == 1 and q.stride(1) == head_dim and q.stride(0) >= num_heads * head_dim
+    assert q.stride(0) % 8 == 0 and q.data_ptr() % 16 == 0 and rows * q.stride(0) < 1 << 31
+    assert output.is_contiguous()
     num_kv_heads, block_size = kv_cache.shape[1], kv_cache.shape[2]
     assert kv_cache.shape[3] == 2 * _kernel.D and kv_cache.stride(2) == 2 * _kernel.D and kv_cache.stride(3) == 1
     G = grid or grid_size(num_reqs, _cu_count(q.device))
@@ -104,7 +107,7 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
     _run_compiled(
         _get_kernel(ql, block_size),
         q.data_ptr(), kv_cache.data_ptr(), block_table.data_ptr(), seq_lens.data_ptr(), k_scale.data_ptr(),
-        part.data_ptr(), part.numel() * 4, num_reqs, G, num_heads, num_kv_heads, block_table.stride(0),
+        part.data_ptr(), part.numel() * 4, num_reqs, G, q.stride(0), num_kv_heads, block_table.stride(0),
         kv_cache.stride(0), kv_cache.stride(1), c, stream,
     )
     _run_compiled(

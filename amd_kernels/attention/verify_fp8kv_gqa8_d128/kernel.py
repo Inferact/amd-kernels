@@ -243,7 +243,7 @@ def compile_verify(ql: int, block_size: int):
         i32_g: fx.Int32,  # workgroups
         i32_bt_s: fx.Int32,
         i32_page_b: fx.Int32,
-        i32_H: fx.Int32,
+        i32_q_s: fx.Int32,  # q row stride (elements)
         i32_hkv: fx.Int32,
         i32_head_b: fx.Int32,
         f32_c: fx.Float32,  # sm_scale * log2(e)
@@ -274,7 +274,7 @@ def compile_verify(ql: int, block_size: int):
         req = fx.Int32(fx.rocdl.readfirstlane(T.i32, _popcount_ballot((lane < i32_reqs) & (st_lane + w_lane <= wg))))
 
         qr = buffer_ops.create_buffer_resource_from_addr(
-            arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * fx.Int64(i32_H) * (D * 2)
+            arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * fx.Int64(i32_q_s) * 2
         )
         pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
         btr = buffer_ops.create_buffer_resource_from_addr(arg_bt, num_records_bytes=fx.Int64(0x7FFFFFF0))
@@ -510,7 +510,7 @@ def compile_verify(ql: int, block_size: int):
                     if fx.const_expr(QITEMS % (64 * NW) == 0) or item < QITEMS:
                         r_q = item // (D * 2 // 16)
                         piece = item % (D * 2 // 16)
-                        src = ((req * QL + r_q // HG) * i32_H + kvh * HG + r_q % HG) * D + piece * 8
+                        src = (req * QL + r_q // HG) * i32_q_s + (kvh * HG + r_q % HG) * D + piece * 8
                         raw4 = buffer_ops.buffer_load(qr, src // 2, vec_width=4, dtype=fx.Int32)
                         fx.ptr_store(Vec(raw4), vptr + fx.Int64(Q0 + r_q * QROW_B + piece * 16))
                 fx.gpu.barrier()
@@ -591,7 +591,7 @@ def compile_verify(ql: int, block_size: int):
         i64_part_bytes: fx.Int64,
         i32_reqs: fx.Int32,
         i32_g: fx.Int32,
-        i32_H: fx.Int32,
+        i32_q_s: fx.Int32,
         i32_hkv: fx.Int32,
         i32_bt_s: fx.Int32,
         i32_page_b: fx.Int32,
@@ -600,7 +600,7 @@ def compile_verify(ql: int, block_size: int):
         stream: fx.Stream,
     ):
         kernel(
-            i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_H, i32_hkv, i32_head_b, f32_c, arg_seq, arg_bt, arg_q,
+            i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_q_s, i32_hkv, i32_head_b, f32_c, arg_seq, arg_bt, arg_q,
             arg_cache, arg_ks, arg_part, i64_part_bytes,
         ).launch(grid=(i32_g, i32_hkv, 1), block=(64 * NW, 1, 1), stream=stream)
 

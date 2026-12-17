@@ -50,8 +50,11 @@ def verify_fp8kv_blocker(q, kv_cache, block_table, seq_lens, query_len, sm_scale
         return reason
     pkg = _ROUTES.package(key)
     d = key[0]
-    if q.dtype != torch.bfloat16 or not q.is_contiguous():
-        return f"{_OP}: q {tuple(q.shape)} {q.dtype} (contiguous bf16)"
+    rows, heads = q.shape[0], q.shape[1]
+    if (q.dtype != torch.bfloat16 or q.stride(2) != 1 or q.stride(1) != d or q.stride(0) < heads * d
+            or q.stride(0) % 8 or q.data_ptr() % 16 or rows * q.stride(0) >= 1 << 31):
+        return (f"{_OP}: q {tuple(q.shape)} {q.dtype} stride {q.stride()} (bf16, heads packed, non-overlapping 16-byte "
+                f"aligned rows)")
     c = kv_cache
     if c.dtype not in _FP8 or c.stride(3) != 1 or c.stride(2) != 2 * d or c.shape[2] % pkg.CH:
         return (f"{_OP}: KV cache {tuple(c.shape)} {c.dtype} stride {c.stride()} (e4m3 [pages, KV heads, page, "
@@ -67,5 +70,5 @@ def verify_fp8kv_blocker(q, kv_cache, block_table, seq_lens, query_len, sm_scale
     if not (k_scale is not None and v_scale is not None and k_scale.dtype == v_scale.dtype == torch.float32):
         return f"{_OP}: the e4m3 cache needs fp32 k / v scales"
     if output.dtype != torch.bfloat16 or not output.is_contiguous() or output.shape != q.shape:
-        return f"{_OP}: output {tuple(output.shape)} {output.dtype} (contiguous bf16 like q)"
+        return f"{_OP}: output {tuple(output.shape)} {output.dtype} (contiguous bf16, q's shape)"
     return None

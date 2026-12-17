@@ -4,10 +4,11 @@
 
 The verify attention of Ergo's 16 global (NoPE, full causal) layers at TP8: 8 query heads and 1 KV head per GPU,
 `ql` = k + 1 query positions per request (7 or 9; 1..10 compile), causal inside the block, contexts up to 300K+, 1..64
-requests. `q [reqs * ql, 8 Hkv, 128]` bf16; cache `[pages, Hkv, page, 256]` e4m3 (128 K then 128 V bytes per token,
-page a multiple of 32, viewed as 32-token kernel blocks), int32 block table and seq lens, fp32 per-tensor
-K / V scales. Requests with `seq_len < ql` (graph padding) write nothing. Contract: `reference.py` (exact K / V widened
-to bf16, bf16 Q and P, fp32 softmax and sums, bf16 output; cosine >= 0.99998, rel L2 <= 4e-3 vs fp64; deterministic).
+requests. `q [reqs * ql, 8 Hkv, 128]` bf16, heads packed, rows 16-byte aligned and not overlapping (e.g. a view
+into a fused qkv output); cache `[pages, Hkv, page, 256]` e4m3 (128 K then 128 V bytes per token, page a multiple of
+32, viewed as 32-token kernel blocks), int32 block table and seq lens, fp32 per-tensor K / V scales. Requests with
+`seq_len < ql` (graph padding) write nothing. Contract: `reference.py` (exact K / V widened to bf16, bf16 Q and P, fp32
+softmax and sums, bf16 output; cosine >= 0.99998, rel L2 <= 4e-3 vs fp64; deterministic).
 
 Two launches. Up to 3 requests `kernel.py`: one request per workgroup, one workgroup per CU, the CUs shared out in
 proportion to the requests' KV; 4 waves split a workgroup's range and merge through LDS into one fp16 partial per

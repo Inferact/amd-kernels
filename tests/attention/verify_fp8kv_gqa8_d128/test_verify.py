@@ -137,6 +137,46 @@ def test_padding_request_inside_batch():
     assert torch.isnan(out[ql:2 * ql].float()).all(), "padding rows must stay untouched"
 
 
+@pytest.mark.parametrize("reqs,ql", [(2, 7), (8, 9), (40, 7)], ids=["one_request_r2", "ranges_r8", "ranges_r40"])
+@torch.inference_mode()
+def test_strided_q(reqs, ql):
+    """q as a view into a fused qkv output (row stride 1280 = q 1024 + k 128 + v 128): the same bits as contiguous q,
+    on both kernels."""
+    require_gfx950()
+    pool, bt, seq_lens, q = make_batch(reqs, ql, 32, 1, 9000, torch.Generator().manual_seed(11 + reqs))
+    rows = q.shape[0]
+    qkv = torch.randn((rows, HG * D + 2 * D), device=q.device).bfloat16()
+    qkv[:, : HG * D] = q.view(rows, HG * D)
+    qs = qkv[:, : HG * D].view(rows, HG, D)
+    assert not qs.is_contiguous() and torch.equal(qs, q)
+    ks, vs = scales()
+    assert verify_fp8kv_blocker(qs, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, torch.empty_like(q)) is None
+    ref, out = torch.full_like(q, float("nan")), torch.full_like(q, float("nan"))
+    verify_fp8kv(q, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, ref)
+    verify_fp8kv(qs, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, out)
+    torch.cuda.synchronize()
+    assert not torch.isnan(ref[: reqs * ql].float()).any(), "the contiguous call wrote nothing"
+    assert same_bits(out, ref), "strided q changed the output"
+
+
+@torch.inference_mode()
+def test_q_layouts_refused():
+    """Rows that overlap (a row stride below the packed row, or 0 from expand) or are not 16-byte aligned are refused."""
+    require_gfx950()
+    pool, bt, seq_lens, q = make_batch(2, 7, 32, 0, 9000, torch.Generator().manual_seed(3))
+    rows = q.shape[0]
+    ks, vs = scales()
+    flat = torch.zeros(rows * (HG * D + 4) + HG * D, device=q.device, dtype=torch.bfloat16)
+    for bad in (
+        q[:1].expand(rows, HG, D),
+        flat.as_strided((rows, HG, D), (512, D, 1)),
+        flat.as_strided((rows, HG, D), (HG * D + 4, D, 1)),
+        flat.as_strided((rows, HG, D), (HG * D, D, 1), 4),
+    ):
+        assert verify_fp8kv_blocker(bad, pool, bt, seq_lens, 7, SM_SCALE, ks, vs, torch.empty_like(q)) is not None, \
+            bad.stride()
+
+
 @torch.inference_mode()
 def test_warmup_no_compile_after(monkeypatch):
     """A served query length compiles the one-request kernel and its combine (1-3 requests) and the equal-range kernel
