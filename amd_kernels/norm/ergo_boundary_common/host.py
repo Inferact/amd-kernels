@@ -17,10 +17,10 @@ _COMM = Routes("ergo_boundary_comm", _ROUTES.hosts, _NAMES)
 _OP = _ROUTES.op
 # (world, with the shared expert's partial): measured on MI355X against vLLM's custom all-reduce of each partial (RCCL
 # from 64 MiB a partial) and the Triton boundary, op against op (the package README, which also gives the narrower
-# in-model spans)
+# in-model spans); up to the kernel's 32768 rows (prefill chunks of a 32768-token step)
 _ROWS = {
-    (8, True): Rows((1, 16384)),
-    (8, False): Rows((4, 144), (2048, 16384)),
+    (8, True): Rows((1, 32768)),
+    (8, False): Rows((4, 144), (2048, 32768)),
     (4, True): Rows((7, 288)),
     (4, False): Rows((7, 72)),
 }

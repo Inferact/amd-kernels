@@ -8,9 +8,9 @@ H = 8192
 WORLD = 8
 EPS = 1e-12
 # decode / verify steps (7 or 9 rows a sequence, CUDA graph sizes up to 512) and prefill chunks; 300 and 4100 rows
-# give workgroups unequal row counts
+# give workgroups unequal row counts; 32768 is the kernel's limit (MAX_ROWS)
 SERVED_ROWS = (1, 7, 14, 28, 56, 63, 64, 72, 112, 144, 224, 256, 288, 300, 512, 1024)
-PREFILL_ROWS = (2048, 4100)
+PREFILL_ROWS = (2048, 4100, 32768)
 
 
 def rand(shape, seed, dev, scale=1.0, dtype=torch.bfloat16):
