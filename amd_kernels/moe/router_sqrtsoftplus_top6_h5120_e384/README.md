@@ -16,7 +16,13 @@ checkpoint has neither). Given the same logits, the ids and weights equal that o
 above-switch logits; exp is the fast exp2, log and sqrt the accurate ones). The logits sum k-slices of the GEMM in a
 fixed order that depends on the row-count bucket, so their last fp32 bits (about 3e-7 relative to the largest logit)
 differ from the served GEMM's: a row's ids differ from the served pair's only where the 6th and 7th `score + bias`
-are within 1e-5. Graph-capture safe, no atomics, bitwise repeatable.
+are within 1e-5. Graph-capture safe, bitwise repeatable.
+
+Optional `eplb` (vLLM's EPLB tables: logical-to-physical map, replica counts, int32 per-slot load, record flag,
+unpadded token count): the top-k launch also maps each pick to its physical replica, choosing it by the token-index hash
+of vLLM's `eplb_map_and_record`, and counts it into the load with an atomic add while recording is on (rows below the
+unpadded count only). The ids are then physical slots, equal to vLLM's placement kernel on the logical ids bit for bit;
+the load counts are integer sums, so they do not depend on the atomics' order.
 
 ## Entry points
 
@@ -42,6 +48,9 @@ hipBLASLt above) + `topk_hash_softplus_sqrt`. Every launch starts with a cold L2
 | this entry (plain gate) | 6.37 | 7.01 | 8.34 | 7.96 | 9.29 | 10.14 | 10.73 | 14.00 | 16.47 | 19.60 | 22.45 | 28.97 | 28.91 |
 | this entry, `weight_shuffled` | 6.09 | 6.67 | 6.86 | 7.27 | 8.32 | 8.57 | 9.43 | 10.70 | 14.73 | 15.27 | 17.52 | 20.54 | 20.72 |
 
+With `eplb` (recording on, graph replay of 40 layers): +0.9 / +1.3 us per call at 132 / 198 rows over the plain
+router; vLLM's separate placement launch after it costs +3.4 / +3.6 us.
+
 Limit: two launches' latency (2 graph nodes x 1.59 us) + the cold read of W and x (3.1 / 4.7 us at 192 / 768 rows);
 achieved 9.43 / 17.5 us (55 / 51 %): the GEMM is operand-traffic bound through the CU L1s, the top-6 launch is 3.6 us.
 
@@ -54,4 +63,6 @@ python3 benchmarks/moe/router_sqrtsoftplus_top6_h5120_e384/sweep_tiles.py --rows
 ```
 
 One GPU: 20 row counts (1-2049) against the reference and the served op pair, ties, above-switch logits, padding, row
-strides, non-finite inputs, caller buffers, graph replay with poisoned outputs, determinism, no compile after warm-up.
+strides, non-finite inputs, caller buffers, graph replay with poisoned outputs, determinism, no compile after warm-up;
+EPLB placement against vLLM's mapping (ids and load, with and without recording and an unpadded count) and its graph
+replay.

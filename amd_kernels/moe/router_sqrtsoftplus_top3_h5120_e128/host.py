@@ -27,8 +27,8 @@ def shuffle_gate(weight: torch.Tensor) -> torch.Tensor:
 
 
 @functools.cache
-def _topk_exe(ksp: int, has_padding: bool):
-    return _kernel.compile_router_topk(ksp, has_padding)
+def _topk_exe(ksp: int, has_padding: bool, eplb: int = 0):
+    return _kernel.compile_router_topk(ksp, has_padding, eplb)
 
 
 def _run_compiled(exe, *args):
@@ -75,8 +75,20 @@ def _tile(m: int, shuffled: bool = False) -> tuple[int, int, int, int, int, int,
     return _LARGE
 
 
+def _check_eplb(eplb):
+    """``eplb`` = (logical_to_physical int64 [128, S], replica_count int64 [128], expert_load int32 [P], record bool
+    scalar, num_unpadded_tokens int32 scalar or None); returns the topk kernel's variant."""
+    mapping, replicas, load, record, unpadded = eplb
+    assert mapping.dtype == torch.int64 and mapping.ndim == 2 and mapping.shape[0] == E and mapping.stride(1) == 1
+    assert replicas.dtype == torch.int64 and replicas.shape == (E,) and replicas.is_contiguous()
+    assert load.dtype == torch.int32 and load.ndim == 1 and load.is_contiguous()
+    assert record.dtype == torch.bool and record.numel() == 1
+    assert unpadded is None or (unpadded.dtype == torch.int32 and unpadded.numel() == 1)
+    return 1 if unpadded is None else 2
+
+
 def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None, topk_weights=None, topk_ids=None,
-                 partials=None, weight_shuffled=False):
+                 partials=None, weight_shuffled=False, eplb=None):
     m = x.shape[0]
     assert x.dtype == torch.bfloat16 and x.ndim == 2 and x.shape[1] == H and x.stride(1) == 1
     assert weight.dtype == torch.bfloat16 and weight.shape == (E, H) and weight.is_contiguous()
@@ -95,11 +107,18 @@ def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None,
     assert partials.shape == (ksp, m, E) and partials.dtype == torch.float32 and partials.is_contiguous()
     if is_padding is not None:
         assert is_padding.dtype == torch.bool and is_padding.shape == (m,) and is_padding.is_contiguous()
+    variant = 0 if eplb is None else _check_eplb(eplb)
+    if variant:
+        mapping, replicas, load, record, unpadded = eplb
+        ep_args = (mapping.data_ptr(), replicas.data_ptr(), load.data_ptr(), record.data_ptr(),
+                   0 if unpadded is None else unpadded.data_ptr(), mapping.stride(0), load.numel())
+    else:
+        ep_args = (0, 0, 0, 0, 0, 0, 0)
     if m:
         stream = torch.cuda.current_stream()
         _run_compiled(_gemm_exe(*tile, weight_shuffled), x.data_ptr(), weight.data_ptr(), partials.data_ptr(), m, x.stride(0), stream)
         _run_compiled(
-            _topk_exe(ksp, is_padding is not None),
+            _topk_exe(ksp, is_padding is not None, variant),
             partials.data_ptr(),
             bias.data_ptr(),
             0 if is_padding is None else is_padding.data_ptr(),
@@ -107,24 +126,30 @@ def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None,
             topk_ids.data_ptr(),
             m,
             struct.unpack("<i", struct.pack("<f", routed_scaling_factor))[0],
+            *ep_args,
             stream,
         )
     return topk_weights, topk_ids
 
 
-def _mode(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None, weight_shuffled=False, **kw):
-    return (is_padding is not None, weight_shuffled)
+def _mode(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None, weight_shuffled=False, eplb=None, **kw):
+    return (is_padding is not None, weight_shuffled, 0 if eplb is None else _check_eplb(eplb))
 
 
 def _sizes(mode):
     return tuple(bound for bound, _ in _TILES) + (769,)
 
 
-def _inputs(mode, n, x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None, weight_shuffled=False, **kw):
+def _inputs(mode, n, x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None, weight_shuffled=False, eplb=None,
+            **kw):
     pad = None if is_padding is None else torch.zeros(n, dtype=torch.bool, device=x.device)
+    if eplb is not None:  # warm-up writes no load
+        mapping, replicas, load, record, unpadded = eplb
+        eplb = (mapping, replicas, torch.zeros_like(load), torch.zeros_like(record), unpadded)
     return (torch.zeros(n, H, dtype=torch.bfloat16, device=x.device), weight, bias, routed_scaling_factor), {
         "is_padding": pad,
         "weight_shuffled": weight_shuffled,
+        "eplb": eplb,
     }
 
 
@@ -134,7 +159,9 @@ router_topk.__doc__ = """Router of one MoE layer: ``logits = x @ weight.T`` (fp3
 scaled to sum ``routed_scaling_factor`` (``reference.py``). ``x`` bf16 [m, 5120] (unit column stride), ``weight`` bf16
 [128, 5120], ``bias`` fp32 [384]; ``is_padding`` bool [m]: those rows get id -1 and weight 0. Returns (topk_weights fp32
 [m, 3], topk_ids int32 [m, 3]) in descending ``score + bias`` order; outputs and the fp32 logits scratch may be the
-caller's buffers. CUDA-graph safe."""
+caller's buffers. ``eplb`` (optional, see ``_check_eplb``): the ids are EPLB physical slots, the replica picked by the
+token-index hash of vLLM's ``eplb_map_and_record``, and each pick is counted into ``expert_load`` while ``record`` is
+set (rows below ``num_unpadded_tokens`` only, when given). CUDA-graph safe."""
 
 
 def warmup_router_topk(device: torch.device | None = None) -> None:
@@ -143,6 +170,12 @@ def warmup_router_topk(device: torch.device | None = None) -> None:
     x = torch.zeros(16, H, dtype=torch.bfloat16, device=dev)
     w = torch.zeros(E, H, dtype=torch.bfloat16, device=dev)
     b = torch.zeros(E, dtype=torch.float32, device=dev)
+    mapping = torch.arange(E, dtype=torch.int64, device=dev)[:, None]
+    replicas = torch.ones(E, dtype=torch.int64, device=dev)
+    load = torch.zeros(E, dtype=torch.int32, device=dev)
+    record = torch.zeros((), dtype=torch.bool, device=dev)
+    unpadded = torch.zeros((), dtype=torch.int32, device=dev)
     for pad in (None, torch.zeros(16, dtype=torch.bool, device=dev)):
-        router_topk(x, w, b, is_padding=pad)
-        router_topk(x, shuffle_gate(w), b, is_padding=pad, weight_shuffled=True)
+        for eplb in (None, (mapping, replicas, load, record, None), (mapping, replicas, load, record, unpadded)):
+            router_topk(x, w, b, is_padding=pad, eplb=eplb)
+            router_topk(x, shuffle_gate(w), b, is_padding=pad, weight_shuffled=True, eplb=eplb)

@@ -241,3 +241,79 @@ def test_warmup_no_compile_after():
     finally:
         MlirCompiler.compile = orig
     assert rt.__name__.endswith("e128")
+
+
+def eplb_tables(seed, redundant=8):
+    """An EP8 placement with ``redundant`` extra slots: every expert once, ``redundant`` of them twice."""
+    g = torch.Generator().manual_seed(seed)
+    p = E + redundant
+    p2l = torch.cat([torch.arange(E), torch.randperm(E, generator=g)[:redundant]])[torch.randperm(p, generator=g)]
+    mapping = torch.full((E, redundant + 1), -1, dtype=torch.int64)
+    replicas = torch.zeros(E, dtype=torch.int64)
+    for slot, e in enumerate(p2l.tolist()):
+        mapping[e, replicas[e]] = slot
+        replicas[e] += 1
+    return mapping.cuda(), replicas.cuda(), torch.zeros(p, dtype=torch.int32, device="cuda")
+
+
+def eplb_reference(ids, mapping, replicas, load_size, record, unpadded):
+    """vLLM's ``eplb_map_and_record`` on the logical ids."""
+    m = ids.shape[0]
+    t = torch.arange(m, device=ids.device, dtype=torch.int64)[:, None].expand_as(ids)
+    valid = (ids >= 0) & (ids < E)
+    safe = torch.where(valid, ids, 0).long()
+    rc = torch.where(valid, replicas[safe], 1)
+    phys = mapping[safe, ((t * 2654435769) & 0xFFFFFFFF) % rc]
+    phys = torch.where(valid, phys, -1)
+    count = valid & (phys >= 0) & (phys < load_size) & record
+    if unpadded is not None:
+        count &= t < unpadded
+    load = torch.bincount(phys[count], minlength=load_size).int()
+    return phys.int(), load
+
+
+@pytest.mark.parametrize("m", (1, 17, 132, 198, 1024, 2049))
+@pytest.mark.parametrize("record", (True, False))
+@pytest.mark.parametrize("unpadded", (None, "half"))
+def test_eplb_matches_vllm_mapping(m, record, unpadded):
+    require_gfx950()
+    x, w, bias = make(m, 100 + m)
+    pad = torch.zeros(m, dtype=torch.bool, device="cuda")
+    pad[m // 2:: 5] = True
+    mapping, replicas, load = eplb_tables(m)
+    unp = None if unpadded is None else torch.tensor(max(m // 2, 1), dtype=torch.int32, device="cuda")
+    rec = torch.tensor(record, device="cuda")
+    (lw, li), _ = run(x, w, bias, is_padding=pad)
+    (pw, pi), _ = run(x, w, bias, is_padding=pad, eplb=(mapping, replicas, load, rec, unp))
+    ref_ids, ref_load = eplb_reference(li, mapping, replicas, load.numel(), record, None if unp is None else int(unp))
+    assert torch.equal(pw, lw), "weights"
+    assert torch.equal(pi, ref_ids), "physical ids"
+    assert torch.equal(load, ref_load), "load"
+
+
+def test_eplb_graph_replay():
+    require_gfx950()
+    m = 132
+    x, w, bias = make(m, 7)
+    mapping, replicas, load = eplb_tables(7)
+    rec = torch.tensor(True, device="cuda")
+    unp = torch.tensor(m, dtype=torch.int32, device="cuda")
+    tw = torch.empty((m, 3), dtype=torch.float32, device="cuda")
+    ti = torch.empty((m, 3), dtype=torch.int32, device="cuda")
+    eplb = (mapping, replicas, load, rec, unp)
+    router_topk(x, w, bias, SCALE, topk_weights=tw, topk_ids=ti, eplb=eplb)
+    torch.cuda.synchronize()
+    want_ids, one = ti.clone(), load.clone()
+    load.zero_()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        router_topk(x, w, bias, SCALE, topk_weights=tw, topk_ids=ti, eplb=eplb)
+    load.zero_()
+    ti.fill_(-7)
+    for _ in range(3):
+        g.replay()
+    rec.fill_(False)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(ti, want_ids)
+    assert torch.equal(load, one * 3)
