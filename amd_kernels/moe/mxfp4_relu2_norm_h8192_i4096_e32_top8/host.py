@@ -27,7 +27,9 @@ PREFILL_CONFIG = (64, 3, 4, 3, 512, 3, 3, 8, True, 1)
 # 2 GEMM1, 3 both), waves per workgroup, tokens per combine workgroup);
 # measured under one TP8 + EP8 rank's uniform routing: benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_dispatch.py
 DISPATCH = (
-    (256, (16, 4, 3, 2, 0, 128, 4, 0, 1, 4, 1)),
+    (161, (16, 4, 3, 2, 0, 128, 4, 0, 1, 4, 1)),
+    # 162-256 tokens: 64-column GEMM1 tiles halve the activation re-reads of experts with several 16-row blocks
+    (256, (16, 4, 3, 4, 0, 128, 4, 0, 1, 4, 1)),
     (512, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 2)),
     (768, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 3)),
     (MAX_TOKENS, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 4)),
@@ -41,8 +43,8 @@ def config_for(n_tokens: int):
 
 
 def _use_sorted_decode(n, ne, device):
-    # The first tier splits GEMM1 over four K waves, changing the rounding before ReLU².
-    if ne != E or not DISPATCH[0][0] < n <= PREFILL_ABOVE:
+    # A tier that splits GEMM1 over K waves rounds differently before ReLU²: it keeps the fused launch.
+    if ne != E or n > PREFILL_ABOVE or config_for(n)[1] != 1:
         return False
     props = torch.cuda.get_device_properties(device)
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx950"
