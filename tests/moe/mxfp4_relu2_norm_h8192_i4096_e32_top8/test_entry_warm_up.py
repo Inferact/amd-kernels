@@ -29,7 +29,7 @@ def scenario():
     w = ExpertWeights.from_row_major(*wl.make_experts())
     ns = wl.make_norm_scale()
     bad, mismatch = [], []
-    for n in (37, 1, 8, 128, 448, 1024, 2048, 5000, 32768):
+    for n in (37, 1, 8, 128, 257, 384, 385, 448, 449, 512, 513, 1024, 2048, 5000, 32768):
         x = torch.randn((n, 8192), device="cuda").bfloat16()
         ids, tw = wl.make_routes(n, seed=n)
         out = torch.empty_like(x)

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Prefill-size launches: the routing sort over many workgroups with the MXFP8 quant of the bf16 rows in its first
+"""Prefill-size launches: the routing sort with the MXFP8 quant of the bf16 rows in its first
 launch, GEMM1 and GEMM2 (``kernel``'s tiles) in one launch with GEMM2 writing sorted rows and per-tile square sums,
 and the normalizing combine that reads each routed row once.
 
-Sort. ``compile_route_count``: workgroup ``c`` counts the local routes of tokens ``[128 c, 128 c + 128)`` per expert
+Sort. ``compile_short_sort`` keeps one batch's counts in LDS and writes the sorted rows and positions directly.
+In ``compile_route_count``, workgroup ``c`` counts local routes of tokens ``[128 c, 128 c + 128)`` per expert
 into ``CNT[e, c]``; workgroups past the chunks quantize one bf16 row each. ``compile_route_place``: workgroup ``c``
 sums the counts of every chunk (fixed order), scans the padded expert totals and places its chunk's routes at
 ``start[e] + routes of e in chunks < c + rank``; it pads the experts ``e`` with ``e % chunks == c`` and writes the block
@@ -33,6 +34,87 @@ CHUNK = 128  # tokens per routing workgroup
 MAX_TOKENS = 32768
 MAX_CHUNKS = MAX_TOKENS // CHUNK
 PPT = CHUNK * TOPK // THREADS  # routes per thread
+
+
+@functools.cache
+@launcher
+def compile_short_sort(*, block_m, tier, quant):
+    """Sort local routes and emit their inverse slot map in one workgroup."""
+    assert block_m == 64 and tier in (384, 448, 512)
+    ppt = tier * TOPK // THREADS
+    shift = block_m.bit_length() - 1
+    name = f"moe_sort_pos_e{E}_top8_bm{block_m}_ppt{ppt}" + ("_quant" if quant else "")
+
+    @fx.struct
+    class Shared:
+        count: fx.Array[fx.Int32, E + THREADS]
+        start: fx.Array[fx.Int32, E]
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(TID: fx.Tensor, TW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, POS: fx.Tensor,
+               NV: fx.Tensor, X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, e_off: fx.Int32,
+               rows: fx.Int32):
+        smem = fx.SharedAllocator().allocate(Shared).peek()
+        tx = fx.thread_idx.x
+        bid = fx.Int32(fx.block_idx.x)
+        if bid == 0:
+            count, start = smem.count.ptr, smem.start.ptr
+            n_pairs = n_tok * TOPK
+            ids_r = buffer_ops.create_buffer_resource(IDS, max_size=False, num_records_bytes=rows * 4)
+            w_r = buffer_ops.create_buffer_resource(WT, max_size=False, num_records_bytes=rows * 4)
+            e_r = buffer_ops.create_buffer_resource(EIDS, max_size=False, num_records_bytes=(rows >> shift) * 4)
+            pos_r = buffer_ops.create_buffer_resource(POS, max_size=False, num_records_bytes=n_pairs * 4)
+            pairs = []
+            for k in range_constexpr(ppt):
+                p = tx + k * THREADS
+                pc = (p < n_pairs).select(p, n_pairs - 1)
+                e = fx.Int32(TID[pc]) - e_off
+                valid = (p < n_pairs) & (e >= 0) & (e < E)
+                pairs.append((p, valid, e, fx.Float32(TW[pc])))
+            if tx < E:
+                count[tx] = 0
+            # Per-thread bins keep off-rank routes from contending on a single counter.
+            count[E + tx] = 0
+            fx.gpu.barrier()
+            ranks = [_lds_atomic_add_i32(count + ok.select(e, E + tx), 1) for _, ok, e, _ in pairs]
+            fx.gpu.barrier()
+            if tx < 64:
+                c = (tx < E).select(fx.Int32(count[tx]), fx.Int32(0))
+                padded = (c + block_m - 1) & ~(block_m - 1)
+                end = _wave_incl_scan(padded)
+                if tx < E:
+                    start[tx] = end - padded
+                if tx == 63:
+                    NV[0] = end
+            fx.gpu.barrier()
+            for k, (p, ok, e, w) in enumerate(pairs):
+                r = fx.Int32(start[ok.select(e, fx.Int32(0))]) + ranks[k]
+                packed = (p // TOPK) | ((p % TOPK) << 24)
+                buffer_ops.buffer_store(packed, ids_r, r, mask=ok)
+                buffer_ops.buffer_store(w, w_r, r, mask=ok)
+                buffer_ops.buffer_store(e, e_r, r >> shift, mask=ok & ((r & (block_m - 1)) == 0))
+                buffer_ops.buffer_store(ok.select(r, fx.Int32(-1)), pos_r, p, mask=p < n_pairs)
+            for j in range_constexpr(E * block_m // THREADS):
+                index = tx + j * THREADS
+                expert = index >> shift
+                offset = index & (block_m - 1)
+                size = fx.Int32(count[expert])
+                row = fx.Int32(start[expert]) + size + offset
+                pad = offset < ((fx.Int32(0) - size) & (block_m - 1))
+                buffer_ops.buffer_store(n_tok, ids_r, row, mask=pad)
+                buffer_ops.buffer_store(fx.Float32(0.0), w_r, row, mask=pad)
+        else:
+            if const_expr(quant):
+                _quant_tile(bid - 1, X, XQ, XS, n_tok)
+
+    @flyc.jit
+    def launch(TID: fx.Tensor, TW: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, POS: fx.Tensor,
+               NV: fx.Tensor, X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, e_off: fx.Int32,
+               rows: fx.Int32, stream: fx.Stream):
+        kernel(TID, TW, IDS, WT, EIDS, POS, NV, X, XQ, XS, n_tok, e_off, rows).launch(
+            grid=((1 + n_tok) if quant else 1, 1, 1), block=(THREADS, 1, 1), stream=stream)
+    launch.kernel_name = name
+    return launch
 
 
 @functools.cache

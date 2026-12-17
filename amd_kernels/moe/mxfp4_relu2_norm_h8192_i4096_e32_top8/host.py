@@ -40,12 +40,18 @@ def config_for(n_tokens: int):
     return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
 
 
-def _use_sorted_decode(n, ne, device):
-    # The first tier splits GEMM1 over four K waves, changing the rounding before ReLU².
-    if ne != E or not DISPATCH[0][0] < n <= PREFILL_ABOVE:
-        return False
+def _is_gfx950(device):
     props = torch.cuda.get_device_properties(device)
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx950"
+
+
+def _use_sorted_decode(n, ne, device):
+    # The first tier splits GEMM1 over four K waves, changing the rounding before ReLU².
+    return ne == E and DISPATCH[0][0] < n <= PREFILL_ABOVE and _is_gfx950(device)
+
+
+def _use_short_sort(n, ne, block_m, device):
+    return ne == E and block_m == 64 and DISPATCH[0][0] < n <= 512 and _is_gfx950(device)
 
 
 def _eps_bits(eps: float) -> int:
@@ -237,7 +243,6 @@ def route_sort(topk_ids, topk_weights, block_m, ne=E, expert_offset=0, x=None, x
     eids = torch.empty(nb, dtype=torch.int32, device=dev)
     nv = torch.empty(1, dtype=torch.int32, device=dev)
     pos = torch.empty((n, TOPK), dtype=torch.int32, device=dev)
-    cnt = torch.empty(ne * prefill.MAX_CHUNKS, dtype=torch.int32, device=dev)
     tid = topk_ids.contiguous().view(-1)
     if tid.dtype != torch.int32:
         tid = tid.int()
@@ -246,10 +251,16 @@ def route_sort(topk_ids, topk_weights, block_m, ne=E, expert_offset=0, x=None, x
         tw = tw.float()
     quant = x is not None
     stream = torch.cuda.current_stream()
-    _run_compiled(prefill.compile_route_count(ne=ne, quant=quant), tid, cnt, x.view(-1) if quant else tid,
-                  xq.view(-1) if quant else tid, xs.view(-1) if quant else tid, n, expert_offset, stream)
-    _run_compiled(prefill.compile_route_place(block_m=block_m, ne=ne), tid, tw, cnt, ids, wts, eids, pos.view(-1), nv,
-                  n, expert_offset, rows, stream)
+    act = (x.view(-1), xq.view(-1), xs.view(-1)) if quant else (tid, tid, tid)
+    if _use_short_sort(n, ne, block_m, dev):
+        tier = next(t for t in SORT_TIERS if n <= t)
+        sort = prefill.compile_short_sort(block_m=block_m, tier=tier, quant=quant)
+        _run_compiled(sort, tid, tw, ids, wts, eids, pos.view(-1), nv, *act, n, expert_offset, rows, stream)
+    else:
+        cnt = torch.empty(ne * prefill.MAX_CHUNKS, dtype=torch.int32, device=dev)
+        _run_compiled(prefill.compile_route_count(ne=ne, quant=quant), tid, cnt, *act, n, expert_offset, stream)
+        _run_compiled(prefill.compile_route_place(block_m=block_m, ne=ne), tid, tw, cnt, ids, wts, eids, pos.view(-1),
+                      nv, n, expert_offset, rows, stream)
     return ids, wts, eids, nv, pos, tid, tw
 
 
