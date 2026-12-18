@@ -210,13 +210,20 @@ def relu2_norm_tensor_parallel_shapes() -> frozenset:
 
 
 def relu2_norm_tensor_parallel_blocker(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
-                                       rows: int | None = None) -> str | None:  # fmt: skip
+                                       rows: int | None = None,
+                                       deadline_s: float | None = None) -> str | None:  # fmt: skip
     """None when the tensor-parallel fused launch serves this layer on one node (with ``rows``: a step of that many
     rows, identical on every rank). A collective: decide it the same on every rank."""
     key = (world, hidden, inter, top_k)
     reason = _TP_FUSED.blocker(key)
-    if reason is not None or rows is None:
+    if reason is not None:
         return reason
+    if deadline_s is not None:
+        tp = _TP_FUSED.module(key, "tp")
+        if not (0 < deadline_s * tp.TICKS_PER_S < 2**63):
+            return f"{_TPF_OP}: deadline_s {deadline_s} outside (0, {2**63 / tp.TICKS_PER_S:.0f})"
+    if rows is None:
+        return None
     return _TP_FUSED_ROWS[world].blocker(_TPF_OP, rows)
 
 
@@ -238,9 +245,9 @@ def prepare_relu2_norm_tensor_parallel(rank: int, world: int, group, device, *, 
                                        top_k: int, deadline_s: float | None = None):  # fmt: skip
     """``relu2_norm_tensor_parallel``'s object, or the reason the tensor-parallel fused launch does not serve this
     layer."""
-    kw = dict(hidden=hidden, inter=inter, top_k=top_k)
+    kw = dict(hidden=hidden, inter=inter, top_k=top_k, deadline_s=deadline_s)
     return prepare(relu2_norm_tensor_parallel_blocker(rank, world, group, device, **kw),
-                   lambda: relu2_norm_tensor_parallel(rank, world, group, device, **kw, deadline_s=deadline_s))
+                   lambda: relu2_norm_tensor_parallel(rank, world, group, device, **kw))
 
 
 def relu2_gemm1_mxfp8_shapes() -> frozenset:

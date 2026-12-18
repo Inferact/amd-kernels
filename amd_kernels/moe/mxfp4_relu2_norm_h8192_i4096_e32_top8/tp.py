@@ -122,8 +122,9 @@ class TensorParallelExperts:
         expert's normed rows (``shared``: this rank's columns ``[m, 8192 / tp]`` bf16, ``shared_scale`` fp32 [8192]).
         ``x_codes`` / ``x_scales``: MXFP8 rows ``[m, 8192]`` / ``[m, 256]``; ``w1`` ``[256, 4096 / tp, 4096]`` and
         ``w2`` ``[256, 8192 / tp, 2048]`` packed FP4 with their e8m0 scales, in AITER's shuffled layouts per rank;
-        ``topk_ids`` ``[m, 8]`` int32 global ids (identical on every rank), ``topk_weights`` fp32; ``norm_scale`` fp32
-        ``[256, 8192]``. Every rank calls it with the same ``m``."""
+        ``topk_ids`` ``[m, 8]`` int32 global ids (identical on every rank, with each token's valid ids in ``[0, 256)``
+        distinct), ``topk_weights`` fp32; ``norm_scale`` fp32 ``[256, 8192]``. Every rank calls it with the same
+        ``m``."""
         m = x_codes.shape[0]
         assert MIN_TOKENS <= m <= MAX_TOKENS and topk_ids.shape == (m, TOPK)
         tp = self.world
@@ -140,8 +141,8 @@ class TensorParallelExperts:
         u8 = torch.uint8
         launches = (
             (compile_sort_tp(max_tokens=MAX_TOKENS, peers=tp, shared=has_shared),
-             (tid, tw, self.ids, self.wts, self.eids, self.nv, sh, m, self.rank, *self.pool_addrs, *self.ctl_addrs,
-              stream)),
+             (tid, tw, self.ids, self.wts, self.eids, self.nv, sh, self.loc, m, self.rank, *self.pool_addrs,
+              *self.ctl_addrs, stream)),
             (compile_tp_fused(peers=tp, shared=has_shared, deadline=self.deadline),
              (x_codes.view(u8).view(-1), x_scales.view(u8).view(-1), w1.view(u8).view(-1),
               w1_scale.view(u8).view(-1), w2.view(u8).view(-1), w2_scale.view(u8).view(-1), self.slots, sh, shs,
