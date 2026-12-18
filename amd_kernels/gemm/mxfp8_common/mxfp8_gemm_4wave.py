@@ -533,9 +533,11 @@ class StoreCLds:
         n_a,
         n_b,
         nt=False,
+        n_tail=False,
     ):
         self.c_cols = c_cols
         self.c_rows = c_rows
+        self.n_tail = n_tail
         self.c_idx_fn = c_idx_fn
         self.n_a = n_a
         self.n_b = n_b
@@ -610,7 +612,12 @@ class StoreCLds:
         """n_a (1 + slabs) thunks per quadrant: the blocks through the two buffers -- W0 W1
         R0 W2 R1 ... (a wave's LDS ops run in order, so a buffer's re-write after its reads
         needs no wait); quadrants sharing the buffers must be concatenated, not
-        interleaved."""
+        interleaved. ``n_tail``: a quadrant beyond N (N % 256 == 128, the last column of
+        tiles) is stored at row M, where the buffer bounds drop it."""
+        if const_expr(self.n_tail):
+            base_row = fx.arith.select(
+                base_col < self.c_cols, base_row, fx.Int32(self.c_rows)
+            )
         order = [("w", 0)]
         for b in range(1, self.n_a):
             order += [("w", b), ("r", b - 1)]
@@ -644,6 +651,7 @@ def compile_mxfp8_gemm_4w(
     MN: tuple | None = None,
     store_nt: bool = False,
     tiles: tuple = (4, 4),
+    n_tail: bool = False,
     grid_max: int = 256,
 ):
     """``MN=(M, N)`` bakes the shape in (every divide folds); the launch checks it;
@@ -689,7 +697,7 @@ def compile_mxfp8_gemm_4w(
     GRID_MAX = grid_max
     # v5: the row-stationary MFMA order with the scale-gather address accumulators
     name = (f"flydsl_mxfp8_4wave_v5_k{K}" + (f"_m{MN[0]}_n{MN[1]}" if MN else "") + ("_nt" if store_nt else "") + ("" if grid_max == 256 else f"_g{grid_max}")
-            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else ""))  # fmt: skip
+            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else "") + ("_ntail" if n_tail else ""))  # fmt: skip
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
 
@@ -821,6 +829,7 @@ def compile_mxfp8_gemm_4w(
             N_TILES_A,
             N_TILES_B,
             nt=store_nt,
+            n_tail=n_tail,
         )
 
         # a step issues [ac0 (n_a) | bc0 (n_b) | bc1 (n_b) | ac1 (n_a)] loads per wave: at a

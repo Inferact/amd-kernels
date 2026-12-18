@@ -372,27 +372,6 @@ def test_shape_reasons_before_the_package(gpu_ok):
         assert "257 rows (the kernel takes 0..256)" in E.fp8_sparse_mla_decode_blocker(*sa, **skw)
 
 
-ALIASES = [
-    ("qkv_a_norm_kv_insert", insert_args(4), {}),
-    ("indexer_prep", prep_args(4), {}),
-    ("fp8_sparse_mla_decode", *sparse_args(4)),
-    ("fp8_dense_mla_decode", dense_args(4), {}),
-    ("q_bproj_wuk_gather", *query_args(comm_of(query._ROUTES.hosts, "QueryGatherComm", "q"), 4)),
-    ("lse_combine_vup", *combine_args(comm_of(combine._ROUTES.hosts, "DcpVupCombine"), 4)),
-    ("q_gather_comm", (0, None, "cpu", "q"), dict(q_lora=1536, q_b_rows=2304, heads=96)),
-    ("lse_combine_comm", (0, None, "cpu"), dict(heads=96, v_head=128, kv_lora=512)),
-]
-
-
-@pytest.mark.parametrize("name,args,kw", ALIASES, ids=[a[0] for a in ALIASES])
-def test_renamed_aliases(monkeypatch, gpu_ok, name, args, kw):
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 8)
-    alias = getattr(E, name + "_unsupported_reason")
-    assert alias.renamed_to == name + "_blocker" and alias.__name__ not in E.__all__
-    assert alias(*args, **kw) == getattr(E, name + "_blocker")(*args, **kw)
-
-
 def test_prepare_comms_return_the_reason(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     why = E.prepare_q_gather_comm(0, None, "cpu", "q", q_lora=1536, q_b_rows=2304, heads=96)

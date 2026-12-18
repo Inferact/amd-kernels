@@ -3,10 +3,7 @@
 import pytest
 import torch
 
-from amd_kernels.attention.kda_common import (
-    kda_verify_rmsnorm,
-    kda_verify_rmsnorm_unsupported_reason as unsupported_reason,
-)
+from amd_kernels.attention.kda_common import kda_verify_rmsnorm, kda_verify_rmsnorm_blocker
 from amd_kernels.attention.kda_verify_rmsnorm_h12_d128.reference import kda_verify_rmsnorm_reference
 
 H, D = 12, 128
@@ -132,6 +129,6 @@ def test_compact_records_and_gated_output(device, window, weight_dtype):
 def test_declines_invalid_metadata_before_launch():
     a = inputs("cpu", 5, torch.bfloat16)
     a["correction"] = a["correction"][:, :, :0]
-    assert "1..8" in unsupported_reason(**a)
+    assert "1..8" in kda_verify_rmsnorm_blocker(**a)
     with pytest.raises(ValueError, match="1..8"):
         kda_verify_rmsnorm(**a)

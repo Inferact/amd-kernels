@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 from . import dispatch
 
@@ -115,10 +115,3 @@ def allreduce_slots_rmsnorm_up_proj_blocker(comm, slots, reverse_sorted, norm_we
     if reverse_sorted is None:
         return f"{_SLOTS.op}: needs reverse_sorted"
     return _blocker(_SLOTS, comm, slots, reverse_sorted, norm_weight, up_weight, shared, out)
-
-
-latent_tail_comm_unsupported_reason = renamed(latent_tail_comm_blocker, "latent_tail_comm_unsupported_reason")
-allreduce_latent_rmsnorm_up_proj_unsupported_reason = renamed(allreduce_latent_rmsnorm_up_proj_blocker,
-                                                              "allreduce_latent_rmsnorm_up_proj_unsupported_reason")
-allreduce_slots_rmsnorm_up_proj_unsupported_reason = renamed(allreduce_slots_rmsnorm_up_proj_blocker,
-                                                             "allreduce_slots_rmsnorm_up_proj_unsupported_reason")

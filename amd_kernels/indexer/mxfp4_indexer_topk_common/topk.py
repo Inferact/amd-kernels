@@ -3,7 +3,7 @@
 """The MXFP4 top-512 indexer of decode rows: routes a call by (index heads, head dim) of ``q`` to the shape package
 (``_ROUTES``)."""
 
-from amd_kernels.routes import Prepared, Routes, Rows, first, renamed
+from amd_kernels.routes import Prepared, Routes, Rows, first
 
 _ROUTES = Routes("mxfp4_indexer_topk", {(32, 128): "amd_kernels.indexer.indexer_mxfp4_h32_d128_top512"},
                  ("heads", "head_dim"))
@@ -108,6 +108,3 @@ def prepare_mxfp4_indexer_topk(heads: int, head_dim: int, page_entries: int, max
     is left to decide)."""
     reason = _static(heads, head_dim, page_entries, max_ctx, next_n)
     return reason if reason is not None else Mxfp4IndexerTopk(next_n, max_ctx)
-
-
-mxfp4_indexer_blocker = renamed(_static, "mxfp4_indexer_blocker", "prepare_mxfp4_indexer_topk")

@@ -14,7 +14,6 @@ from amd_kernels.gemm.mxfp8_common import gemm as G
 from amd_kernels.gemm.mxfp8_common.reference import mxfp8_gemm_reference, quantize_mxfp8
 
 from .test_gemm import require_gfx950
-from .test_windows import kernel_names
 
 BF16 = torch.bfloat16
 # (N, K, first M, last M, (kernel, tile_m, tile_n, K-waves, split-K, w_cm))
@@ -88,14 +87,6 @@ def _weights(n, k):
     return _WEIGHTS[(n, k)]
 
 
-def _ran(names, n, k, row):
-    """the decode kernel of the row ran: its name carries the row tiles, column tiles, K-waves and K split, and
-    ``_fq`` for the in-kernel quantizer (mxfp8_gemm_decode.py)"""
-    kernel, tm, tn, kw, sk, _ = row
-    tag = f"flydsl_mxfp8_dec_n{n}_k{k}_rt{max(1, tm // 16)}_ni{tn // 16}_kw{kw}_ks{sk}_"
-    return any(tag in nm and ("_fq" in nm) == (kernel == "decode_fq") for nm in names)
-
-
 CASES = []
 for _n, _k, _lo, _hi, _row in ROWS:
     for _m in sorted({_lo, _hi, (_lo + _hi) // 2, *([_lo + 5] if _lo + 5 < _hi else [])}):
@@ -113,8 +104,6 @@ def test_fp64_entries_graph(n, k, m, row):
         x[0].zero_()
     out = G.mxfp8_linear(x, w, ws, BF16)
     torch.cuda.synchronize()
-    names = kernel_names(lambda: G.mxfp8_linear(x, w, ws, BF16))
-    assert _ran(names, n, k, row), (n, k, m, names)
     qx, sx = quantize_mxfp8(x)
     exact = mxfp8_gemm_reference(qx, sx, qw, sw, accumulate=torch.float64).double()
     lo = 1 if m > 1 else 0

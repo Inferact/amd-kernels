@@ -34,6 +34,32 @@ def meta(*shape, dtype=torch.bfloat16):
     return torch.empty(shape, dtype=dtype, device="meta")
 
 
+F8, U8 = torch.float8_e4m3fn, torch.uint8
+
+
+def linear(m, n, k, out_dtype=torch.bfloat16):
+    return G.mxfp8_linear_blocker(meta(m, k), meta(n, k, dtype=F8), None, out_dtype)
+
+
+def codes(m, n, k):
+    return G.mxfp8_gemm_blocker(meta(m, k, dtype=F8), None, meta(n, k, dtype=F8), None)
+
+
+def grouped(m, groups):
+    x = meta(m, groups * 4096, dtype=F8)
+    return x, None, meta(groups * 1024, 4096, dtype=F8), meta(groups, 1024, 128, dtype=U8)
+
+
+def postmix(m, k, routed=False):
+    return gemm.mxfp8_postmix_gemm_blocker(meta(m, k, dtype=F8), None, meta(5120, k, dtype=F8), None, None, None, None,
+                                           routed=meta(m, 5120) if routed else None)
+
+
+def ep(top_k, experts_per_rank, max_tokens):
+    return moe.expert_parallel_blocker(0, 8, None, None, hidden=5120, inter=2304, top_k=top_k,
+                                       experts_per_rank=experts_per_rank, max_tokens=max_tokens)
+
+
 class Stub(SimpleNamespace):
     """A stand-in shape package: every function records its call and accepts the inputs."""
 
@@ -72,46 +98,70 @@ def test_every_route_names_a_package(name):
 def test_uncovered_keys_decline_with_a_reason():
     cases = [
         attention.sparse_mla_decode_blocker(meta(4, 128, 512), meta(8, 64, 512)),
-        attention.rope_fp8_kv_insert_blocker(meta(4, 64, 576), meta(8, 64, 576), meta(16, 64, dtype=torch.float32)),
-        attention.compressor_insert_blocker(meta(4, 1024, dtype=torch.float32), 2, meta(8, 64, 448), meta(8, 4352),
-                                            meta(128, 448), meta(16, 64), meta(16, 64)),
-        indexer.mxfp4_indexer_blocker(64, 128, 64, 4096, 1),
-        indexer.mxfp4_indexer_blocker(32, 128, 64, indexer.MXFP4_INDEXER_MAX_ENTRIES + 1, 1),
-        indexer.q_rope_mxfp4_quant_blocker(meta(4, 64, 128), meta(16, 64)),
+        attention.rope_fp8_kv_insert_blocker(meta(4, 64, 576), None, None, meta(8, 64, 576), None, None,
+                                             meta(16, 64, dtype=torch.float32)),
+        attention.compressor_insert_blocker(meta(4, 1024, dtype=torch.float32), *[None] * 7, meta(8, 64, 448), None,
+                                            meta(16, 64), None, meta(128, 448), None, None, meta(8, 4352), None,
+                                            meta(16, 64), 2),
+        indexer.prepare_mxfp4_indexer_topk(64, 128, 64, 4096, 1),
+        indexer.prepare_mxfp4_indexer_topk(32, 128, 64, indexer.MXFP4_INDEXER_MAX_ENTRIES + 1, 1),
+        indexer.q_rope_mxfp4_quant_blocker(meta(4, 64, 128), None, meta(16, 64)),
         moe.router_topk_blocker(meta(4, 7168), meta(256, dtype=torch.float32), 8),
-        moe.mxfp4_experts_blocker(7168, 2048, 32, 8, 16),
-        moe.expert_parallel_blocker(4, 5120, 2304, 6, 96, 16),
+        moe.prepare_mxfp4_expert_weights(meta(32, 4096, 3584, dtype=U8), None, None, None, 8, tokens=16),
+        moe.expert_parallel_blocker(0, 4, None, None, hidden=5120, inter=2304, top_k=6, experts_per_rank=96,
+                                    max_tokens=16),
         norm.rmsnorm_mxfp8_blocker(meta(4, 7168), meta(7168)),
         norm.rmsnorm_dual_mxfp8_blocker(meta(4, 1536), meta(4, 512)),
         norm.mhc_post_pre_rmsnorm_blocker(meta(4, 4, 7168)),
         norm.mhc_post_collapse_rmsnorm_blocker(meta(4, 2, 5120)),
         norm.mhc_gate_finish_blocker(meta(4, 64, 32, dtype=torch.float32), meta(4, 7168)),
         activation.clamp_silu_mul_mxfp8_blocker(meta(4, 2 * 1536)),
-        sampling.markov_chain_blocker(meta(200064, 256), meta(4, 5, dtype=torch.int64)),
-        sampling.rejection_sample_blocker(meta(4, 3, 129280), 4),
-        engram.ngram_rows_blocker(4, 2, 24),
+        sampling.markov_chain_blocker(None, meta(200064, 256), None, None, None, meta(4, 5, dtype=torch.int64)),
+        sampling.rejection_sample_blocker(None, meta(4, 3, 129280), None, None, meta(4), None, None),
+        engram.ngram_rows_blocker(None, None, meta(2, 24, dtype=torch.int64), None, None, None, [[0] * 4] * 2, None),
         engram.gated_post_blocker(meta(4, 4, 7168), meta(4, 5 * 7168)),
-        gemm.mxfp8_gate_up_swiglu_mxfp8_blocker(16, 6144, 6144),
-        gemm.mxfp8_postmix_blocker(16, 5120, 8192, routed=True),
-        gemm.mxfp8_grouped_gemm_blocker(16, 4, 1024, 4096),
-        gemm.bf16_gemm_blocker(meta(100000, 6144)),
-        gemm.bf16_gemm_f32_bf16_blocker(meta(4, 7168), meta(1056, 7168), 1024),
-        G.mxfp8_linear_blocker(16, 999, 5120),
+        gemm.mxfp8_gate_up_swiglu_mxfp8_blocker(meta(16, 6144), meta(6144, 6144, dtype=F8), None),
+        postmix(16, 8192, routed=True),
+        gemm.mxfp8_grouped_gemm_blocker(*grouped(16, 4)),
+        gemm.bf16_gemm_weight_blocker(meta(100000, 6144)),
+        gemm.bf16_gemm_f32_bf16_blocker(meta(4, 7168), meta(1056, 7168), None, meta(4, 32)),
+        linear(16, 999, 5120),
+        attention.bf16_qkv_norm_rope_insert_blocker(meta(4, 8192), meta(1536, 8192), meta(4, 1536),
+                                                    meta(4, dtype=torch.int64), meta(4, dtype=torch.int64), None,
+                                                    meta(128, dtype=torch.float32), meta(128, dtype=torch.float32),
+                                                    1e-12, meta(8, 32, 1, 128), meta(8, 32, 1, 128),
+                                                    meta(1, dtype=torch.float32), meta(1, dtype=torch.float32),
+                                                    sliding=True),
+        attention.fp8kv_prefill_blocker(meta(16, 8, 64), meta(4, 1, 32, 128, dtype=F8), meta(1, 4, dtype=torch.int32),
+                                        meta(2, dtype=torch.int32), meta(1, dtype=torch.int32), 16, 16,
+                                        meta(16, 8, 64)),
+        attention.verify_fp8kv_blocker(meta(16, 8, 64), meta(4, 1, 32, 128, dtype=F8), None, None, 2, 1.0, None, None,
+                                       meta(16, 8, 64)),
+        attention.swa_decode_bf16kv_blocker(meta(16, 8, 64), meta(4, 1, 32, 128), None, None, None, 2, 1.0, 128, True),
+        moe.expert_routing_blocker(meta(4, 7168), meta(256, 7168), meta(256, dtype=torch.float32), 8),
+        sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None, meta(4, 7, dtype=torch.int64)),
     ]
     for i, reason in enumerate(cases):
         assert isinstance(reason, str) and reason, i
 
 
 def test_limits_decline(stub):
-    assert "rows" in gemm.mxfp8_postmix_blocker(769, 5120, 8192, routed=False)
-    assert "rows" in gemm.mxfp8_grouped_gemm_blocker(1025, 8, 1024, 4096)
-    assert "tokens" in moe.mxfp4_experts_blocker(5120, 2304, 48, 6, 1025)
-    assert "experts" in moe.expert_parallel_blocker(8, 5120, 2304, 6, 64, 16)
+    assert "rows" in postmix(769, 8192)
+    assert "rows" in gemm.mxfp8_grouped_gemm_blocker(*grouped(1025, 8))
+    assert "tokens" in moe.prepare_mxfp4_expert_weights(meta(48, 4608, 2560, dtype=U8), None, None, None, 6,
+                                                        tokens=1025)
+    assert "experts" in ep(6, 64, 16)
     assert "rows" in norm.mhc_post_pre_rmsnorm_blocker(meta(norm.MHC_MAX_ROWS + 1, 4, 5120))
-    assert "requests" in sampling.rejection_sample_blocker(meta(1025, 5, 129280), 1025)
-    assert moe.expert_parallel_blocker(8, 5120, 2304, 6, 48, 1024) is None
-    assert moe.expert_parallel_blocker(8, 5120, 2304, 3, 16, 1024) is None
-    assert gemm.mxfp8_postmix_blocker(768, 5120, 2304, routed=True) is None
+    assert "requests" in sampling.rejection_sample_blocker(None, meta(1025, 5, 129280), None, None, meta(1025), None,
+                                                           None)
+    assert "rows" in sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None,
+                                                   meta(17, 6, dtype=torch.int64))
+    assert sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None,
+                                         meta(16, 8, dtype=torch.int64)) is None
+    assert "rows" in moe.expert_routing_blocker(meta(512, 8192), meta(256, 8192), meta(256, dtype=torch.float32), 8)
+    assert ep(6, 48, 1024) is None
+    assert ep(3, 16, 1024) is None
+    assert postmix(192, 2304, routed=True) is None
 
 
 def test_entries_route_to_the_shape_package(stub):
@@ -141,12 +191,23 @@ def test_entries_route_to_the_shape_package(stub):
     gemm.mxfp8_grouped_gemm_mxfp8(meta(16, 8 * 4096), 1, meta(8192, 4096), meta(8, 32, 128))
     gemm.bf16_gemm(meta(16, 5120), meta(129280, 5120))
     gemm.bf16_gemm_f32_bf16(meta(16, 5120), meta(1056, 5120), 1, meta(16, 32, dtype=torch.bfloat16))
+    attention.bf16_qkv_norm_rope_insert(meta(16, 8192), meta(1280, 8192), *range(11), sliding=True)
+    gemm.bf16_gemm(meta(16, 8192), meta(32768, 8192))
+    sampling.markov_chain(1, meta(262144, 256), 2, 3, 4, meta(16, 6, dtype=i64), 5, 6, 7, 8, 9)
+    sampling.markov_chain(1, meta(262144, 256), 2, 3, 4, meta(16, 8, dtype=i64), 5, 6, 7, 8, 9)
+    attention.fp8kv_prefill(meta(16, 8, 128), meta(4, 1, 32, 256, dtype=F8), *range(10))
+    attention.fp8kv_prefill(meta(16, 8, 128, dtype=F8), meta(4, 1, 32, 256, dtype=F8), *range(10))
+    moe.expert_routing(meta(16, 8192), meta(256, 8192), meta(256, dtype=f32), 8)
+    attention.verify_fp8kv(meta(16, 8, 128), meta(4, 1, 32, 256, dtype=F8), *range(7))
+    attention.swa_decode_bf16kv(meta(16, 8, 128), meta(4, 1, 32, 256), *range(7))
     called = [name for name, _, _ in stub.calls]
     assert called == [
         "sparse_mla_decode", "rope_fp8_kv_insert", "compressor_insert", "indexer_topk", "q_rope_mxfp4_quant",
         "router_topk", "router_topk", "rmsnorm_mxfp8", "rmsnorm_dual_mxfp8", "mhc_post_pre_rmsnorm",
         "mhc_post_collapse_rmsnorm", "mhc_gate_finish", "clamp_silu_mul_mxfp8", "markov_chain", "rejection_sample",
         "gated_post", "postmix_gemm", "postmix_gemm", "grouped_gemm_mxfp8", "bf16_gemm_n129280_k5120", "gemm",
+        "qkv_norm_rope_insert", "bf16_gemm_n32768_k8192", "markov_chain", "markov_chain", "fp8kv_prefill",
+        "fp8kv_prefill", "router_sigmoid_bias_top8_e256_h8192", "verify_fp8kv", "swa_decode_bf16kv",
     ]  # fmt: skip
     # the routed add goes in the package's argument order (residual, routed, post_mix, comb_mix)
     assert stub.calls[17][1][4:8] == (3, 6, 4, 5)
@@ -156,20 +217,22 @@ def test_entries_route_to_the_shape_package(stub):
 def test_uncovered_call_raises_the_reason():
     with pytest.raises(ValueError, match="no kernel for"):
         norm.rmsnorm_mxfp8(meta(4, 7168), meta(7168), 1e-6)
+    with pytest.raises(ValueError, match="no kernel for"):
+        attention.verify_fp8kv(meta(16, 8, 64), meta(4, 1, 32, 128, dtype=F8), *range(7))
 
 
 def test_mxfp8_linear_registry_covers_the_new_shapes():
     for shape in ((1792, 5120), (32768, 1280), (4096, 1280), (4608, 5120), (5120, 2304), (5120, 8192),
                   (5120, 15360), (25600, 6144)):  # fmt: skip
         assert shape in G._ROUTES.hosts and shape in G.tuned_shapes(torch.bfloat16), shape
-    assert G.mxfp8_linear_blocker(16, 1792, 5120) is None
-    assert G.mxfp8_linear_blocker(32, 4096, 1280, prequant=True) is None
-    assert G.mxfp8_linear_blocker(16, 4096, 1280, prequant=True) is not None
-    assert G.mxfp8_linear_blocker(16, 5120, 2304, prequant=True) is None
-    assert G.mxfp8_linear_blocker(848, 32768, 1280, prequant=True) is None
-    assert G.mxfp8_linear_blocker(768, 32768, 1280, prequant=True) is not None
-    assert G.mxfp8_linear_blocker(1025, 32768, 1280, prequant=True) is not None
-    assert G.mxfp8_linear_blocker(1024, 5120, 8192) is None
-    assert G.mxfp8_linear_blocker(16, 5120, 15360) is not None and G.mxfp8_linear_blocker(640, 5120, 15360) is None
-    assert G.mxfp8_linear_blocker(16, 1792, 5120, torch.float16) is not None
-    assert G.mxfp8_linear_blocker(16, 2560, 6144) is None
+    assert linear(16, 1792, 5120) is None
+    assert codes(32, 4096, 1280) is None
+    assert codes(16, 4096, 1280) is not None
+    assert codes(16, 5120, 2304) is None
+    assert codes(848, 32768, 1280) is None
+    assert codes(768, 32768, 1280) is not None
+    assert codes(1025, 32768, 1280) is not None
+    assert linear(1024, 5120, 8192) is None
+    assert linear(16, 5120, 15360) is not None and linear(640, 5120, 15360) is None
+    assert linear(16, 1792, 5120, torch.float16) is not None
+    assert linear(16, 2560, 6144) is None

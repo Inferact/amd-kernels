@@ -9,7 +9,7 @@ import functools
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 _NAMES = ("hidden", "heads", "head_dim")
 _ROUTES = Routes("kda_mono_decode", {(7168, 12, 128): "amd_kernels.attention.kda_mono_decode_k1_h12_d128"}, _NAMES)
@@ -136,7 +136,3 @@ def kda_mono_decode_blocker(ws, layer, prefix, delta, blocks, ares_nw, ares_qk, 
     if st_idx.dtype != torch.int32 or st_idx.dim() != 2 or st_idx.stride(1) != 1 or num_acc.dtype != torch.int32:
         return f"{_OP}: st_idx {st_idx.dtype} / num_acc {num_acc.dtype} (int32, unit column stride)"
     return None
-
-
-kda_mono_workspace_unsupported_reason = renamed(kda_mono_workspace_blocker, "kda_mono_workspace_unsupported_reason")
-kda_mono_decode_unsupported_reason = renamed(kda_mono_decode_blocker, "kda_mono_decode_unsupported_reason")

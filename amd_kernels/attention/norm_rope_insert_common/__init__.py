@@ -10,7 +10,6 @@ from .multilayer import (
     kv_norm_rope_insert_multilayer_blocker,
     kv_norm_rope_insert_multilayer_kernel,
     kv_norm_rope_insert_multilayer_shapes,
-    kv_norm_rope_insert_multilayer_unsupported_reason,
 )
 from .qkv import (
     norm_rope_insert_rope_blocker,
@@ -18,8 +17,6 @@ from .qkv import (
     qkv_norm_rope_insert_blocker,
     qkv_norm_rope_insert_kernel,
     qkv_norm_rope_insert_shapes,
-    qkv_norm_rope_insert_unsupported_reason,
-    rope_unsupported_reason,
 )
 
 __all__ = [

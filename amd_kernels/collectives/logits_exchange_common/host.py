@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 OP = "logits_gemm_exchange"
 _DIMS = ("n_shard", "k", "world")
@@ -149,9 +149,3 @@ def logits_gemm_exchange_blocker(comm, x: torch.Tensor, w: torch.Tensor, row_ind
     if not 0 <= buf < buffers:
         return f"{OP}: buffer {buf} (the communicator has {buffers})"
     return None
-
-
-logits_exchange_comm_unsupported_reason = renamed(logits_exchange_comm_blocker,
-                                                  "logits_exchange_comm_unsupported_reason")
-logits_gemm_exchange_unsupported_reason = renamed(logits_gemm_exchange_blocker,
-                                                  "logits_gemm_exchange_unsupported_reason")

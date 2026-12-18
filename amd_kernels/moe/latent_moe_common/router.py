@@ -5,7 +5,7 @@ experts take), routed by (experts, hidden, top-k) of the gate weight."""
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 from . import dispatch
 
@@ -80,9 +80,3 @@ def router_sigmoid_bias_topk_blocker(x, w, bias, routed_scaling_factor=1.0, out=
                                or tuple(mb.shape) != (m, host.MOE_BUF_COLS) or mb.device != x.device):
             return f"{_OP}: aux moe_buf is not router_aux(w, {m}, ...)'s"
     return None
-
-
-router_sigmoid_bias_topk_unsupported_reason = renamed(router_sigmoid_bias_topk_blocker,
-                                                      "router_sigmoid_bias_topk_unsupported_reason")
-router_sigmoid_bias_topk_weight_reason = renamed(router_sigmoid_bias_topk_weight_blocker,
-                                                 "router_sigmoid_bias_topk_weight_reason")

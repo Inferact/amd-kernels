@@ -3,8 +3,9 @@
 ## What it does
 
 Every draft step of every request's Markov chain (Gumbel draws over the vocabulary) in one launch, keyed by (vocab,
-Markov rank, draft steps): (129280, 256, 5) -> `markov_chain_gumbel_bf16_v129280_r256_s5`. The blocker also declines
-more than 160 requests, where the sequential steps were faster. Numerics are the package's `reference.py`.
+Markov rank, draft steps): (129280, 256, 5) -> `markov_chain_gumbel_bf16_v129280_r256_s5`, (262144, 256, 6 | 8) ->
+`markov_chain_gumbel_bf16_v262144_r256`. The blocker also declines more requests than a vocabulary's `Rows` (160 for
+129280, 16 for 262144), where the sequential steps were faster. Numerics are the package's `reference.py`.
 
 ## Entry points
 

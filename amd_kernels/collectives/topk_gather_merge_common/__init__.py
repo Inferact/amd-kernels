@@ -9,9 +9,7 @@ from .host import (
     topk_gather_merge_blocker,
     topk_gather_merge_comm,
     topk_gather_merge_comm_blocker,
-    topk_gather_merge_comm_unsupported_reason,
     topk_gather_merge_shapes,
-    topk_gather_merge_unsupported_reason,
 )
 
 __all__ = [

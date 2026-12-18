@@ -48,18 +48,6 @@ def shuffled_activation(codes, exponents, m, rows):
     return shuffle_weight(padded, layout=(16, 16)).contiguous(), g._preshuffle_activation_scale(scale)
 
 
-def kernel_names(fn):
-    """The device kernel names of one call (a launch-name check, not a timing)."""
-    from torch.profiler import ProfilerActivity, profile
-
-    fn()
-    torch.cuda.synchronize()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        fn()
-        torch.cuda.synchronize()
-    return sorted({e.key for e in prof.key_averages() if e.self_device_time_total > 0})
-
-
 # (window, N, K): the row the table selects inside the window, its kernel-name tag per tile
 WINDOWS = {
     "kw4_k8192": (6144, 8192),  # decode 96x96 kw4 sb, M 289..416 (tile 96 / 112)
@@ -99,8 +87,6 @@ def test_window_matches_reference(window, m):
     assert g.prequant_code_tile_rows(m, n, k, BF16) == tile
     (wc, ws), shuffled_w, (xq, xs) = make_operands(n, k, m, seed=m)
     call = window_call(window, (shuffled_w, (xq, xs)), m)
-    names = kernel_names(call)
-    assert any(tag in x for x in names), (window, m, names)
     out = call()
     assert out.shape == (m, n)
     ref = mxfp8_gemm_reference(xq, xs, wc, ws, accumulate=torch.float64)

@@ -385,15 +385,3 @@ def test_prepare_returns_the_object_or_the_reason(gfx950, monkeypatch):
 def test_off_rank_operand_keys_print_as_is(gfx950):
     reason = E.router_sigmoid_bias_topk_weight_blocker(meta(2, 896, 7168))
     assert "no kernel for (2, 896, 7168, 16)" in reason, reason
-
-
-OLD_NAMES = ["router_sigmoid_bias_topk", "router_sigmoid_bias_topk_weight", "moe_weights", "moe_sort_from_aux",
-             "quantize_moe_activations", "mxfp4_moe_experts", "latent_tail_comm", "allreduce_latent_rmsnorm_up_proj",
-             "allreduce_slots_rmsnorm_up_proj", "layer_tail_runner", "layer_tail_launch"]
-
-
-@pytest.mark.parametrize("op", OLD_NAMES)
-def test_old_names_alias_the_blockers(op):
-    old = op + ("_reason" if op.endswith("_weight") else "_unsupported_reason")
-    alias = getattr(importlib.import_module("amd_kernels.moe.latent_moe_common"), old)
-    assert alias.renamed_to == op + "_blocker" and alias.__wrapped__ is getattr(E, op + "_blocker")

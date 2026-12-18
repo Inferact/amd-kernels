@@ -6,7 +6,7 @@
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, renamed
+from amd_kernels.routes import Routes
 
 _NAMES = ("heads", "head_dim")
 _ROUTES = Routes("kda_prefill", {(12, 128): "amd_kernels.attention.kda_prefill_h12_d128"}, _NAMES)
@@ -124,6 +124,3 @@ def kda_prefill_blocker(mixed, raw_g, beta_logit, gate, A_log, dt_bias, conv_wei
     if impl not in (None, "mega", "staged"):
         return f"{_OP}: impl {impl!r} (None, 'mega' or 'staged')"
     return None
-
-
-kda_prefill_unsupported_reason = renamed(kda_prefill_blocker, "kda_prefill_unsupported_reason")

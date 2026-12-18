@@ -3,7 +3,7 @@
 """MXFP8 GEMM with the mHC post-mix epilogue (optionally plus the routed MoE add): routes a call by (N, K, routed add)
 to the shape package (``_ROUTES``)."""
 
-from amd_kernels.routes import Prepared, Routes, Rows, check, first, previous_form, renamed
+from amd_kernels.routes import Prepared, Routes, Rows, check, first
 
 _ROUTES = Routes(
     "mxfp8_postmix_gemm",
@@ -33,10 +33,6 @@ def _supported(m: int, key) -> str | None:
 
 def _faster(m: int, key) -> str | None:
     return first(_supported(m, key), _ROWS[key].blocker("mxfp8_postmix_gemm", m) if key in _ROWS else None)
-
-
-def _integer_form(m: int, n: int, k: int, routed: bool) -> str | None:
-    return _supported(m, (n, k, bool(routed)))
 
 
 def _key(weight, routed):
@@ -135,6 +131,3 @@ def prepare_mxfp8_postmix_gemm(weight, weight_scale, routed: bool, fn=None, *,
     warmup_mxfp8_postmix_gemm(w, s, bool(routed))
     fn_packed = None if fn is None else mxfp8_postmix_pack_gate_weight(fn.contiguous(), *key)
     return Mxfp8PostmixGemm(w, s, bool(routed), fn_packed)
-
-
-mxfp8_postmix_blocker = renamed(previous_form(_integer_form)(mxfp8_postmix_gemm_blocker), "mxfp8_postmix_blocker")

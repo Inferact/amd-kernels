@@ -6,7 +6,7 @@
 import torch
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, available, renamed
+from amd_kernels.routes import Routes, available
 
 _ROUTES = Routes("markov_gumbel_fused", {
     (163840, 512): "amd_kernels.sampling.markov_gumbel_fused_v163840_r512",
@@ -97,6 +97,3 @@ def markov_gumbel_fused_blocker(base, w1, w2, input_ids, anchor_idx, draft_token
     return _off_device(base=base, w1=w1, w2=w2, input_ids=input_ids, anchor_idx=anchor_idx, draft_tokens=draft_tokens,
                        idx_mapping=idx_mapping, sample_pos=sample_pos, temperature=temperature, seeds=seeds,
                        cache=cache, scratch=scratch, row_mapping=row_mapping)
-
-
-markov_gumbel_fused_unsupported_reason = renamed(markov_gumbel_fused_blocker, "markov_gumbel_fused_unsupported_reason")

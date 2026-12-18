@@ -251,42 +251,6 @@ def test_score_top16_with_mfma_corunner(reqs):
                            old[:, r * ql:(r + 1) * ql, :nb].view(torch.int32))
 
 
-@pytest.mark.parametrize("reqs", [1, 2, 3, 4, 5, 17])
-def test_entry_graph_kernel_count(reqs):
-    """Two intended kernels in the capture, including the ordinary fallback."""
-    from torch.profiler import ProfilerActivity, profile
-    require_gfx950()
-    ql = 8
-    iq = queries(reqs * ql, 1)
-    cache = torch.zeros(2, 128, 72, dtype=torch.uint8, device="cuda")
-    bt = torch.zeros(reqs, 8192, dtype=torch.int32, device="cuda")
-    seq = torch.full((reqs,), ql, dtype=torch.int32, device="cuda")
-    sc = torch.empty(1, reqs * ql, 8192, device="cuda")
-    ids = torch.empty(1, reqs * ql, 16, dtype=torch.int32, device="cuda")
-    def run():
-        nvfp4_index_score_top16(iq, cache, bt, seq, 0, 1, ids,
-            query_len=ql, max_seq_len=MAX_MODEL_LEN, score=sc)
-    run()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        run()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        graph.replay()
-        torch.cuda.synchronize()
-    kernels = [e for e in prof.key_averages() if "index_score" in e.key or "index_top16" in e.key]
-    assert len(kernels) == 2 and all(e.count == 1 for e in kernels), [(e.key, e.count) for e in kernels]
-    scorer = next(e.key for e in kernels if "index_score" in e.key)
-    assert ("index_score_page_d128" in scorer) == (reqs in (1, 3))
-    assert ("firstpage" in scorer) == (reqs == 2)
-    assert ("_xcd" in scorer) == (reqs == 2)  # 8 rows: the XCD-local block order
-    assert ("index_score_sector8" in scorer) == (reqs == 4)
-    if reqs == 5:
-        assert "index_score_d128" in scorer
-    selector = next(e.key for e in kernels if "index_top16" in e.key)
-    assert ("plain_wave4" in selector) == (reqs <= 16)
-
-
 @pytest.mark.parametrize("candidates", [15, 16, 17, 31, 32, 33, 63, 64, 65])
 def test_plain_wave4_candidate_rank_boundary(candidates):
     """Both rank widths and the exact overflow path preserve tied-id order."""

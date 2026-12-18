@@ -4,7 +4,7 @@
 of ``host.py``); an uncovered call gets a reason from ``top_p_mask_blocker``."""
 
 from .host import (available, top_p_mask, top_p_mask_blocker, top_p_mask_config_blocker, top_p_mask_shapes,
-                   top_p_mask_unsupported_reason, warmup_top_p_mask)
+                   warmup_top_p_mask)
 
 __all__ = ["available", "top_p_mask", "top_p_mask_blocker", "top_p_mask_config_blocker", "top_p_mask_shapes",
            "warmup_top_p_mask"]

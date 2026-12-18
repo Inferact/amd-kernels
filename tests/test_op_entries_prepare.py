@@ -34,7 +34,6 @@ def test_sparse_mla_and_indexer_rows(monkeypatch):
     cache = meta(8, 64, 512, dtype=F8)
     sparse = lambda m: attention.sparse_mla_decode_blocker(meta(m, 64, 512, dtype=F8), cache, *[None] * 13)  # noqa
     assert spans(sparse, (1, 768, 769)) == [1, 768]
-    assert attention.sparse_mla_decode_blocker(meta(769, 64, 512, dtype=F8), cache) is None  # previous form
     q = meta(1, 32, 64, dtype=U8)
     topk = lambda m: indexer.mxfp4_indexer_topk_blocker(meta(m, 32, 64, dtype=U8), 1, 2, meta(8, 64, 132, dtype=U8),
                                                         3, 4, 5, next_n=1, max_ctx=4096)  # noqa: E731
@@ -49,7 +48,6 @@ def test_mhc_seam_rows_and_aux():
     rows = (1, 288, 289, 512, 513, 720, 721, 4096)
     assert spans(lambda m: seam(meta(m, 4, 5120), 1, 2, 3, 4), rows) == [1, 288, 513, 720]
     assert spans(lambda m: seam(meta(m, 4, 5120), 1, 2, 3, 4, aux_mean=True), rows) == list(rows)
-    assert spans(lambda m: seam(meta(m, 4, 5120)), rows) == list(rows)  # previous form: no row ranges
 
 
 def test_postmix_rows():
@@ -154,3 +152,26 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     assert "experts per rank" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=64)
     assert "tokens per rank" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, max_tokens=2048)
     assert moe.expert_parallel_blocker(0, 8, "g", "d", **kw) is None
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw)[2] == {"epr": 48}
+    assert "no shared expert" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_expert=True)
+    ep.host.SHARED_TOKENS = 512
+    sx = {"epr": 48, "shared_expert": True}
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_expert=True)[2] == sx
+    assert "experts per rank" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=63,
+                                                             shared_expert=True)
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=62, shared_expert=True)[0] == "ep"
+    assert moe.expert_parallel_blocker(0, 8, "g", "d", **kw, experts_per_rank=63) is None
+
+    class Weights(SimpleNamespace):
+        from_row_major = classmethod(lambda cls, *a: cls(form="row_major"))
+        with_shared_expert = lambda self, *a: ("shared", self.form, a)  # noqa: E731
+
+    ep.ExpertWeights = lambda *a: Weights(form="shuffled")
+    ep.ExpertWeights.from_row_major = Weights.from_row_major
+    w = (meta(48, 4608, 2560, dtype=U8), meta(48, 4608, 160, dtype=U8), meta(48, 5120, 1152, dtype=U8),
+         meta(48, 5120, 72, dtype=U8))
+    s = (4, 5, 6, 7)
+    assert moe.fused_ep_expert_weights(*w, world=8, top_k=6).form == "row_major"
+    assert moe.fused_ep_expert_weights(*w, world=8, top_k=6, shared_expert=s) == ("shared", "row_major", s)
+    sw = moe.fused_ep_expert_weights(*w, world=8, top_k=6, shuffled=True, shared_expert=s)
+    assert sw == ("shared", "shuffled", s)

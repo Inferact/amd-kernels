@@ -9,7 +9,7 @@ package that serves it, so the caller imports no shape package:
 | op | key, read from | shape packages |
 |---|---|---|
 | `qkv_norm_rope_insert` | (head_dim, rotary_dim) of `q_norm_weight` [head_dim] and `cos_sin_cache` [rows, rotary_dim] | `norm_rope_insert_d64_rot64` |
-| `kv_norm_rope_insert_multilayer` | (head_dim, rotary_dim) of `k_norm_weight` [layers, head_dim] and `cos_sin_cache` | `norm_rope_insert_d64_rot64` |
+| `kv_norm_rope_insert_multilayer` | (head_dim, rotary_dim) of `k_norm_weight` [layers, head_dim] and `cos_sin_cache` | `norm_rope_insert_d64_rot64`, `norm_rope_insert_d128_rot128` |
 
 Head counts, layers, page size and cache dtype are the package's compile modes, not keys. The Gemma-norm packages
 (`norm_rope_fp8_insert_d128_rot64`) have another numerics contract and are not routed here. Arguments, dtypes and the

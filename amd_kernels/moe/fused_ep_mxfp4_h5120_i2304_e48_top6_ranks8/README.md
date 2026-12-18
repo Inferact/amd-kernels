@@ -11,13 +11,18 @@ AITER's shuffle layouts. No output atomics or fences, bitwise repeatable, graph 
 Per-rank row counts may differ (0 = idle rank .. 1024). `topk_ids` are physical rank-major ids (owner = `id // epr`,
 -1 pads contribute zero), so an EPLB placement only renumbers ids. Contract: `reference.py` over all ranks (cosine >=
 0.99999). Assumptions: one `epr` for all ranks, one node (xGMI, IPC pools), one call in flight per device, every rank
-calls every layer (idle ranks with 0 rows); a call returns only after every rank's GEMM2 finished.
+calls every layer (idle ranks with 0 rows); a call returns only after every rank's GEMM2 finished. Option: the layer's
+FP8 shared expert (checkpoint e4m3, e8m0 per 32 x 32 block) in the same launch on MXFP8 rows, weight 1, its slot added
+last (`reference.ep_reference(shared_expert=...)`), up to 512 tokens and rows hint (`host.SHARED_TOKENS`; above, the
+caller's own); a pool with it takes MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
 
 ## Entry points
 
-- `ExpertWeights.from_row_major`: one layer's local experts in the kernel layouts, once, before graph capture.
+- `ExpertWeights.from_row_major`: one layer's local experts in the kernel layouts (`shared_expert`: + the FP8 shared
+  expert, in new tensors: the load holds a transient copy of the local experts).
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
-  process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows.
+  process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows (`shared_expert=True`: + shared;
+  `runs_shared_expert` says per call whether it runs, else call with `w.routed()`).
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
 
 `host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count: tiles are sized for twice the rank's tokens
@@ -25,28 +30,22 @@ calls every layer (idle ranks with 0 rows); a call returns only after every rank
 
 ## Performance
 
-8 x MI355X, graph replay of 100 distinct inputs, us per call (max over ranks), median of 4 A B B A samples in one
-session (spread under 2 % except T 512-768 and single outliers); zipf = Zipf 1.2 expert popularity, hot = every route
-on rank 0. Baselines: staged = AITER MegaMoE dispatch + experts + combine (as in CI); #7788 = AITER MegaMoEV2's fused
-routes (ROCm/aiter#7788, `mega_moe_small_m.py`).
+8 x MI355X, MXFP8 rows, graph replay of 32 distinct calls over 4 weight sets (3.6 GB per rank, read cold), us per
+call (max over ranks), median of 18 rounds from two same-process A/B batches with the arm order reversed; zipf = Zipf
+1.2 expert popularity, hot = every route on rank 0. Cells: the baseline (this package's kernel on amd-kernels main
+ce97074) / this kernel / this kernel with the FP8 shared expert in the launch (up to 512 tokens); the first two
+bit-identical.
 
-| T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 512 | 768 |
-|---|---|---|---|---|---|---|---|---|---|
-| fused uniform | 46.9 | 145.0 | 155.2 | 168.2 | 178.8 | 187.8 | 228.3 | 306.0 | 354.8 |
-| staged / #7788 | 88 / 47.3 | 316 / 162 | 209 / 166 | 229 / 169 | 232 / 182 | 345 / 221 | 385 / 266 | 453 / 356 | 566 / 560 |
-| fused zipf | 41.7 | 104.4 | 135.1 | 169.1 | 227.9 | 279.6 | 425.8 | 570.2 | 768.7 |
-| #7788 zipf | 44.2 | 114.4 | 150.2 | 204.5 | 283.8 | 334.7 | 492.5 | 624.5 | 932.5 |
-| fused hot | 109.9 | 154.6 | 206.7 | 239.5 | 410.2 | 570.9 | 1033.6 | 1246.5 | 1813.0 |
-| #7788 hot | 112.7 | 167.8 | 227.4 | 311.8 | 513.5 | 621.5 | 1131 | 1495 | 2200 |
-
-No loss at any T and routing (uniform T 1 / 64 / 128 tie, 1.01-1.02x). Unequal rows per rank (one full rank + 1/8
-elsewhere, ramp, 192 / 384 tokens): 1.10-1.22x.
+| T per rank | 1 | 16 | 32 | 64 | 128 | 192 | 384 | 480 | 512 | 768 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| uniform | 49.3 / 48.9 / 48.5 | 147.4 / 145.8 / 152.2 | 159.2 / 158.2 / 166.4 | 170.6 / 170.1 / 178.5 | 181.6 / 179.3 / 188.0 | 191.9 / 189.5 / 197.2 | 234.3 / 226.7 / 232.4 | 276.9 / 250.9 / 273.4 | 306.2 / 274.5 / 301.6 | 356.6 / 325.9 / - |
+| zipf | 43.3 / 42.0 / 42.2 | 109.3 / 107.8 / 118.0 | 139.3 / 137.9 / 143.5 | 174.0 / 163.4 / 173.0 | 233.0 / 213.2 / 224.3 | 287.7 / 248.3 / 261.7 | 442.7 / 367.7 / 381.6 | 521.8 / 429.3 / 446.5 | 547.5 / 450.5 / 469.4 | 764.2 / 622.7 / - |
+| hot | 112.5 / 112.2 / 110.7 | 155.9 / 154.6 / 160.9 | 207.1 / 204.0 / 209.0 | 238.5 / 217.4 / 223.8 | 411.0 / 360.3 / 366.7 | 579.8 / 493.9 / 506.2 | 1049.1 / 911.4 / 920.2 | 1265.7 / 1148.5 / 1156.6 | 1347.6 / 1203.8 / 1215.9 | 1766.4 / 1671.8 / - |
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
-T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 44-62 % of HBM).
-Overlapping dispatch / return with the weight stream (expert-group dispatch, weight prefetch, GEMM2 mixed into GEMM1)
-did not pay off.
+T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 48-63 % of HBM).
+Overlapping dispatch / return with the weight stream (expert-group dispatch, GEMM2 mixed into GEMM1) did not pay off.
 
 ## Tests
 
@@ -57,4 +56,4 @@ AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8
 ```
 
 Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`; skipped with fewer, `AKR_OVERSUBSCRIBE=1` runs a
-plumbing check only); the test takes 37 s warm. `benchmark_timeline.py` prints the per-rank phase timeline.
+plumbing check only); the tests take 38 s warm. `benchmark_timeline.py` prints the per-rank phase timeline.

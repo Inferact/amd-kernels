@@ -6,10 +6,8 @@ package that serves it (``_ROUTES`` of ``host.py``), imported on first use, and 
 from .host import (
     allreduce_attnres_rmsnorm_blocker,
     allreduce_attnres_rmsnorm_shapes,
-    allreduce_attnres_rmsnorm_unsupported_reason,
     attnres_comm,
     attnres_comm_blocker,
-    attnres_comm_unsupported_reason,
     available,
     prepare_attnres_comm,
 )

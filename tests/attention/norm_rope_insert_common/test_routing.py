@@ -76,7 +76,8 @@ def test_reason_and_kernel_take_the_op_arguments(name, mod, op, reason, args, ex
 
 def test_shapes_are_the_table_keys():
     assert E.qkv_norm_rope_insert_shapes() == frozenset(qkv._ROUTES.hosts) == {(64, 64)}
-    assert E.kv_norm_rope_insert_multilayer_shapes() == frozenset(multilayer._ROUTES.hosts) == {(64, 64)}
+    assert E.kv_norm_rope_insert_multilayer_shapes() == frozenset(multilayer._ROUTES.hosts) == {
+        (64, 64), (128, 128)}
 
 
 @pytest.mark.parametrize("cache", [U8, torch.float8_e4m3fn, BF])

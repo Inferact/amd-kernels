@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 
 from amd_kernels import routes
-from amd_kernels.routes import Routes, prepare, renamed
+from amd_kernels.routes import Routes, prepare
 
 from .routing import built_for
 
@@ -124,7 +124,3 @@ def lse_combine_vup_blocker(comm, attn_out, lse, w_uv_t, out, seq_lens=None, que
 def lse_combine_vup_kernel(*args, **kwargs):
     """The routed ``amd_kernels.warm_up`` entry (``.entry``) for these arguments."""
     return _routed(args[0] if args else kwargs["comm"]).dcp8_lse_combine_vup
-
-
-lse_combine_comm_unsupported_reason = renamed(lse_combine_comm_blocker, "lse_combine_comm_unsupported_reason")
-lse_combine_vup_unsupported_reason = renamed(lse_combine_vup_blocker, "lse_combine_vup_unsupported_reason")

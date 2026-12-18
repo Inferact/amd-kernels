@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -77,9 +78,9 @@ def entry_targets(root, entry, rows):
     return out
 
 
-def changed_entries(root, base):
+def changed_entries(root, base, rev="HEAD"):
     files = subprocess.run(
-        ["git", "-C", str(root), "diff", "--name-only", base, "HEAD"], check=True, capture_output=True, text=True
+        ["git", "-C", str(root), "diff", "--name-only", base, rev], check=True, capture_output=True, text=True
     ).stdout.split()
     picked = set()
     for f in files:
@@ -97,18 +98,44 @@ def changed_entries(root, base):
     return picked
 
 
+def _shard_targets(planned, shard_id, num_shards):
+    """Partition planned targets across ``num_shards`` shards, balancing each GPU tier while keeping
+    all test files of the same kernel entry on the same shard for JIT cache locality."""
+    if num_shards < 1 or not (0 <= shard_id < num_shards):
+        sys.exit(f"invalid shard {shard_id}/{num_shards}")
+    if num_shards == 1:
+        return planned
+    by_tier = {}
+    for row in planned:
+        tid, gpus = row[0], row[1]
+        parts = tid.split("/")
+        entry = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else tid
+        by_tier.setdefault(gpus, {}).setdefault(entry, []).append(row)
+    buckets = [[] for _ in range(num_shards)]
+    totals = [0] * num_shards
+    for gpus in sorted(by_tier, reverse=True):
+        tier_counts = [0] * num_shards
+        groups = sorted(by_tier[gpus].items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        for _entry, group in groups:
+            idx = min(range(num_shards), key=lambda i: (tier_counts[i], totals[i], i))
+            buckets[idx].extend(group)
+            tier_counts[idx] += len(group)
+            totals[idx] += len(group)
+    return buckets[shard_id]
+
+
 def plan(a):
     every = entries(ROOT)
     if a.mode == "all":
         picked = set(every)
     else:
-        picked = changed_entries(ROOT, a.base)
+        picked = changed_entries(ROOT, a.base, a.rev)
         picked = set(every) if picked is None else picked
     rows = manifest(ROOT)
     unknown = [p for p in rows if not (p in every or (p.endswith(".py") and (ROOT / "tests" / p).is_file()))]
     if unknown:
         sys.exit(f"tools/ci/targets.tsv names no entry or test file: {unknown}")
-    print("repo\t1\tpython3 -m pytest tests/test_*.py -q\t")
+    planned = [("repo", 1, "python3 -m pytest tests/test_*.py -q", "")]
     for entry in every:
         if entry not in picked:
             continue
@@ -116,11 +143,66 @@ def plan(a):
             if gpus is None:
                 print(f"skip {tid}: {command}", file=sys.stderr)
                 continue
-            print(f"{tid}\t{gpus}\t{command}\t{pre}")
+            planned.append((tid, gpus, command, pre))
+    for tid, gpus, command, pre in _shard_targets(planned, a.shard_id, a.num_shards):
+        print(f"{tid}\t{gpus}\t{command}\t{pre}")
 
 
 def slug(target_id):
     return re.sub(r"[^A-Za-z0-9_.-]", "_", target_id)
+
+
+def _sync_tree(base: Path, tree: Path, *, use_installed: bool) -> None:
+    """Copy ``base`` into an isolated per-target tree with empty JIT caches. With ``use_installed``, omit the
+    checkout's ``amd_kernels`` package so ``import amd_kernels`` resolves strictly from the environment's site-packages."""
+    excludes = [".cache", ".git"] + (["amd_kernels"] if use_installed else [])
+    if shutil.which("rsync"):
+        tree.mkdir(parents=True, exist_ok=True)
+        cmd = ["rsync", "-a", "--delete", *(f"--exclude=/{e}" for e in excludes), f"{base}/", f"{tree}/"]
+        subprocess.run(cmd, check=True)
+        return
+    if tree.exists():
+        shutil.rmtree(tree)
+    base_resolved = base.resolve()
+    drop = set(excludes)
+
+    def _ignore(src, names):
+        return [n for n in names if n in drop] if Path(src).resolve() == base_resolved else []
+
+    shutil.copytree(base, tree, symlinks=True, ignore=_ignore)
+
+
+def _wrap_command(runner: str, tree: Path, command: str) -> list[str]:
+    if runner == "direct":
+        return ["bash", "-c", f"cd {shlex.quote(str(tree))} && source env.sh && {command}"]
+    return [str(tree / "tools/enroot_test.sh"), "bash", "-c", command]
+
+
+def _detect_cards(runner: str, env0: dict) -> list[str]:
+    raw = (os.environ.get("ROCR_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES")
+           or os.environ.get("HIP_VISIBLE_DEVICES") or "")
+    cards = [c for c in raw.split(",") if c]
+    if cards:
+        return cards
+    if runner == "direct":
+        out = subprocess.run(
+            ["python3", "-c", "import torch; print(torch.cuda.device_count())"],
+            env=env0, capture_output=True, text=True,
+        )
+        if out.returncode == 0 and out.stdout.strip().isdigit() and int(out.stdout.strip()) > 0:
+            return [str(i) for i in range(int(out.stdout.strip()))]
+    return [str(i) for i in range(8)]
+
+
+def _strip_tree_from_pythonpath(env: dict, base: Path) -> None:
+    if "PYTHONPATH" not in env:
+        return
+    skip = {str(base), str(base.resolve())}
+    kept = [p for p in env["PYTHONPATH"].split(os.pathsep) if p and p not in skip and str(Path(p).resolve()) not in skip]
+    if kept:
+        env["PYTHONPATH"] = os.pathsep.join(kept)
+    else:
+        env.pop("PYTHONPATH", None)
 
 
 def run(a):
@@ -130,9 +212,17 @@ def run(a):
     for line in Path(a.targets).read_text().splitlines():
         tid, gpus, command, *rest = line.split("\t")
         targets.append(dict(id=tid, gpus=int(gpus), command=command, precompile=rest[0] if rest else ""))
-    cards = os.environ.get("ROCR_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES") or ""
-    cards = [c for c in cards.split(",") if c] or [str(i) for i in range(8)]
-    durations = json.loads(Path(a.durations).read_text()) if Path(a.durations).is_file() else {}
+    trees = Path(a.trees)
+    base = Path(a.tree)
+    env0 = {k: v for k, v in os.environ.items() if k not in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")}
+    if a.runner == "direct":
+        env0.setdefault("AKR_STRICT_ENV", "1")
+    if env0.get("AKR_FLYDSL_CACHE_DIR"):
+        Path(env0["AKR_FLYDSL_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+    if a.use_installed:
+        _strip_tree_from_pythonpath(env0, base)
+    cards = _detect_cards(a.runner, env0)
+    durations = json.loads(Path(a.durations).read_text()) if a.durations and Path(a.durations).is_file() else {}
     for t in targets:
         if t["gpus"] > len(cards):
             sys.exit(f"{t['id']} needs {t['gpus']} GPUs, the job has {len(cards)}")
@@ -145,14 +235,22 @@ def run(a):
     # two ~210 s compile tests start 30 s late
     pending = sorted((t for t in targets if t["gpus"]), key=lambda t: (t["est"] <= LONG_S, -t["gpus"], -t["est"]))
     waiting = {t["id"] for t in targets if t["precompile"]}  # targets whose precompile has not ended
-    trees = Path(a.trees)
-    base = Path(a.tree)
-    env0 = {k: v for k, v in os.environ.items() if k not in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")}
 
     # the image and the container, once, before any target starts (concurrent first starts would race)
     env = dict(env0, ROCR_VISIBLE_DEVICES=",".join(cards))
     check = f"import torch; n = torch.cuda.device_count(); print('visible GPUs', n); assert n == {len(cards)}, n"
-    if subprocess.run([str(base / "tools/enroot_test.sh"), "python3", "-c", check], env=env).returncode:
+    if a.use_installed:
+        check = (
+            f"import pathlib, amd_kernels, torch; p = pathlib.Path(amd_kernels.__file__).resolve(); "
+            f"print('installed amd_kernels', p); "
+            f"assert not p.is_relative_to(pathlib.Path({str(base.resolve())!r})), p; "
+            f"n = torch.cuda.device_count(); print('visible GPUs', n); assert n == {len(cards)}, n"
+        )
+    if a.runner == "direct":
+        preflight = subprocess.run(["python3", "-c", check], env=env, cwd="/")
+    else:
+        preflight = subprocess.run([str(base / "tools/enroot_test.sh"), "python3", "-c", check], env=env)
+    if preflight.returncode:
         (out / "summary.json").write_text(json.dumps(dict(error="GPU visibility check failed")))
         sys.exit(97)
 
@@ -161,11 +259,9 @@ def run(a):
         t = job.get("of", job)
         tree = trees / slug(t["id"])
         if not t.get("tree"):
-            tree.mkdir(parents=True, exist_ok=True)
-            # no JIT cache survives from an earlier run, so every target compiles what it tests (--delete drops the
-            # old .cache); its precompile fills that tree's cache in this run, from the same sources, and the target
-            # reuses it
-            subprocess.run(["rsync", "-a", "--delete", f"{base}/", f"{tree}/"], check=True)
+            # no JIT cache survives from an earlier run, so every target compiles what it tests; its precompile
+            # fills that tree's cache in this run, from the same sources, and the target reuses it
+            _sync_tree(base, tree, use_installed=a.use_installed)
             t["tree"] = str(tree)
         pre = "of" in job
         command = (t["command"] if t["precompile"] == "same" else t["precompile"]) if pre else t["command"]
@@ -183,7 +279,7 @@ def run(a):
         log.write(f"$ ROCR_VISIBLE_DEVICES={','.join(job_cards)} {command}\n")
         log.flush()
         job["proc"] = subprocess.Popen(
-            [str(tree / "tools/enroot_test.sh"), "bash", "-c", command],
+            _wrap_command(a.runner, tree, command),
             env=dict(env0, ROCR_VISIBLE_DEVICES=",".join(job_cards)),
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
@@ -235,8 +331,16 @@ def run(a):
                 print(f"{time.strftime('%H:%M:%S')} precompiled {t['id']} (rc {rc}) in {seconds} s", flush=True)
                 continue
             j["rc"], j["seconds"] = rc, seconds
+            if a.runner == "direct" and j.get("tree"):
+                shutil.rmtree(j["tree"], ignore_errors=True)
             done.append(j)
             print(f"{time.strftime('%H:%M:%S')} done  {j['id']} rc {rc} in {seconds} s", flush=True)
+            if rc:
+                log_path = out / (slug(j["id"]) + ".log")
+                if log_path.is_file():
+                    tail = log_path.read_text(errors="replace").splitlines()[-40:]
+                    print(f"--- failure tail: {j['id']} ---\n" + "\n".join(tail) + "\n--- end failure tail ---",
+                          flush=True)
     keep = ("id", "gpus", "command", "cards", "rc", "seconds", "precompile", "precompile_rc", "precompile_seconds")
     (out / "summary.json").write_text(json.dumps([{k: t.get(k) for k in keep} for t in done], indent=1))
     sys.exit(1 if any(t["rc"] for t in done) else 0)
@@ -254,11 +358,11 @@ def report(a):
     out = Path(a.out)
     s = out / "summary.json"
     if not s.is_file():
-        print(f"No summary in {out}: the Slurm job did not finish (see slurm.log there).")
+        print(f"No summary in {out}: the test job did not finish.")
         sys.exit(1)
     data = json.loads(s.read_text())
     if isinstance(data, dict):
-        print(f"The Slurm job stopped before the tests: {data.get('error')}.")
+        print(f"The test job stopped before the tests: {data.get('error')}.")
         sys.exit(1)
     bad = [t for t in data if t["rc"]]
     print(f"### Kernel tests: {len(data) - len(bad)} / {len(data)} targets passed\n")
@@ -289,12 +393,19 @@ def main():
     p = sub.add_parser("plan")
     p.add_argument("--mode", choices=["changed", "all"], required=True)
     p.add_argument("--base", default="origin/main")
+    p.add_argument("--rev", default="HEAD")
+    p.add_argument("--shard-id", type=int, default=0)
+    p.add_argument("--num-shards", type=int, default=1)
     r = sub.add_parser("run")
     r.add_argument("--targets", required=True)
     r.add_argument("--tree", required=True, help="the unpacked snapshot on the node-local disk")
     r.add_argument("--trees", required=True, help="node-local dir for the per-target copies")
     r.add_argument("--out", required=True)
-    r.add_argument("--durations", required=True)
+    r.add_argument("--durations", default="")
+    r.add_argument("--runner", choices=["enroot", "direct"], default="enroot",
+                   help="enroot: via tools/enroot_test.sh; direct: run inside the current container environment")
+    r.add_argument("--use-installed", action="store_true",
+                   help="omit amd_kernels/ from per-target copies so tests import the installed package")
     q = sub.add_parser("report")
     q.add_argument("--out", required=True)
     q.add_argument("--durations")
