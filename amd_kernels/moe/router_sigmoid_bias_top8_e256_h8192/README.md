@@ -29,15 +29,10 @@ MI355X, graph replay, median us; decode: 80 cold gate copies, prefill: 4 (`bench
 the server runs for this layer today (gate GEMM, top-8 and the experts' sort + quant as separate launches; above 1024
 rows the experts' quant launch and their device-side torch sort).
 
-| n | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 | 336 | 448 |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| baseline | 10.0 | 11.3 | 13.8 | 16.3 | 17.1 | 17.3 | 17.3 | 18.2 | 22.1 | 22.7 | 22.5 |
-| this | 8.0 | 8.1 | 8.2 | 8.6 | 9.6 | 10.0 | 11.1 | 12.9 | 15.2 | 16.6 | 19.8 |
-
-| n | 2048 | 4096 | 8192 | 16384 | 32768 |
-|---|---|---|---|---|---|
-| baseline | 222.2 | 250.1 | 302.6 | 411.7 | 616.0 |
-| this | 133.9 | 139.0 | 159.6 | 187.4 | 414.2 |
+| n | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 | 336 | 448 | 2048 | 4096 | 8192 | 16384 | 32768 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| baseline | 10.0 | 11.3 | 13.8 | 16.3 | 17.1 | 17.3 | 17.3 | 18.2 | 22.1 | 22.7 | 22.5 | 222.2 | 250.1 | 302.6 | 411.7 | 616.0 |
+| this | 8.0 | 8.1 | 8.2 | 8.6 | 9.6 | 10.0 | 11.1 | 12.9 | 15.2 | 16.6 | 19.8 | 133.9 | 139.0 | 159.6 | 187.4 | 414.2 |
 
 From 449 to 1024 rows the routing launch (about 130 us below 4096 rows: each workgroup streams the whole gate) loses
 to the experts' fused sort path: callers keep theirs there.

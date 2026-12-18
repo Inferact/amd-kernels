@@ -64,6 +64,8 @@ def config_for(n: int, k: int, mt: int) -> tuple:
 
 def _geometry(n: int, k: int, mt: int, cfg: tuple, mtiles: int):
     wn, wk, ng, s, _, _ = cfg
+    if s == 1:  # the tile stores its output directly: no split-K slab or counters
+        return 0, 0
     return slab_floats(n, mt, wn, wk, ng, s, mtiles), mtiles * -(-(n // 16) // (wn * ng))
 
 
@@ -73,7 +75,7 @@ def _workspace(dev: torch.device, n: int, k: int, mt: int, cfg: tuple, mtiles: i
     ws = _WORKSPACE.get(key)
     if ws is None:
         ws = (torch.empty(max(slab_floats, 1), dtype=torch.float32, device=dev),
-              torch.zeros(counters * 32, dtype=torch.int32, device=dev))
+              torch.zeros(max(counters * 32, 1), dtype=torch.int32, device=dev))
         _WORKSPACE[key] = ws
     return ws
 
@@ -123,7 +125,8 @@ def new_workspace(dev: torch.device, n: int, k: int, m: int) -> tuple:
     """A private (slab, counters) pair for calls of (n, k) with up to ``m`` rows."""
     mt, cfg = config_for(n, k, m_tier(m))
     slab_floats, counters = _geometry(n, k, mt, cfg, -(-m // (16 * mt)))
-    return torch.empty(slab_floats, dtype=torch.float32, device=dev), torch.zeros(counters * 32, dtype=torch.int32, device=dev)
+    return (torch.empty(max(slab_floats, 1), dtype=torch.float32, device=dev),
+            torch.zeros(max(counters * 32, 1), dtype=torch.int32, device=dev))
 
 
 def _mode(x, wp, out=None, *, workspace=None):

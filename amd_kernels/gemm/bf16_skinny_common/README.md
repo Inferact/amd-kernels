@@ -19,7 +19,7 @@ the last workgroup of a tile, no output atomics). The tile (`wn`, `wk`, `ng`, `s
   `amd_kernels.warm_up` entry: the first call compiles every tile variant of the shape and allocates its split-K
   workspaces); one in-flight call per shape and device unless the caller passes its own `workspace`.
 - `warmup_bf16_linear`: the same warm-up, explicitly. `supports`, `prefers_stock`: shape known / the stock op measured
-  as fast as the kernel at that row count (`STOCK_FASTER`: small K at M >= 65-128, qkv_a, lm_head at M 65-128; Ergo's wo up to 768 rows).
+  as fast as the kernel at that row count (`STOCK_FASTER`: small K at M >= 65-128, qkv_a, lm_head at M 65-128; Ergo's wo at 57-96 and 145-192 rows, and above 768).
 - Assumption: workgroup b runs on XCD b % 8 (the split-K tiles are exchanged through one XCD's L2; checked by
   `tests/.../test_xcd_placement.py`). `kernel.py` documents the tile; `host.py` maps M to a tier.
 
@@ -51,7 +51,7 @@ Ergo `wo` 8192x1024, same method, M -> this / stock us: 7 4.40 / 7.13, 14 4.43 /
 384 10.02 / 12.31, 448 10.99 / 12.51, 512 11.89 / 13.18, 640 15.10 / 16.13, 768 16.12 / 17.75.
 
 ## Tests
-- `python3 -m pytest tests/gemm/bf16_skinny_common -q` (every shape x 24 row counts against the fp64 reference,
+- `python3 -m pytest tests/gemm/bf16_skinny_common -q` (every shape x 26 row counts against the fp64 reference,
   bitwise repeats, NaN / inf, graph replays after the warm-up with no compile, XCD placement)
 - `python3 benchmarks/gemm/bf16_skinny_common/benchmark_linear.py [--shapes N,K ...] [--rows M ...]`
 - `python3 benchmarks/gemm/bf16_skinny_common/sweep_tiles.py --shape N,K [--rows M ...]` (the tile per row count)

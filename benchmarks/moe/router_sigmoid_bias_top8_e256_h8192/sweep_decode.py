@@ -13,7 +13,7 @@ bits = struct.unpack("<i", struct.pack("<f", 2.828))[0]
 bias = (torch.randn(256, device=dev) * 0.05).float()
 ws = [shuffle_weight((torch.randn(256, 8192, device=dev) * 0.02).to(torch.bfloat16)) for _ in range(80)]
 splits = [(8, 1), (16, 1), (32, 1), (8, 2), (16, 2), (32, 2), (8, 4), (16, 4), (8, 8), (16, 8)]
-LDS_X_MAX = 144 * 1024  # of the 160 KiB LDS: the x tile's bytes, the rest (sort table, bias, flags) stays under 16 KiB
+LDS_X_MAX = 144 * 1024  # of the 160 KiB LDS: the x tile's bytes, the rest (sort table, bias) stays under 16 KiB
 for m in [int(v) for v in sys.argv[1:]] or [7, 28, 56, 72, 112, 144, 224, 288, 304, 336, 384, 448]:
     mt = (m + 15) // 16; bm = 16 if m <= 256 else 32; rows = max_blocks(m, bm) * bm
     x = torch.randn(m, 8192, device=dev).to(torch.bfloat16)

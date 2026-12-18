@@ -19,6 +19,8 @@ def test_blocker():
     assert moe.expert_routing_blocker(meta(72, 8192), w, b, 8) is None
     assert moe.expert_routing_blocker(meta(16384, 8192), w, b, 8) is None
     assert "faster" in moe.expert_routing_blocker(meta(512, 8192), w, b, 8)
+    assert moe.expert_routing_blocker(meta(448, 8192), w, b, 8, sort=False) is None
+    assert "faster" in moe.expert_routing_blocker(meta(1025, 8192), w, b, 8, sort=False)
     assert "no kernel" in moe.expert_routing_blocker(meta(72, 7168), meta(256, 7168), b, 8)
     assert "no kernel" in moe.expert_routing_blocker(meta(72, 8192), w, b, 6)
     assert "fp32" in moe.expert_routing_blocker(meta(72, 8192), w, meta(256), 8)
