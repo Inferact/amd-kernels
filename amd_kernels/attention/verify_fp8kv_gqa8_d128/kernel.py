@@ -499,22 +499,32 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                 ngroups = (interior - begin) // NS
                 mid = begin + ngroups * NS
                 tail_groups = (end - mid + NS - 1) // NS
-                slots0 = []
-                for j in range_constexpr(NS):
-                    cj = clamp(begin + j)
-                    slots0.extend(issue(cj, page_id(cj)))
-                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
-                qf = []
-                # Q rows (position, head) of this KV head, 16-byte pieces lane-linear into LDS, once per workgroup
+                pid0 = [page_id(clamp(begin + j)) for j in range_constexpr(NS)]
+                _fence()
+                # Q rows (position, head) of this KV head, 16-byte pieces lane-linear into LDS, once per workgroup.
+                # Loaded after the first page ids and before the KV (vmcnt retires in issue order, so the Q stores'
+                # waits then leave the KV loads in flight); a lane past the last piece loads it again and stores nothing.
+                q_put = []
                 for k in range_constexpr((QITEMS + 64 * waves - 1) // (64 * waves)):
                     item = tx + k * (64 * waves)
-                    if fx.const_expr(QITEMS % (64 * waves) == 0) or item < QITEMS:
-                        r_q = item // (D * 2 // 16)
-                        piece = item % (D * 2 // 16)
-                        src = (req * QL + r_q // HG) * i32_q_s + (kvh * HG + r_q % HG) * D + piece * 8
-                        raw4 = buffer_ops.buffer_load(qr, src // 2, vec_width=4, dtype=fx.Int32)
-                        fx.ptr_store(Vec(raw4), vptr + fx.Int64(Q0 + r_q * QROW_B + piece * 16))
+                    full = (k + 1) * 64 * waves <= QITEMS
+                    it = item if full else (item < QITEMS).select(item, fx.Int32(QITEMS - 1))
+                    r_q = it // (D * 2 // 16)
+                    piece = it % (D * 2 // 16)
+                    src = (req * QL + r_q // HG) * i32_q_s + (kvh * HG + r_q % HG) * D + piece * 8
+                    q_put.append((item, full, Q0 + r_q * QROW_B + piece * 16,
+                                  buffer_ops.buffer_load(qr, src // 2, vec_width=4, dtype=fx.Int32)))
+                _fence()
+                slots0 = []
+                for j in range_constexpr(NS):
+                    slots0.extend(issue(clamp(begin + j), pid0[j]))
+                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
+                _fence()
+                for item, full, q_lds, raw4 in q_put:
+                    if fx.const_expr(full) or item < QITEMS:
+                        fx.ptr_store(Vec(raw4), vptr + fx.Int64(q_lds))
                 fx.gpu.barrier()
+                qf = []
                 for nt in range_constexpr(NT):
                     n = li + 16 * nt
                     r_q = col_tok(n) * HG + n % HG
