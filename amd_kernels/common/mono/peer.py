@@ -50,35 +50,39 @@ class PeerBuffer:
         from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap
 
         self._heap = UncachedIpcHeap
-        self.local = UncachedIpcHeap.alloc_uncached(nbytes)
-        # a view, not an owner: close() frees the memory under it
-        self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
         self.rank = rank
         self._opened: list[int] = []
-        addresses = [self.local]
-        if npes > 1:
-            handles = UncachedIpcHeap.gather_object_list_via_broadcast(
-                group, UncachedIpcHeap.get_mem_handle_bytes(self.local)
-            )
-            addresses, failure = [], None
-            try:
-                for peer, handle in enumerate(handles):
-                    if peer == rank:
-                        addresses.append(self.local)
-                    else:
-                        base = UncachedIpcHeap.open_mem_handle(handle)
-                        self._opened.append(base)
-                        addresses.append(base)
-            except RuntimeError as err:  # every rank must still reach the agreement
-                failure = err
-            if not tp_agree(failure is None, group):
-                self.close()
-                raise RuntimeError(
-                    "peer memory handshake failed on "
-                    f"{'this' if failure else 'another'}"
-                    " TP rank"
-                ) from failure
-        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
+        self.local = UncachedIpcHeap.alloc_uncached(nbytes)
+        try:
+            # a view, not an owner: close() frees the memory under it
+            self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
+            addresses = [self.local]
+            if npes > 1:
+                handles = UncachedIpcHeap.gather_object_list_via_broadcast(
+                    group, UncachedIpcHeap.get_mem_handle_bytes(self.local)
+                )
+                addresses, failure = [], None
+                try:
+                    for peer, handle in enumerate(handles):
+                        if peer == rank:
+                            addresses.append(self.local)
+                        else:
+                            base = UncachedIpcHeap.open_mem_handle(handle)
+                            self._opened.append(base)
+                            addresses.append(base)
+                except RuntimeError as err:  # every rank must still reach the agreement
+                    failure = err
+                if not tp_agree(failure is None, group):
+                    raise RuntimeError(
+                        "peer memory handshake failed on "
+                        f"{'this' if failure else 'another'}"
+                        " TP rank"
+                    ) from failure
+            self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
+            self.host_addresses = tuple(addresses)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         """Close the peer mappings and free the local buffer; idempotent. Only once no
@@ -90,6 +94,7 @@ class PeerBuffer:
             self.bytes = None
             self._heap.free_device_mem(self.local)
             self.local = 0
+        self.host_addresses = ()
 
 
 # Decisions every TP rank must take alike.

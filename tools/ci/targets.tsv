@@ -12,6 +12,8 @@
 # target alone (ci.py). A precompile command may use `-n`: it runs on the shared compile card, which runs only
 # compile-only work, and FlyDSL compiles in parallel only in separate processes (it holds the GIL).
 attention/dcp8_lse_combine_vup_mla_h12_kv512/test_combine.py	8
+attention/dcp8_context_gather_mla_idx/test_gather.py	8
+attention/dcp8_context_gather_mla_idx/test_compile.py	compile
 attention/dcp8_lse_combine_vup_mla_h12_kv512/test_warm_up.py	8
 attention/dcp8_q_bproj_wuk_gather_h96_kv512/test_compile.py	8
 attention/dcp8_q_bproj_wuk_gather_h96_kv512/test_query_gather.py	8

@@ -161,6 +161,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128`](attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128/README.md):
   Ergo TP8 attention prologue: QKV GEMM (N 1280, K 8192) + q / k RMS norm + interleaved RoPE + bf16 / e4m3 K / V
   insert, 1-512 rows, one launch.
+- [`attention/dcp8_context_gather_mla_idx`](attention/dcp8_context_gather_mla_idx/README.md):
+  eight-rank direct peer gather for MLA and indexer context rows.
 - [`attention/fp8kv_prefill_common`](attention/fp8kv_prefill_common/README.md): the paged FP8-KV prefill attention
   entry, routed by (query dtype, head_dim, query heads per KV head, page size).
 - [`attention/fp8kv_prefill_bf16mfma_gqa8_d128_p32`](attention/fp8kv_prefill_bf16mfma_gqa8_d128_p32/README.md):
