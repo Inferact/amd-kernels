@@ -8,10 +8,11 @@ given), dispatch to the owner ranks, gate-only GEMM1 with `relu(g)^2` and MXFP8 
 return of each unweighted bf16 route row to the token's rank as its tile finishes. The combine on the token's rank
 normalizes each slot with its expert's scale (`bf16(y * rsqrt(mean(y^2) + eps) * scale[e])`), weights it and sums a
 token's 8 slots in slot order (fp32, one rounding). Out: bf16 `[rows, 8192]`. Weights MXFP4 in AITER's
-`shuffle_weight_a16w4` / `shuffle_scale_a16w4` layouts with `gate_up=False`; `norm_scale` is the `[epr * world, 8192]`
-FP32 table of every rank's experts. No output atomics, bitwise repeatable, graph capturable. Per-rank row counts may
-differ (0 = idle rank .. 1024); `topk_ids` are physical rank-major ids (-1 pads contribute zero). Contract:
-`reference.py` over all ranks (cosine >= 0.99999, each row >= 0.9999). Protocol and assumptions as
+`shuffle_weight_a16w4` / `shuffle_scale_a16w4` layouts with `gate_up=False`, or w2's codes in the row layout of
+`moe/mxfp4_relu2_norm_h8192_i4096_e32_top8` (`ExpertWeights.w2_rows`, same output bits); `norm_scale` is the
+`[epr * world, 8192]` FP32 table of every rank's experts. No output atomics, bitwise repeatable, graph capturable.
+Per-rank row counts may differ (0 = idle rank .. 1024); `topk_ids` are physical rank-major ids (-1 pads contribute
+zero). Contract: `reference.py` over all ranks (cosine >= 0.99999, each row >= 0.9999). Protocol and assumptions as
 `moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`: one `epr` for all ranks, one node, one call in flight per device,
 every rank calls every layer.
 

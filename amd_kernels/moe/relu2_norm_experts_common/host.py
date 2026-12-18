@@ -61,7 +61,7 @@ def prepare_relu2_norm_expert_weights(w13, w13_scale, w2, w2_scale, top_k: int, 
                                       tokens: int = 1, w2_rows: bool = False):  # fmt: skip
     """``relu2_norm_expert_weights``, or the reason no package serves these experts for up to ``tokens`` rows.
     ``shuffled`` and ``w2_rows``: re-lay ``w2`` into the row layout in place (no second copy; the tensor then serves
-    this op only)."""
+    this op and ``relu2_norm_expert_parallel``, whose weights take ``w2_rows`` too)."""
     hidden, inter, top_k = _key(w13, top_k)
 
     def make():

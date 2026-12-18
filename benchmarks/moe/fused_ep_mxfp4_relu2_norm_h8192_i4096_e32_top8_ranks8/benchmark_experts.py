@@ -8,11 +8,15 @@ back; us per call = max over the ranks; the rounds run A B ... B A over the rout
 on rank 0, every route on the token's own rank) and then over per-rank token counts (``--imb``: one rank with T, the
 others T / 8; or T (r + 1) / 8). The weights (1 GB per rank) are shared by all calls and exceed the last-level cache.
 
+``--w2-rows on``: w2 in the row layout of ``moe/mxfp4_relu2_norm_h8192_i4096_e32_top8`` (``ExpertWeights.w2_rows``);
+``both``: the two layouts of the same weights as arms of the same rounds (A B ... B A over route x layout).
+
 ``--baseline``: the staged path a DP + EP deployment runs without it (vLLM's all-gather / reduce-scatter EP): RCCL
 all-gather of the bf16 rows, ids and weights, this rank's experts on every gathered token
 (``moe/mxfp4_relu2_norm_h8192_i4096_e32_top8``, routes of other ranks masked), RCCL reduce-scatter of the outputs.
 """
 import argparse
+import dataclasses
 import json
 import os
 
@@ -23,7 +27,7 @@ EPR, TOPK, H, I = 32, 8, 8192, 4096
 EPS = 1e-12
 
 
-def make_weights(rank, dev):
+def make_weights(rank, dev, w2_rows=False):
     from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import ExpertWeights
 
     g = torch.Generator(device=dev).manual_seed(9000 + rank)
@@ -31,8 +35,14 @@ def make_weights(rank, dev):
     def rnd(lo, hi, shape):
         return torch.randint(lo, hi, shape, dtype=torch.uint8, device=dev, generator=g)
 
-    return ExpertWeights.from_row_major(rnd(0, 256, (EPR, I, H // 2)), rnd(115, 121, (EPR, I, H // 32)),
-                                        rnd(0, 256, (EPR, H, I // 2)), rnd(115, 121, (EPR, H, I // 32)))
+    w = ExpertWeights.from_row_major(rnd(0, 256, (EPR, I, H // 2)), rnd(115, 121, (EPR, I, H // 32)),
+                                     rnd(0, 256, (EPR, H, I // 2)), rnd(115, 121, (EPR, H, I // 32)))
+    if w2_rows:
+        from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.host import w2_shuffled_to_rows_
+
+        w2_shuffled_to_rows_(w.w2)
+        w = dataclasses.replace(w, w2_rows=True)
+    return w
 
 
 def make_norm_scale(world, dev):
@@ -131,6 +141,9 @@ def main():
                         help="the token count --hint scales: the rank's, or the mean / max over the ranks")
     parser.add_argument("--baseline", action="store_true", help="the staged all-gather / reduce-scatter path")
     parser.add_argument("--fp8-return", action="store_true", help="expert outputs travel back as MXFP8")
+    parser.add_argument("--w2-rows", choices=("off", "on", "both"), default="off",
+                        help="w2 in the row layout; both: the two layouts as arms of the same rounds")
+    parser.add_argument("--rounds", type=int, default=1, help="A B ... B A rounds")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     rank, world, local = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
@@ -140,7 +153,9 @@ def main():
     from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import ExpertParallel
     from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8.reference import quantize_mxfp8
 
-    w = make_weights(rank, dev)
+    layouts = {"off": [False], "on": [True], "both": [False, True]}[args.w2_rows]
+    wts = {lay: make_weights(rank, dev, lay) for lay in layouts}
+    w = wts[layouts[0]]
     ns = make_norm_scale(world, dev)
     if args.baseline:
         from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import ExpertWeights as SingleWeights
@@ -154,7 +169,8 @@ def main():
                                           rnd(0, 256, (EPR, H, I // 2)), rnd(115, 121, (EPR, H, I // 32)))
         staged = Staged(rank, world, dist.new_group(backend="nccl"), dev, sw)
         ns_local = ns[rank * EPR:(rank + 1) * EPR].contiguous()
-        del w
+        del w, wts
+        layouts = [False]
     else:
         ep = ExpertParallel(rank, world, dist.group.WORLD, dev)
     scenarios = [(str(t), [t] * world) for t in map(int, args.tokens.split(",")) if t]
@@ -171,7 +187,9 @@ def main():
     for label, counts in scenarios:
         routes = args.routes.split(",") if not label.startswith("imb_") else ["uniform"]
         graphs = {}
-        for route in routes:
+        for route, lay in [(r, lay) for r in routes for lay in layouts]:
+            if not args.baseline:
+                w = wts[lay]
             xs, ws, ids = make_inputs(counts[rank], route, rank, world, dev, args.ninputs, 5000)
             base = {"own": counts[rank], "mean": -(-sum(counts) // world), "max": max(counts)}[args.hint_from]
             hint = int(args.hint * base) or None
@@ -183,11 +201,11 @@ def main():
             elif args.mxfp8:
                 q = [quantize_mxfp8(x) for x in xs]
 
-                def call(i, q=q, ws=ws, ids=ids, hint=hint):
+                def call(i, q=q, ws=ws, ids=ids, hint=hint, w=w):
                     return ep(q[i][0], q[i][1], w, ws[i], ids[i], ns, EPS, rows_hint=hint, fp8_return=args.fp8_return)
             else:
 
-                def call(i, xs=xs, ws=ws, ids=ids, hint=hint):
+                def call(i, xs=xs, ws=ws, ids=ids, hint=hint, w=w):
                     return ep(xs[i], None, w, ws[i], ids[i], ns, EPS, rows_hint=hint, fp8_return=args.fp8_return)
             barrier()
             call(0)
@@ -203,13 +221,15 @@ def main():
             for g in gs[:10]:
                 g.replay()
             barrier()
-            graphs[route] = (gs, (xs, q, ws, ids))
-        samples = {r: [] for r in routes}
-        for r in routes + routes[::-1]:
-            samples[r].append(timed(graphs[r][0], args.reps, dev, world, args.chain))
-        for r in routes:
-            record = {"tokens": label, "counts": counts, "route": r, "us_max": [x[0] for x in samples[r]],
-                      "us_mean": [x[1] for x in samples[r]]}
+            graphs[route, lay] = (gs, (xs, q, ws, ids))
+        arms = list(graphs)
+        samples = {a: [] for a in arms}
+        for _ in range(args.rounds):
+            for a in arms + arms[::-1]:
+                samples[a].append(timed(graphs[a][0], args.reps, dev, world, args.chain))
+        for r, lay in arms:
+            record = {"tokens": label, "counts": counts, "route": r, "w2_rows": lay,
+                      "us_max": [x[0] for x in samples[r, lay]], "us_mean": [x[1] for x in samples[r, lay]]}
             if rank == 0:
                 results.append(record)
                 print(json.dumps(record), flush=True)

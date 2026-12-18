@@ -46,6 +46,7 @@ from flydsl.expr.typing import Vector as Vec
 from amd_kernels.common import buffer_ops
 from amd_kernels.warm_up import launcher
 
+W2R_SLICE, W2R_SWAP_BIT = 1024, 5  # moe/mxfp4_relu2_norm_h8192_i4096_e32_top8's w2 row layout
 H, I, E, TOPK = 8192, 4096, 32, 8  # E: the default local expert count (EPLB: any count up to NE_MAX per rank)
 NE_MAX = 63  # the plan's wave scan and the counters hold up to 63 experts
 KT1, KT2 = H // 128, I // 128  # 128-K MFMA steps of GEMM1 / GEMM2
@@ -132,13 +133,21 @@ def _load8(rsrc, off, soff, plane=64):
     return Vec.from_elements([lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32)
 
 
-def _dma(rsrc, lds_addr, voff, soff):
+def _dma(rsrc, lds_addr, voff, soff, aux=0):
     """Async ``buffer_load ... lds``: 16 bytes per lane into LDS at the wave-uniform ``lds_addr`` + 16 * lane; the
-    caller closes the stage with ``asyncmark`` and waits with ``wait_asyncmark``."""
+    caller closes the stage with ``asyncmark`` and waits with ``wait_asyncmark``. ``aux``: cache policy bits."""
     lds = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_addr))))
     fx.rocdl.raw_ptr_buffer_load_async_lds(rsrc, lds.result, fx.Int32(16).ir_value(), fx.Int32(voff).ir_value(),
                                            fx.Int32(soff).ir_value(), fx.Int32(0).ir_value(),
-                                           aux=convert_to_mlir_attr(0))
+                                           aux=convert_to_mlir_attr(aux))
+
+
+def _lds_tr4(addr):
+    """``ds_read_b64_tr_b4``: in each 16-lane group, lane ``p`` names a row of 16 nibbles; lane ``l`` gets nibble ``l``
+    of the group's 16 rows (row ``p`` in nibble ``p``)."""
+    from flydsl._mlir.dialects import rocdl
+
+    return Vec(rocdl.ds_read_tr4_b64_(T.vec(2, T.i32), _lds_ptr(addr, 0)))
 
 
 def _lds_load8(base, lo_off, hi_off):
@@ -530,7 +539,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
 
 
 @functools.cache
-def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False):
+def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False, w2r=0, nbw=4):
     """The GEMM2 tile body ``tile(base, mb, nb, expert, j0, cnt, multi, meta, Q, QS, W, WS, pools, rows, ready, done,
     nblk, ctls, me)`` of block ``mb`` (rows ``j0`` .. of ``expert``'s route records, ``cnt`` valid) and column tile
     ``nb``, and its LDS bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its
@@ -539,7 +548,11 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
     ranks' pool addresses), and each row's square sum over the tile into its partial ``nb`` beside it. ``multi``:
     the expert has several blocks (``hot``: its weights are read from the cache).
     ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256). ``fp8_ret``: the rows go out as
-    MXFP8 (8 e4m3 codes and, per 32 columns, one e8m0 scale) and the square sums are of the dequantized values."""
+    MXFP8 (8 e4m3 codes and, per 32 columns, one e8m0 scale) and the square sums are of the dequantized values.
+    ``w2r`` 1: w2's codes in the row layout of ``moe/mxfp4_relu2_norm_h8192_i4096_e32_top8``
+    (``host.w2_shuffled_to_rows_``), the scales shuffled as for ``w2r`` 0: each 128-K step's ``128 x tn / 2`` bytes
+    reach LDS by async DMA (through the activation ring's stages, or an ``nbw``-stage ring of their own without one)
+    and the MFMAs by transposing reads that give the shuffled layout's operands in its K order: the same bits."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
@@ -550,6 +563,18 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
     row_b = tn * 2 + 16  # bytes per row of the bf16 output tile: the pad rotates the 16 rows of a store over the banks
     lds = max(nbuf * pitch + (sc_bytes if nbuf else 0), bm * row_b, 16)
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
+    assert w2r in (0, 1) and (not w2r or (tn in (256, 512) and nbw >= 2 and (nbuf == 0 or apipe)))
+    if w2r and nbuf:
+        nbw = nbuf  # the weight stages share the activation ring's stages, marks and barriers
+    w_off = nbuf * pitch + (sc_bytes if nbuf else 0)  # LDS offset of the weight ring (w2r)
+    if w2r:
+        cpr = tn // 32  # 16-byte chunks per K row of the tile (whole 128-byte lines from tn 256)
+        rsh = max(1, 16 // cpr)  # rows per chunk-rotation step
+        wv_bytes = 64 * tn  # one stage: 128 K rows x tn / 2 bytes
+        n_wdma = 2 * cpr // nwv  # DMAs per wave and stage (64 lanes x 16 bytes each)
+        rows_j = 64 * nwv // cpr  # K rows one DMA round covers
+        assert ni % 2 == 0 and n_wdma * nwv * 1024 == wv_bytes and rows_j * cpr * 16 == 1024 * nwv
+        lds = max(lds, w_off + nbw * wv_bytes)
     arena = world * TM
     slots_off = pool_layout(world, epr)["slots"]
     ssq_off = pool_layout(world, epr)["ssq"]
@@ -580,7 +605,9 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                 dma_src = [((mb * mr + (wave + nwv * j) // 2) * (KT2 * 2048) + ((wave + nwv * j) % 2) * 1024
                             + lane * 16) for j in range_constexpr(2 * mr // nwv)]
 
-                def issue(t):
+                def issue(t, with_w=True):
+                    if const_expr(w2r and with_w):
+                        issue_w(t)
                     for j in range_constexpr(2 * mr // nwv):
                         _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], t * 2048)
                     if const_expr(t == 0):
@@ -594,7 +621,49 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                                          mb * bm * (I // 32) + (q * nwv + wave) * 1024)
                     fx.rocdl.asyncmark()
 
+            if const_expr(w2r):
+                sl, cb = (nb * tn) // W2R_SLICE, (nb * tn) % W2R_SLICE  # slice, first column of the tile in it
+                wi = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(wave)))  # scalar: LDS bases (M0)
+                # DMA round j of a stage: lane (wave, lane) fills LDS chunk (wave + nwv j) * 64 + lane, i.e. K row
+                # r0 + rows_j j, chunk position lane % cpr, from global chunk (position ^ row rotation); rows_j j is a
+                # multiple of rsh * cpr, so the rotation and the offset are per lane, the round a constant
+                r0 = wi * (64 // cpr) + lane // cpr
+                wsrc = (sl * (I * (W2R_SLICE // 2)) + r0 * (W2R_SLICE // 2) + cb // 2
+                        + ((lane % cpr) ^ ((r0 // rsh) % cpr)) * 16)
+                # transposing reads: lane group q16 reads K rows 32 q16 + l16 (+ 16 for the operand's second half);
+                # the row layout swaps the 8-byte halves on rows with bit W2R_SWAP_BIT set, i.e. odd q16
+                assert W2R_SWAP_BIT == 5
+                rr = q16 * 32 + l16
+                rot = (rr // rsh) % cpr
+                hsw = (q16 & 1) * 8
+                trd = [(rr * cpr + ((wi * (ni // 2) + b) ^ rot)) * 16 for b in range_constexpr(ni // 2)]
+                tro = [hsw, 8 - hsw]  # byte offset of the 16-column half h of a chunk: (8 h) ^ hsw
+
+                def stage_base(t):
+                    return base + w_off + (t % nbw) * wv_bytes
+
+                def issue_w(t):
+                    st = stage_base(t)
+                    for j in range_constexpr(n_wdma):
+                        _dma(wr, st + (wi + nwv * j) * 1024, wsrc,
+                             t * (128 * (W2R_SLICE // 2)) + j * rows_j * (W2R_SLICE // 2), aux=wcm)
+
+                def lds_w(k):
+                    st = stage_base(k)
+                    out = []
+                    for j in range_constexpr(ni):
+                        a = st + trd[j // 2] + tro[j % 2]
+                        lo, hi = _lds_tr4(a), _lds_tr4(a + 256 * cpr)
+                        out.append(Vec.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int32))
+                    return out
+
             sbv = [None]  # the weight scales of 2 K steps: one load per column tile
+
+            def load_s(k):
+                if const_expr(k % 2 == 0):
+                    sbv[0] = [buffer_ops.buffer_load(sw, swd[j], vec_width=1, dtype=fx.Int32,
+                                                     soffset_bytes=(k // 2) * 256) for j in range_constexpr(ni)]
+                return sbv[0]
 
             def load_w(k):
                 bb = [buffer_ops.buffer_load(wr, wd[j], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 1024,
@@ -638,30 +707,66 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                                 _sel(pools, src) + ssq_off + (route * NPART + fx.Int64(nb)) * 4))
             counter = ready + fx.Int64(mb) * READY_STRIDE
             got = _poll(counter)
-            wring = [load_w(k) for k in range_constexpr(pf)]
+            if const_expr(w2r):
+                # the first weight stages and scales are in flight before the wait; with the activation ring their
+                # marks are the activation stages' (stage t's group then also holds later weight stages: a
+                # conservative wait)
+                for t in range_constexpr(min(nbw - 1, KT2)):
+                    issue_w(t)
+                    if const_expr(not nbuf):
+                        fx.rocdl.asyncmark()
+                sring = [load_s(k) for k in range_constexpr(pf)]
+            else:
+                wring = [load_w(k) for k in range_constexpr(pf)]
             _await(counter, signal, got)
             if const_expr(nbuf):
                 for t in range_constexpr(nbuf - 1):
-                    issue(t)
+                    issue(t, with_w=False)
             aring = [load_a(k) for k in range_constexpr(pf)]
 
             def lds_frag(k, mi):
                 st = base + (k % nbuf) * pitch
                 return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
 
+            wnext = [None]
             if const_expr(apipe):
                 fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1))
                 fx.gpu.barrier()
                 nxt = lds_frag(0, 0)
+                if const_expr(w2r):
+                    wnext[0] = lds_w(0)
                 issue(nbuf - 1)
+            elif const_expr(w2r):
+                fx.rocdl.wait_asyncmark(min(nbw - 2, KT2 - 1))
+                fx.gpu.barrier()
+                wnext[0] = lds_w(0)
+                if const_expr(nbw - 1 < KT2):
+                    issue_w(nbw - 1)
+                    fx.rocdl.asyncmark()
             for k in range_constexpr(KT2):
                 if const_expr(nbuf and not apipe):
                     fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1 - k))
                     fx.gpu.barrier()
                 if const_expr(k + pf < KT2):
-                    wring.append(load_w(k + pf))
+                    if const_expr(w2r):
+                        sring.append(load_s(k + pf))
+                    else:
+                        wring.append(load_w(k + pf))
                     aring.append(load_a(k + pf))
-                bb, sb = wring.pop(0)
+                if const_expr(w2r):
+                    bb, sb = wnext[0], sring.pop(0)
+                    if const_expr(not apipe and k + 1 < KT2):
+                        # step k + 1's stage has landed in every wave, and every wave has read step k's slot (its
+                        # fragments are in registers) before the slot is refilled with step k + nbw
+                        fx.rocdl.wait_asyncmark(min(nbw - 2, KT2 - 2 - k))
+                        fx.rocdl.s_waitcnt(lgkmcnt=0)
+                        fx.gpu.barrier()
+                        wnext[0] = lds_w(k + 1)
+                        if const_expr(k + nbw < KT2):
+                            issue_w(k + nbw)
+                            fx.rocdl.asyncmark()
+                else:
+                    bb, sb = wring.pop(0)
                 aa, sa = aring.pop(0)
                 if const_expr(nbuf):
                     sa = lds_sa(k)
@@ -677,6 +782,8 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                             fx.rocdl.s_waitcnt(lgkmcnt=0)
                             fx.gpu.barrier()
                             nxt = lds_frag(k + 1, 0)
+                            if const_expr(w2r):
+                                wnext[0] = lds_w(k + 1)  # bb keeps step k's fragments for the last row tile
                             if const_expr(k + nbuf < KT2):
                                 issue(k + nbuf)
                         for j in range_constexpr(ni):
@@ -1048,13 +1155,15 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 
 @functools.cache
 @launcher
-def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, fp8_ret=False):
-    """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine."""
+def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, fp8_ret=False,
+                  w2r=0):
+    """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine.
+    ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``)."""
     nt = 64 * nwv
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot)
     c1 = I // tn1
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
-                           fp8_ret=fp8_ret)
+                           fp8_ret=fp8_ret, w2r=w2r)
     c2 = H // tn2
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in)
     red = _reduce_tile(world=world, epr=epr, tn2=tn2, nt=nt, fp8_ret=fp8_ret)
@@ -1063,7 +1172,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     lds = max(lds1, lds2)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_relu2_norm_h8192_i4096_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
-            f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in") + ("_fp8ret" if fp8_ret else ""))
+            f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in") + ("_fp8ret" if fp8_ret else "")
+            + ("_w2r" if w2r else ""))
 
     @fx.struct
     class Shared:
