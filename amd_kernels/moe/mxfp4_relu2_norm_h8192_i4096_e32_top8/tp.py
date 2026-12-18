@@ -17,13 +17,14 @@ import flydsl.compiler as flyc
 from amd_kernels.common import hip_runtime as ops
 from amd_kernels.common.tensor_shim import _run_compiled
 
-from .kernel import (H, I, LOC_ERR, LOC_PEER, LOC_WORDS, TOPK, TP_BM, TP_CTL, TP_E, TP_ERRW, TP_MAX_TOKENS, TP_POOL, compile_sort_tp,
-                     compile_tp_fused, max_blocks)
+from .kernel import (H, I, LOC_ERR, LOC_PEER, LOC_WORDS, TOPK, TP_BM, TP_CTL, TP_DEADLINE, TP_E, TP_ERRW, TP_MAX_TOKENS,
+                     TP_POOL, compile_sort_tp, compile_tp_fused, max_blocks)
 
 MIN_TOKENS = 1
 MAX_TOKENS = TP_MAX_TOKENS
 PEER_ERROR = 1 << 16  # ``errors``: a rank of the group raised its sticky error in an earlier call
 POLL_RING = 4  # ``poll_errors``: copies in flight (``lag`` < POLL_RING)
+TICKS_PER_S = 100_000_000  # s_memrealtime
 
 
 def _eps_bits(eps: float) -> int:
@@ -32,13 +33,17 @@ def _eps_bits(eps: float) -> int:
 
 class TensorParallelExperts:
     """One rank's pool (intermediate rows, square-sum partials, landing rows) and control words, mapped on every rank
-    of ``group``; scratch for one call at a time per device."""
+    of ``group`` (a CPU process group); scratch for one call at a time per device. ``deadline_s``: how long a call
+    waits for a peer before it sets the error and returns (a shorter one ends a stalled group sooner and risks raising
+    on a peer that is only late, e.g. preempted)."""
 
     PEER_ERROR = PEER_ERROR
 
-    def __init__(self, rank: int, world: int, group, device: torch.device):
-        assert world in (4, 8)
+    def __init__(self, rank: int, world: int, group, device: torch.device,
+                 deadline_s: float = TP_DEADLINE / TICKS_PER_S):
+        assert world in (4, 8) and 0 < deadline_s * TICKS_PER_S < 2**63
         self.rank, self.world, self.device, self.group = rank, world, device, group
+        self.deadline = round(deadline_s * TICKS_PER_S)
         ptr, handle = ops.allocate_buffer_and_handle(TP_POOL, device)
         with torch.cuda.device(device):
             ctl_ptr, ctl_handle = ops.allocate_shared_buffer_and_handle(TP_CTL)
@@ -137,7 +142,7 @@ class TensorParallelExperts:
             (compile_sort_tp(max_tokens=MAX_TOKENS, peers=tp, shared=has_shared),
              (tid, tw, self.ids, self.wts, self.eids, self.nv, sh, m, self.rank, *self.pool_addrs, *self.ctl_addrs,
               stream)),
-            (compile_tp_fused(peers=tp, shared=has_shared),
+            (compile_tp_fused(peers=tp, shared=has_shared, deadline=self.deadline),
              (x_codes.view(u8).view(-1), x_scales.view(u8).view(-1), w1.view(u8).view(-1),
               w1_scale.view(u8).view(-1), w2.view(u8).view(-1), w2_scale.view(u8).view(-1), self.slots, sh, shs,
               out.view(-1), tid, tw, norm_scale.contiguous().view(-1), self.ids, self.wts, self.eids, self.nv,
@@ -155,7 +160,7 @@ class TensorParallelExperts:
     def warm_up(self, w1, w1_scale, w2, w2_scale, norm_scale, shared_scale=None) -> None:
         """A collective before graph capture: compiles both launches (with and without the shared term) without
         launching them, so no rank's compile time runs against its peers' deadlines; then, after a barrier, one call
-        nobody routes per variant, and raises if it set any rank's error."""
+        nobody routes per variant, and raises on every rank if it set any rank's error."""
         dev = self.device
         ids = torch.full((1, TOPK), -1, dtype=torch.int32, device=dev)
         tw = torch.zeros((1, TOPK), dtype=torch.float32, device=dev)
@@ -174,6 +179,7 @@ class TensorParallelExperts:
             finally:
                 self._compile_only = False
         torch.cuda.synchronize(dev)
-        dist.barrier(group=self.group)
-        if err := self.errors():
-            raise RuntimeError(f"TensorParallelExperts.warm_up: rank {self.rank} error word {err}")
+        errs = [0] * self.world
+        dist.all_gather_object(errs, self.errors(), group=self.group)
+        if any(errs):
+            raise RuntimeError(f"TensorParallelExperts.warm_up: error words per rank {errs}")

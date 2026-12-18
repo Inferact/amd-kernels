@@ -98,7 +98,10 @@ LOC_EP, LOC_ERR, LOC_RET, LOC_BRET, LOC_PEER = 0, 16, 32, 48, 64
 LOC_G1C = 80  # [block] GEMM1 tiles done, 16 words apart
 LOC_G2C = LOC_G1C + 16 * TP_BLOCKS  # [block] GEMM2 tiles done
 LOC_WORDS = LOC_G2C + 16 * TP_BLOCKS
-TP_DEADLINE = 200_000_000  # s_memrealtime ticks (100 MHz): 2 s
+# a call's wait for its peers, in s_memrealtime ticks (100 MHz): 60 s, long enough that a peer that is only late (a
+# preempted host thread, a slow first call) is no error, short enough to end a stalled group before a serving
+# watchdog; a caller may set another (``compile_tp_fused(deadline=...)``)
+TP_DEADLINE = 6_000_000_000
 TP_ERRCHECK = 20_000  # a wait this long (200 us) also stops on a raised error
 SYS = 0x11  # sc0 | sc1: system-scope write-through stores, system-coherent loads
 
@@ -349,12 +352,15 @@ def _raised(err, errw, peers):
 
 
 @flyc.jit
-def _await_words(addr, n, target, err, bail, errw, peers):
-    """Thread 0 waits until each of the ``n`` i32 words at ``addr`` (4 bytes apart, other ranks' epoch words) reached
-    ``target`` (wrap-safe), at most ``TP_DEADLINE`` in all; a wait past ``TP_ERRCHECK`` also stops once an error is
-    raised (``_raised``: another workgroup's wait timed out, or a rank raised its error). A wait that stops short sets
-    the error word ``err`` (the call's rows are then wrong; the host reads the word); with the error set before the
-    launch (``bail``) nothing waits. The workgroup waits at a barrier."""
+def _await_words(addr, n, target, err, bail, errw, peers, deadline):
+    """Thread 0 waits until each of the ``n`` i32 words at ``addr`` (4 bytes apart, epoch words the group's ranks
+    write) equals ``target``, at most ``deadline`` ticks in all. Each waited word is written in this call with
+    ``target``, and no rank writes the next call's value before every rank left this call's waits, so a stale word
+    matches only if it was last written exactly 2^32 calls earlier (a signed difference would pass any word over 2^31
+    calls stale). A wait past ``TP_ERRCHECK`` also stops once an error is raised (``_raised``: another workgroup's wait
+    timed out, or a rank raised its error). A wait that stops short sets the error word ``err`` (the call's rows are
+    then wrong; the host reads the word); with the error set before the launch (``bail``) nothing waits. The workgroup
+    waits at a barrier."""
     if fx.thread_idx.x == 0:
         if bail == 0:
             t0 = _rtc()
@@ -362,10 +368,10 @@ def _await_words(addr, n, target, err, bail, errw, peers):
             for j in range_constexpr(n):
                 got = _load_sys(addr + fx.Int64(4 * j))
                 stop = fx.Int32(0)
-                while (got - target < 0) & (stop == 0):
+                while (got != target) & (stop == 0):
                     fx.rocdl.s_sleep(1)
                     dt = _rtc() - t0
-                    stop = (dt > fx.Int64(TP_DEADLINE)).select(fx.Int32(1), fx.Int32(0))
+                    stop = (dt > fx.Int64(deadline)).select(fx.Int32(1), fx.Int32(0))
                     if dt > fx.Int64(TP_ERRCHECK):  # no extra loads in a short wait
                         stop = stop | (_raised(err, errw, peers) != 0).select(fx.Int32(1), fx.Int32(0))
                     got = _load_sys(addr + fx.Int64(4 * j))
@@ -737,7 +743,8 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
 
 @functools.cache
 def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot=False, nwv=4, ne=E, sorted_out=False,
-                row_ssq=False, w2r=0, nbw=3, skip=False, rotate=False, ocols=H, gather=0, peers=0):
+                row_ssq=False, w2r=0, nbw=3, skip=False, rotate=False, ocols=H, gather=0, peers=0,
+                deadline=TP_DEADLINE):
     """The GEMM2 tile body ``tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows, nmb, ready, done)`` of
     workgroup ``rb`` and its LDS bytes. ``nbuf`` > 0: the intermediate rows stream through an ``nbuf``-stage LDS ring
     by async DMA. ``signal`` = GEMM1's tiles per block (> 0): the tile waits for them at ``ready`` after its weight
@@ -1003,7 +1010,8 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
             else:
                 wring = [load_w(k) for k in range_constexpr(pf)]
             if const_expr(peers):
-                _await_words(words, peers, ep + 1, loc + fx.Int64(4 * LOC_ERR), bail, _sel(ctls, me) + TP_ERRW, peers)
+                _await_words(words, peers, ep + 1, loc + fx.Int64(4 * LOC_ERR), bail, _sel(ctls, me) + TP_ERRW, peers,
+                             deadline)
             elif const_expr(signal):
                 _await(counter, signal, got)
             if const_expr(skip):
@@ -1789,16 +1797,17 @@ def _tp_unpack(raw, n):
 
 
 @functools.cache
-def _combine_tp_tile(*, peers, tn2, shared):
-    """Combine ``tile(base, wid, TID, TW, SCALE, SLOTS, SHARED, SHSCALE, OUT, m, eps, need, peer)`` of a
+def _combine_tp_tile(*, peers, tn2, shared, deadline=TP_DEADLINE):
+    """Combine ``tile(base, wid, TID, TW, SCALE, SLOTS, SHARED, SHSCALE, OUT, m, eps, live, peer)`` of a
     tensor-parallel rank: workgroup ``wid`` takes token ``wid // cs``, the rank's columns ``me * H / peers + (wid % cs)
-    * THREADS * 4 ..``. Once every rank's ``TP_DONE`` word is the call's: each slot's rstd from the
-    ``H / tn2`` square-sum partials (rank-major, in order), ``bf16(y * rstd * scale)`` weighted and summed in slot order
-    (``_combine_split_tile``'s math), rounded; with ``shared``, plus the shared expert's normed term ``bf16(s / rms *
-    shared_scale)`` (rms from the ranks' partials at ``TP_SHSSQ``) and rounded again. The bf16 columns go to every
-    rank's landing rows (``TP_LAND``), then the epoch into every rank's ``TP_LANDW`` word of (token, rank, part); once
-    every rank's columns of the token landed, the workgroup copies its share of the whole row to ``OUT``. Ranks whose
-    routing hash differs set the sticky error. The call's last workgroup bumps the epoch."""
+    * THREADS * 4 ..``. Once every rank's ``TP_DONE`` word is the call's: each slot's rstd from the ``H / tn2``
+    square-sum partials (rank-major, summed in a fixed lane tree, the same on every rank), ``bf16(y * rstd * scale)``
+    weighted and summed in slot order (``_combine_split_tile``'s math), rounded; with ``shared``, plus the shared
+    expert's normed term ``bf16(s / rms * shared_scale)`` (rms from the ranks' partials at ``TP_SHSSQ``) and rounded
+    again. The bf16 columns go to every rank's landing rows (``TP_LAND``), then the epoch into every rank's
+    ``TP_LANDW`` word of (token, rank, part); once every rank's columns of the token landed, the workgroup copies its
+    share of the whole row to ``OUT``. Ranks whose routing hash differs set the sticky error. The call's last
+    workgroup bumps the epoch."""
     n2 = H // peers
     cols = 4
     cs = n2 // (THREADS * cols)
@@ -1835,7 +1844,7 @@ def _combine_tp_tile(*, peers, tn2, shared):
             ps, pj = tx // 32, tx % 32
             e_q = fx.Int32(TID[token * TOPK + ps])
             ok_q = (e_q >= 0) & (e_q < TP_E) & (ps < TOPK)
-            _await_words(ctl + TP_DONE, peers, ep + 1, err, bail, ctl + TP_ERRW, peers)
+            _await_words(ctl + TP_DONE, peers, ep + 1, err, bail, ctl + TP_ERRW, peers, deadline)
             if (tx == 0) & (bail == 0):
                 # every rank sorted the same routes: its hash (sort launch, ordered before its TP_DONE word)
                 h_me = _load_sys(ctl + TP_HASH + fx.Int64(me) * 4)
@@ -1909,7 +1918,8 @@ def _combine_tp_tile(*, peers, tn2, shared):
             fx.gpu.barrier()
             _signal_words(ctls, wid, fx.Int64(TP_LANDW) + fx.Int64(token) * 32 + fx.Int64(me * cs + part) * 4,
                           ep + 1)
-            _await_words(ctl + TP_LANDW + fx.Int64(token) * 32, peers * cs, ep + 1, err, bail, ctl + TP_ERRW, peers)
+            _await_words(ctl + TP_LANDW + fx.Int64(token) * 32, peers * cs, ep + 1, err, bail, ctl + TP_ERRW, peers,
+                         deadline)
             own = buffer_ops.create_buffer_resource_from_addr(_raw(pool + TP_LAND), num_records_bytes=m * H * 2)
             outr = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=m * H * 2)
             c0 = (wid % cs) * (H // cs) + tx * rcols
@@ -1939,14 +1949,18 @@ def _combine_tp_tile(*, peers, tn2, shared):
 
 @functools.cache
 @launcher
-def compile_tp_fused(*, peers, bm=TP_BM, kw=4, pf1=3, ni=2, tn2=128, pf2=4, hot=True, shared=False):
+def compile_tp_fused(*, peers, bm=TP_BM, kw=4, pf1=3, ni=2, tn2=128, pf2=4, hot=True, shared=False,
+                     deadline=TP_DEADLINE):
     """A tensor-parallel rank's routed experts over the sort of ``compile_sort_tp`` in one launch: GEMM1 tiles on the
     rank's ``I / peers`` columns of every expert's W1 (intermediate pushed to every rank), GEMM2 tiles on its ``H /
     peers`` rows of W2 (square-sum partials pushed to every rank), then the combine (``_combine_tp_tile``): every rank
-    ends with the whole rows in ``OUT``. Workgroups only wait for lower ids of their own rank and for other ranks'
-    GEMM1 / GEMM2 tiles, which never wait for another rank, so the launch cannot deadlock while every rank runs it.
+    ends with the whole rows in ``OUT``. GEMM1 tiles never wait; GEMM2 tiles wait only for GEMM1 tiles (lower ids,
+    on every rank); combine workgroups wait for every rank's GEMM2 (``TP_DONE``) and for the token's landing words of
+    every rank, their own rank's sibling parts included (higher ids at TP4). The launch cannot deadlock while every
+    rank runs it because all combine workgroups (at most ``TP_MAX_TOKENS * cs`` = 128) are co-resident once the GEMM
+    workgroups drain; a change that adds tokens, combine workgroups or a co-running persistent kernel must keep that.
     Readiness is one word per (item, source rank) holding the call's epoch + 1 (``LOC`` keeps the epoch), so no word
-    is reset and an aborted call leaves nothing behind; a wait past ``TP_DEADLINE``, or routing hashes that differ
+    is reset and an aborted call leaves nothing behind; a wait past ``deadline`` ticks, or routing hashes that differ
     between ranks, set the sticky error in ``LOC`` (the other waits stop, later calls skip them; the host reads it),
     which the call's end raises to every rank (``LOC_PEER`` on every rank at the next call)."""
     icols, ocols = I // peers, H // peers
@@ -1954,13 +1968,14 @@ def compile_tp_fused(*, peers, bm=TP_BM, kw=4, pf1=3, ni=2, tn2=128, pf2=4, hot=
                                 peers=peers)
     n_ready = I // tn1
     g2, lds2 = _gemm2_tile(tn=tn2, bm=bm, pf=pf2, nbuf=0, signal=n_ready, hot=hot, ne=TP_E, row_ssq=True,
-                           ocols=ocols, peers=peers)
-    cm, ldsc, cs = _combine_tp_tile(peers=peers, tn2=tn2, shared=shared)
+                           ocols=ocols, peers=peers, deadline=deadline)
+    cm, ldsc, cs = _combine_tp_tile(peers=peers, tn2=tn2, shared=shared, deadline=deadline)
     lds = max(lds1, lds2, ldsc)
     c1, c2 = icols // tn1, ocols // tn2
     n_cm = TP_MAX_TOKENS * cs
     name = (f"moe_tp{peers}_a8w4_relu2_norm_h8192_i4096_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_g2_tn{tn2}_pf{pf2}"
-            + ("_hot" if hot else "") + ("_shared" if shared else ""))
+            + ("_hot" if hot else "") + ("_shared" if shared else "")
+            + ("" if deadline == TP_DEADLINE else f"_dl{deadline}"))
 
     @fx.struct
     class Shared:
