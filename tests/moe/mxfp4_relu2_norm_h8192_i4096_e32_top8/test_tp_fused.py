@@ -4,14 +4,16 @@
 whole experts (cosine >= 0.99999 over the output, each row >= 0.9999), plus the shared expert's normed rows when given,
 and are bit for bit the same on every rank; two runs, consecutive calls over two weight sets and row counts, and a CUDA
 graph replay with new inputs are bitwise identical to the eager run; thousands of consecutive calls over alternating
-inputs and weights, with one rank delayed now and then and no collective between calls, each equal their first run;
-a rank-divergent routing (different blocks, or the same blocks with routes in other slots) returns and sets the error,
-which every rank reports after its next call (also through ``poll_errors``), and the call after clearing it passes; an
-error set on one rank between calls is recorded as the group's on every rank at the same call, and ``poll_errors``
-reads it at the same poll on every rank, with no call waiting; while one rank skips a call, every other rank's call
-returns within one deadline and its next call at once, and after the skipped rank catches up and the host clears the
-error a clean call passes. The family entry builds and warms up the object without an error and refuses what it has no
-kernel for. Skipped with fewer GPUs than the world."""
+inputs and weights, with one rank delayed now and then and no collective between calls, each equal their first run; with
+the call epoch moved over 2^31 calls ahead of every waited word, then to just below the 32-bit sign wrap, calls over new
+inputs with one rank late equal the reference without an error; a rank-divergent routing (different blocks, or the same
+blocks with routes in other slots) returns and sets the error, which every rank reports after its next call (also
+through ``poll_errors``), and the call after clearing it passes; an error set on one rank between calls is recorded as
+the group's on every rank at the same call, and ``poll_errors`` reads it at the same poll on every rank, with no call
+waiting; while one rank skips a call, every other rank's call returns within one deadline (2 s here) and its next call
+at once, and after the skipped rank catches up and the host clears the error a clean call passes. The family entry
+builds and warms up the object without an error and refuses what it has no kernel for. Skipped with fewer GPUs than the
+world."""
 
 import time
 
@@ -19,7 +21,7 @@ import pytest
 import torch
 import torch.distributed as dist
 from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import reference as ref
-from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.kernel import LOC_ERR
+from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.kernel import LOC_EP, LOC_ERR
 from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.tp import PEER_ERROR, TensorParallelExperts
 from tests.multi_gpu import run_on_gpus
 
@@ -101,7 +103,7 @@ def worker(rank, errors, cases, graph_rows, calls):
     ns = torch.rand((E, H), device=dev, generator=g) * 2 + 0.1
     sscale = torch.rand(H, device=dev, generator=g) + 0.5
     c2 = H // world
-    tp = TensorParallelExperts(rank, world, dist.group.WORLD, dev)
+    tp = TensorParallelExperts(rank, world, dist.group.WORLD, dev, deadline_s=2.0)
     tp.warm_up(*slices[0], ns, shared_scale=sscale)
     for ci, (n, pool, with_shared, layer) in enumerate(cases):
         tag = f"rank {rank} case {ci} n {n} pool {pool} shared {with_shared} layer {layer}"
@@ -161,6 +163,24 @@ def worker(rank, errors, cases, graph_rows, calls):
     torch.cuda.synchronize()
     if bad.item() or tp.errors():
         errors.append(f"rank {rank}: {bad.item()} of {calls} consecutive calls differ, errors {tp.errors()}")
+    # the call epoch (the same on every rank) moved 2^31 + 5 calls ahead: every waited word is then over 2^31 calls
+    # stale (a signed-difference wait would pass it); then to 3 calls below the 32-bit sign wrap, crossing it. Rank 0
+    # is late to every call, which runs over new inputs, row counts and weights
+    for jump in (lambda ep: ep + 2**31 + 5, lambda ep: 2**31 - 3):
+        torch.cuda.synchronize()
+        dist.barrier()
+        tp.loc[LOC_EP] = (jump(int(tp.loc[LOC_EP].item())) + 2**31) % 2**32 - 2**31
+        for n, layer in ((21, 0), (56, 1), (28, 0), (64, 1)):
+            codes, scales = _tokens(n, 80 + n, dev)
+            ids, tw = _routes(n, 90 + n + layer, dev)
+            if rank == 0:
+                torch.cuda._sleep(2_000_000)
+            out = tp(codes, scales, *slices[layer], tw, ids, ns, EPS)
+            torch.cuda.synchronize()
+            cos, row = _cos(out, _want(codes, scales, fulls[layer], tw, ids, ns, None, None))
+            if not (cos >= 0.99999 and row >= 0.9999) or tp.errors():
+                errors.append(f"rank {rank}: epoch {int(tp.loc[LOC_EP].item())} after a jump, {n} rows: cosine "
+                              f"{cos:.7f}, worst row {row:.6f}, errors {tp.errors()}")
     # rank-divergent routing on the last rank: (a) a route moved to an unused expert (other blocks), (b) two routes
     # of a token swapped between slots (the same blocks). Every rank returns; the error is set somewhere (a), and on
     # every rank by the routing hash (b); after the next call every rank reports it (its own, or a peer's raised one),

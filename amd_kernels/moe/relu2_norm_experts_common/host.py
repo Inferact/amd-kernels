@@ -192,24 +192,27 @@ def relu2_norm_tensor_parallel_blocker(rank: int, world: int, group, device, *, 
     return _TP_FUSED_ROWS[world].blocker(_TPF_OP, rows)
 
 
-def relu2_norm_tensor_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int):
-    """One rank's tensor-parallel fused MoE (IPC pool, control words, scratch): a collective, created on every rank
-    before graph capture, one per process for every layer. ``tp(x_codes, x_scales, w1, w1_scale, w2, w2_scale,
-    topk_weights, topk_ids, norm_scale, eps, shared=None, shared_scale=None, out=None)`` runs a layer;
-    ``tp.warm_up(...)`` compiles every variant and checks the group (a collective); ``tp.poll_errors(lag)`` reads the
-    group's sticky error (``tp.PEER_ERROR``: the same step on every rank) as of ``lag`` polls earlier, without a host
-    sync once the host runs that far ahead."""
+def relu2_norm_tensor_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
+                               deadline_s: float | None = None):  # fmt: skip
+    """One rank's tensor-parallel fused MoE (IPC pool, control words, scratch): a collective over ``group`` (a CPU
+    process group), created on every rank before graph capture, one per process for every layer; ``deadline_s``: how
+    long a call waits for a peer before it sets the error (the package's default when None).
+    ``tp(x_codes, x_scales, w1, w1_scale, w2, w2_scale, topk_weights, topk_ids, norm_scale, eps, shared=None,
+    shared_scale=None, out=None)`` runs a layer; ``tp.warm_up(...)`` compiles every variant and checks the group (a
+    collective); ``tp.poll_errors(lag)`` reads the group's sticky error (``tp.PEER_ERROR``: the same step on every
+    rank) as of ``lag`` polls earlier, without a host sync once the host runs that far ahead."""
     key = (world, hidden, inter, top_k)
-    return _TP_FUSED.module(key, "tp").TensorParallelExperts(rank, world, group, device)
+    kw = {} if deadline_s is None else dict(deadline_s=deadline_s)
+    return _TP_FUSED.module(key, "tp").TensorParallelExperts(rank, world, group, device, **kw)
 
 
 def prepare_relu2_norm_tensor_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int,
-                                       top_k: int):  # fmt: skip
+                                       top_k: int, deadline_s: float | None = None):  # fmt: skip
     """``relu2_norm_tensor_parallel``'s object, or the reason the tensor-parallel fused launch does not serve this
     layer."""
     kw = dict(hidden=hidden, inter=inter, top_k=top_k)
     return prepare(relu2_norm_tensor_parallel_blocker(rank, world, group, device, **kw),
-                   lambda: relu2_norm_tensor_parallel(rank, world, group, device, **kw))
+                   lambda: relu2_norm_tensor_parallel(rank, world, group, device, **kw, deadline_s=deadline_s))
 
 
 def relu2_gemm1_mxfp8_shapes() -> frozenset:
