@@ -50,6 +50,7 @@ HG = 8  # query heads per KV head
 TOK_B = 2 * D
 NDT = D // 16
 NW = 4
+LDS_MAX = 160 * 1024  # bytes per workgroup (gfx950)
 NS = 2  # chunks per loop step
 RESCALE = 8.0  # log2 headroom before the running max is raised
 M_INIT = -1.0e30
@@ -227,10 +228,16 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
     L_END = T_END + NT
     LOADS = 8  # 16-byte loads per chunk and lane: 4 K, 4 V
     WAVE_B = 2 * CH * D  # V of two chunks in LDS per wave
-    MRG_B = waves * NDT * 64 * 16 + waves * 2 * 64 * 4
+    TILE_B = waves * NDT * 64 * 16 + waves * 2 * 64 * 4  # one query tile's merge: every wave's O and (m, l)
     QROW_B = D * 2 + 16  # LDS bytes per (position, head) Q row, padded against bank conflicts
-    Q0 = max(waves * WAVE_B, MRG_B)
+    # query tiles merged per round: as many as fit next to the Q rows with 4 waves (one workgroup per CU); one with
+    # a single wave (four workgroups per CU share the LDS)
+    MR = 1
+    if waves == NW:
+        MR = max(r for r in range(1, NT + 1) if max(waves * WAVE_B, r * TILE_B) + QL * HG * QROW_B <= LDS_MAX)
+    Q0 = max(waves * WAVE_B, MR * TILE_B)
     LDS_B = Q0 + QL * HG * QROW_B
+    assert LDS_B <= LDS_MAX
     QITEMS = QL * HG * (D * 2 // 16)  # 16-byte Q pieces per workgroup
     name = f"verify_fp8kv_bf16mfma_gqa8_d128_q{QL}_p{BS}" + ("" if waves == NW else f"_w{waves}")
 
@@ -313,10 +320,10 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
 
         lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
         o_lds = fx.logical_divide(
-            fx.make_view(fx.recast_iter(fx.Int32, vptr), fx.make_layout(waves * NDT * 64 * 4, 1)),
+            fx.make_view(fx.recast_iter(fx.Int32, vptr), fx.make_layout(MR * waves * NDT * 64 * 4, 1)),
             fx.make_layout(4, 1),
         )
-        ml_base = waves * NDT * 64 * 4  # dwords
+        ml_base = MR * waves * NDT * 64 * 4  # dwords
         ml = fx.recast_iter(fx.Int32, vptr)
 
         if req < i32_reqs:
@@ -557,46 +564,53 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                     c0 = mid + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
                     fin2 = yield group_step(c0, st, True)
 
-                # merge the waves through LDS, tile by tile: every wave writes its NDT d-tiles, then wave w reduces
-                # and stores d-tiles w NDT / waves .. (w + 1) NDT / waves
+                # merge the waves through LDS, MR query tiles a round: every wave writes its NDT d-tiles of each, then
+                # wave w reduces and stores d-tiles w NDT / waves .. (w + 1) NDT / waves of each
                 pbase = (wg * i32_hkv + kvh) * PF
-                for j in range_constexpr(NT):
-                    t_j = 2 * j + li // HG
-                    row_j = t_j * HG + li % HG
+                for r0 in range_constexpr(0, NT, MR):
+                    rt = list(range(r0, min(NT, r0 + MR)))
+                    fx.gpu.barrier()  # the merge area overlaps the V staging and the previous round's reads
+                    for j in rt:
+                        jw = (j - r0) * waves + w
+                        m_w = fx.Float32(fx.Vector(fin2[O_END + j], shape=2, dtype=fx.Float32)[0]) * fx.Float32(-1.0)
+                        l2 = fx.Vector(fin2[T_END + j], shape=2, dtype=fx.Float32)
+                        ml[ml_base + (jw * 2) * 64 + lane] = _bits(m_w)
+                        ml[ml_base + (jw * 2 + 1) * 64 + lane] = _bits(l2[0] + l2[1])
+                        for dt in range_constexpr(NDT):
+                            r_w = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                            r_w.store(fx.Vector(fin2[dt * NT + j], shape=4, dtype=fx.Float32).bitcast(fx.Int32))
+                            fx.copy(lds_atom, r_w, fx.slice(o_lds, (None, (jw * NDT + dt) * 64 + lane)))
                     fx.gpu.barrier()
-                    m_w = fx.Float32(fx.Vector(fin2[O_END + j], shape=2, dtype=fx.Float32)[0]) * fx.Float32(-1.0)
-                    l2 = fx.Vector(fin2[T_END + j], shape=2, dtype=fx.Float32)
-                    ml[ml_base + (w * 2) * 64 + lane] = _bits(m_w)
-                    ml[ml_base + (w * 2 + 1) * 64 + lane] = _bits(l2[0] + l2[1])
-                    for dt in range_constexpr(NDT):
-                        r_w = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                        r_w.store(fx.Vector(fin2[dt * NT + j], shape=4, dtype=fx.Float32).bitcast(fx.Int32))
-                        fx.copy(lds_atom, r_w, fx.slice(o_lds, (None, (w * NDT + dt) * 64 + lane)))
-                    fx.gpu.barrier()
-                    ms = [_as_f32(ml[ml_base + (ww * 2) * 64 + lane]) for ww in range_constexpr(waves)]
-                    big = ms[0]
-                    for ww in range_constexpr(1, waves):
-                        big = _maxf_nn(big, ms[ww])
-                    wt = [_exp2(ms[ww] - big) for ww in range_constexpr(waves)]
-                    l_tot = fx.Float32(0.0)
-                    for ww in range_constexpr(waves):
-                        l_tot = l_tot + _as_f32(ml[ml_base + (ww * 2 + 1) * 64 + lane]) * wt[ww]
-                    l_tot = _xlane4(l_tot, lambda x_, y_: x_ + y_)
-                    inv = (l_tot > fx.Float32(0.0)).select(fx.Float32(1.0) / l_tot, fx.Float32(0.0))
-                    for h2 in range_constexpr(NDT // waves):
-                        dt = (NDT // waves) * w + h2
-                        acc = Vec.filled(4, 0.0, fx.Float32)
+                    for j in rt:
+                        t_j = 2 * j + li // HG
+                        row_j = t_j * HG + li % HG
+                        j0 = (j - r0) * waves
+                        ms = [_as_f32(ml[ml_base + ((j0 + ww) * 2) * 64 + lane]) for ww in range_constexpr(waves)]
+                        big = ms[0]
+                        for ww in range_constexpr(1, waves):
+                            big = _maxf_nn(big, ms[ww])
+                        wt = [_exp2(ms[ww] - big) for ww in range_constexpr(waves)]
+                        l_tot = fx.Float32(0.0)
                         for ww in range_constexpr(waves):
-                            r_c = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                            fx.copy(lds_atom, fx.slice(o_lds, (None, (ww * NDT + dt) * 64 + lane)), r_c)
-                            acc = acc + Vec(r_c.load()).bitcast(fx.Float32) * Vec.filled(4, wt[ww], fx.Float32)
-                        acc = acc * Vec.filled(4, inv, fx.Float32)
+                            l_tot = l_tot + _as_f32(ml[ml_base + ((j0 + ww) * 2 + 1) * 64 + lane]) * wt[ww]
+                        l_tot = _xlane4(l_tot, lambda x_, y_: x_ + y_)
+                        inv = (l_tot > fx.Float32(0.0)).select(fx.Float32(1.0) / l_tot, fx.Float32(0.0))
+                        for h2 in range_constexpr(NDT // waves):
+                            dt = (NDT // waves) * w + h2
+                            acc = Vec.filled(4, 0.0, fx.Float32)
+                            for ww in range_constexpr(waves):
+                                r_c = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                                fx.copy(lds_atom, fx.slice(o_lds, (None, ((j0 + ww) * NDT + dt) * 64 + lane)), r_c)
+                                acc = acc + Vec(r_c.load()).bitcast(fx.Float32) * Vec.filled(4, wt[ww], fx.Float32)
+                            acc = acc * Vec.filled(4, inv, fx.Float32)
+                            buffer_ops.buffer_store(
+                                acc.to(fx.Float16).bitcast(fx.Int32), pr, pbase + (row_j * D + 16 * dt + 4 * g) // 2,
+                                mask=t_j < QL,
+                            )
+                        lse = (l_tot > fx.Float32(0.0)).select(big + fx.math.log2(l_tot), neg_inf)
                         buffer_ops.buffer_store(
-                            acc.to(fx.Float16).bitcast(fx.Int32), pr, pbase + (row_j * D + 16 * dt + 4 * g) // 2,
-                            mask=t_j < QL,
+                            _bits(lse), pr, pbase + LSE0 + row_j, mask=(w == 0) & (g == 0) & (t_j < QL)
                         )
-                    lse = (l_tot > fx.Float32(0.0)).select(big + fx.math.log2(l_tot), neg_inf)
-                    buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + row_j, mask=(w == 0) & (g == 0) & (t_j < QL))
             else:
                 # a request with fewer chunk pairs than workgroups: an empty partial
                 pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
