@@ -44,6 +44,9 @@ gathered token, RCCL reduce-scatter.
 1.16-2.76x. From T 32 every local expert is read once per call (1 GB per rank); from T 256 the return of unreduced
 route rows (T 1024: 134 MB per rank) over xGMI binds.
 
+`w2_rows` (w2 in the row layout; 8 x MI355X, graph replay, two A B B A rounds): -0.6..+0.4% a call at T 1024,
++1.2..+1.4% at 384, +1.6..+2.5% at 138, +2.3% at 36 with `rows_hint` 180 (the bm-32 / 512-workgroup tier).
+
 ## Tests
 
 ```bash
