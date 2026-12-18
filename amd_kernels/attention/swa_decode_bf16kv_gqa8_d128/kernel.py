@@ -362,22 +362,20 @@ def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, b
         t_lane = [(cgi * CG + j) * 2 + n // 8 for j in range_constexpr(CG)]
 
         def q_load(j, ks, ln):
-            """Rows past the query length read past the buffer's end (zeros): no select waits for the load."""
+            """Rows past the query length are masked in the load (zeros): no select waits for the data."""
             t = (cgi * CG + j) * 2 + (ln % 16) // 8
             off = ((q0 + t) * i32_q_s + (kvh * HG + ln % 8) * D + 8 * (ln // 16)) // 2 + 16 * ks
-            off = (t < qlen).select(off, i32_rows * i32_q_s // 2)
-            return Vec(buffer_ops.buffer_load(qr, off, vec_width=4, dtype=fx.Int32))
+            return Vec(buffer_ops.buffer_load(qr, off, vec_width=4, dtype=fx.Int32, mask=t < qlen))
 
         q_base = lds_base + Q_OFF
         qf = []
-        q_put = []
         if const_expr(QLDS):
             items = CG * NKS * 64
             for k in range_constexpr((items + 64 * NW - 1) // (64 * NW)):
                 item = tx + k * (64 * NW)
-                itc = item if (k + 1) * 64 * NW <= items else (item < items).select(item, fx.Int32(items - 1))
-                jk = itc // 64
-                q_put.append((item, (k + 1) * 64 * NW <= items, q_load(jk // NKS, jk % NKS, itc % 64)))
+                if item < items:
+                    jk = item // 64
+                    _lds_ptr_store(q_load(jk // NKS, jk % NKS, item % 64), q_base + item * 16)
         else:
             qf = [[q_load(j, ks, lane) for ks in range_constexpr(NKS)] for j in range_constexpr(CG)]
 
@@ -451,9 +449,6 @@ def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, b
         chunks = [issue_chunk(it) for it in range_constexpr(MAXC)]
         fx.rocdl.sched_barrier(0x78F)
         if const_expr(QLDS):
-            for item, full, qv in q_put:
-                if const_expr(full) or item < items:
-                    _lds_ptr_store(qv, q_base + item * 16)
             fx.gpu.barrier()
         if const_expr(TS):
             stamps.append(_realtime())

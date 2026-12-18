@@ -373,7 +373,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                         s.append(sv)
                     return s
 
-                def finish(chunk, s, vbase, o_acc, negm, thr, l_run, masked):
+                def finish(s, vbase, o_acc, negm, thr, l_run):
                     lmax = []
                     need = None
                     for nt in range_constexpr(NT):
@@ -440,7 +440,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                         fx.rocdl.sched_barrier(0)
                         refill.extend(issue(clamp(c0 + NS + j), pids[j]))
                         _fence()
-                        o_a, n_a, t_a, l_a = finish(c0 + j, s, vb, o_a, n_a, t_a, l_a, masked)
+                        o_a, n_a, t_a, l_a = finish(s, vb, o_a, n_a, t_a, l_a)
                         _fence()
                     return o_a + n_a + t_a + l_a + refill + nxt
 
@@ -579,7 +579,7 @@ def compile_combine(ql: int, heads: int, loads: int):
         acc: fx.Array[fx.Float32, THREADS * 6, 16]
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
-    def kernel(i32_reqs: fx.Int32, i32_g: fx.Int32, arg_seq: fx.Int64, arg_part: fx.Int64, i64_part_bytes: fx.Int64,
+    def kernel(i32_reqs: fx.Int32, i32_g: fx.Int32, arg_seq: fx.Int64, arg_part: fx.Int64, i32_part_bytes: fx.Int32,
                arg_out: fx.Int64):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         sh = smem.acc.ptr
@@ -594,7 +594,7 @@ def compile_combine(ql: int, heads: int, loads: int):
         seq = fx.Int32(_global_i32_ptr(arg_seq)[req])
         neg_inf = fx.Float32(float("-inf"))
         zero4 = Vec.filled(4, 0.0, fx.Float32)
-        pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
+        pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
         meta = i32_g * PF + req * 2
         st = fx.Int32(buffer_ops.buffer_load(pr, meta, vec_width=1, dtype=fx.Int32))
         cnt = fx.Int32(buffer_ops.buffer_load(pr, meta + 1, vec_width=1, dtype=fx.Int32))
@@ -668,9 +668,9 @@ def compile_combine(ql: int, heads: int, loads: int):
                 buffer_ops.buffer_store(o2, outr, (orow + 4 * dq) // 2)
 
     @flyc.jit
-    def launch(arg_seq: fx.Int64, arg_part: fx.Int64, i64_part_bytes: fx.Int64, arg_out: fx.Int64, i32_reqs: fx.Int32,
+    def launch(arg_seq: fx.Int64, arg_part: fx.Int64, i32_part_bytes: fx.Int32, arg_out: fx.Int64, i32_reqs: fx.Int32,
                i32_g: fx.Int32, stream: fx.Stream):
-        kernel(i32_reqs, i32_g, arg_seq, arg_part, i64_part_bytes, arg_out).launch(
+        kernel(i32_reqs, i32_g, arg_seq, arg_part, i32_part_bytes, arg_out).launch(
             grid=(i32_reqs * (QL * (HG // HW)), 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 

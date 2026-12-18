@@ -44,7 +44,9 @@ def run(q, kv, bt, sl, ql, causal=True, splits=None):
 CASES = [
     # (ql, sequence lengths)
     (6, [150000]),
-    (6, [5000]),  # one request with fewer chunk pairs than workgroups
+    (6, [5000]),  # one request, fewer chunk pairs than workgroups in the grid
+    (6, [3]),  # one request shorter than its query block: nothing written
+    (8, [150000]),  # one request at 8 query positions
     (6, [150000, 113000, 0, 299999]),  # a padding request in the batch
     (8, [140000, 40, 32770, 32769, 65536, 7]),  # short contexts, window edges, seq < ql
     (6, [150000 + 37 * i for i in range(16)]),
