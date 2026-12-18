@@ -240,21 +240,22 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
 
     @flyc.kernel(name=name, known_block_size=[64 * waves, 1, 1])
     def kernel(
+        # the arguments the first KV loads depend on come first, in the preloaded kernarg registers
         i32_reqs: fx.Int32,
         i32_g: fx.Int32,  # workgroups
         i32_bt_s: fx.Int32,
         i32_page_b: fx.Int32,
         i32_q_s: fx.Int32,  # q row stride (elements)
-        i32_hkv: fx.Int32,
         i32_head_b: fx.Int32,
-        f32_c: fx.Float32,  # sm_scale * log2(e)
         arg_seq: fx.Int64,
         arg_bt: fx.Int64,
         arg_q: fx.Int64,
         arg_cache: fx.Int64,
+        i32_hkv: fx.Int32,
+        f32_c: fx.Float32,  # sm_scale * log2(e)
         arg_ks: fx.Int64,
         arg_part: fx.Int64,
-        i64_part_bytes: fx.Int64,
+        i32_part_bytes: fx.Int32,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         vptr = smem.v.ptr
@@ -289,7 +290,6 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
         qr = buffer_ops.create_buffer_resource_from_addr(
             arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * fx.Int64(i32_q_s) * 2
         )
-        pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
         btr = buffer_ops.create_buffer_resource_from_addr(arg_bt, num_records_bytes=fx.Int64(0x7FFFFFF0))
         head = arg_cache + fx.Int64(kvh * i32_head_b)
         page_b = fx.Int64(i32_page_b)
@@ -326,11 +326,6 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
             wr = fx.Int32(fx.rocdl.readlane(T.i32, w_lane, req))
             st_r = fx.Int32(fx.rocdl.readlane(T.i32, st_lane, req))
             idx = wg - st_r
-            # the request's slot range for the combine, after the slots
-            meta = (i32_g * i32_hkv * PF + req * 2) + lane
-            buffer_ops.buffer_store(
-                (lane == 0).select(st_r, wr), pr, meta, mask=(idx == 0) & (kvh == 0) & (w == 0) & (lane < 2)
-            )
             per_u = units // wr
             rem = units % wr
             a = (idx * per_u + (idx < rem).select(idx, rem)) * NS
@@ -532,6 +527,13 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                     slots0.extend(issue(clamp(begin + j), pid0[j]))
                 ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
                 _fence()
+                # the partials' arguments are needed from here on (not preloaded)
+                pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
+                # the request's slot range for the combine, after the slots (workgroup idx 0 always has chunks)
+                meta = (i32_g * i32_hkv * PF + req * 2) + lane
+                buffer_ops.buffer_store(
+                    (lane == 0).select(st_r, wr), pr, meta, mask=(idx == 0) & (kvh == 0) & (w == 0) & (lane < 2)
+                )
                 for item, full, q_lds, raw4 in q_put:
                     if fx.const_expr(full) or item < QITEMS:
                         fx.ptr_store(Vec(raw4), vptr + fx.Int64(q_lds))
@@ -597,6 +599,7 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                     buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + row_j, mask=(w == 0) & (g == 0) & (t_j < QL))
             else:
                 # a request with fewer chunk pairs than workgroups: an empty partial
+                pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
                 for j in range_constexpr(NT):
                     t_j = 2 * j + li // HG
                     buffer_ops.buffer_store(
@@ -612,7 +615,7 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
         arg_seq: fx.Int64,
         arg_ks: fx.Int64,
         arg_part: fx.Int64,
-        i64_part_bytes: fx.Int64,
+        i32_part_bytes: fx.Int32,
         i32_reqs: fx.Int32,
         i32_g: fx.Int32,
         i32_q_s: fx.Int32,
@@ -624,8 +627,8 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
         stream: fx.Stream,
     ):
         kernel(
-            i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_q_s, i32_hkv, i32_head_b, f32_c, arg_seq, arg_bt, arg_q,
-            arg_cache, arg_ks, arg_part, i64_part_bytes,
+            i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_q_s, i32_head_b, arg_seq, arg_bt, arg_q, arg_cache, i32_hkv,
+            f32_c, arg_ks, arg_part, i32_part_bytes,
         ).launch(grid=(i32_g, i32_hkv, 1), block=(64 * waves, 1, 1), stream=stream)
 
     launch.kernel_name = name
