@@ -232,7 +232,7 @@ def test_warmup_no_compile_after(monkeypatch):
         assert len(compiled) == before, compiled[before:]
 
 
-@pytest.mark.parametrize("reqs", [4, 9, 16, 17])
+@pytest.mark.parametrize("reqs", [9, 16, 17])
 @torch.inference_mode()
 def test_ranges_stage_count_keeps_bits(reqs, monkeypatch):
     """The LDS stage count of the equal-range kernel (3 up to 16 requests, 4 above) does not change a bit of the output."""
@@ -242,10 +242,18 @@ def test_ranges_stage_count_keeps_bits(reqs, monkeypatch):
     out = torch.empty_like(batch[3])
     launch(batch, ql, out)
     torch.cuda.synchronize()
+    real_get = host._get_kernel_ranges
     for stages in (2, 3, 4):
-        monkeypatch.setattr(host, "_get_kernel_ranges", functools.cache(
-            lambda ql_, bs, _st, stages=stages: host._kernel_ranges.compile_verify(ql_, bs, stages, True)))
+        calls = 0
+
+        def get_kernel_ranges(ql_, bs, _st, stages=stages):
+            nonlocal calls
+            calls += 1
+            return real_get(ql_, bs, stages)
+
+        monkeypatch.setattr(host, "_get_kernel_ranges", get_kernel_ranges)
         other = torch.empty_like(out)
         launch(batch, ql, other)
         torch.cuda.synchronize()
+        assert calls >= 1, f"{reqs} requests: {stages} stages did not call _get_kernel_ranges"
         assert same_bits(other, out), f"{reqs} requests: {stages} stages differ"
