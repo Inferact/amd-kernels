@@ -17,7 +17,8 @@ over the slot's whole row) and sums them, route-weighted, in slot order.
 The K loops: the weights go straight into VGPRs (one 1 KB fragment per wave and 16 columns), the activation rows
 through an LDS ring by async DMA, the activation scales through LDS (one DMA per tile), the next step's loads are
 issued between the MFMAs of this one, and the next row tile's fragment is read under the MFMAs of this one. ``nwv`` 8
-runs two waves per SIMD. The local expert count ``ne`` (default 32, up to ``NE_MAX``) only sizes counters and tables.
+runs two waves per SIMD. The local expert count ``ne`` (default 32) only sizes counters and tables; the sort caps it at
+``NE_MAX``, the tensor-parallel GEMM1 and GEMM2 (on AITER's sort) do not.
 
 ``compile_experts`` runs the three in one launch: workgroups [0, N1) are GEMM1 tiles, then GEMM2 tiles, then
 ``COMBINE_WGS`` combine workgroups of ``cw`` tokens, so a GEMM2 tile starts on the CUs GEMM1 leaves while its last
@@ -239,7 +240,8 @@ def _signal(addr):
 
 
 @functools.cache
-def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, ks=1, afull=False):
+def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, ks=1, afull=False, icols=I,
+                route_out=False):
     """The GEMM1 tile body ``tile(base, rb, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows, nmb, ready)`` of workgroup
     ``rb`` (``base`` its LDS), and its columns per workgroup and LDS bytes. ``nbuf`` > 0: the activation rows of the
     block stream through an ``nbuf``-stage LDS ring by async DMA (gathered by token, written in MFMA fragment order)
@@ -248,14 +250,18 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
     cached, so that the blocks running at the same time share them in L2. ``ks``: 128-K steps per ring stage (one
     barrier per stage). ``afull``: a DMA slot holds 8 whole 128-byte row segments (one cache line each) with the
     16-byte chunks of row ``r`` (in its 16-row tile) rotated by ``chunk ^ (r >> 1)``, so the fragment reads stay free of
-    bank conflicts; otherwise a slot holds 16 rows x 64 bytes (two slots per line)."""
+    bank conflicts; otherwise a slot holds 16 rows x 64 bytes (two slots per line). ``icols``: the intermediate columns
+    of each expert's W1 (``I``; a tensor-parallel rank's slice holds ``I / tp``). ``route_out``: write route
+    ``token * TOPK + slot``'s row (``[rows, icols]`` codes, ``[rows, icols / 32]`` e8m0, row-major) instead of the sorted
+    row in GEMM2's operand layout."""
     assert ks == 1 or nbuf > 0 and bm >= 32
+    assert route_out or icols == I  # GEMM2's operand layout spans the whole intermediate
     assert not afull or nbuf > 0 and bm >= 32
     assert kw in (1, 2, 4) and bm in (16, 32, 64, 128) and ni in (2, 4, 8) and (nbuf == 0 or kw == 1 and bm >= 32)
     assert nwv == 4 or bm >= 64 and nbuf > 0 and kw == 1
     nw = nwv // kw
     tn, kt, mr = nw * 16 * ni, KT1 // kw, bm // 16
-    assert kt % 2 == 0 and I % tn == 0  # one weight-scale word covers two K steps
+    assert kt % 2 == 0 and icols % tn == 0  # one weight-scale word covers two K steps
     sag = 4 if kt % 4 == 0 else 2  # K steps per activation-scale load
     nacc = mr * ni
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
@@ -270,7 +276,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
         nk, kk = wave % nw, wave // nw
-        mb, nb = rb // (I // tn), rb % (I // tn)
+        mb, nb = rb // (icols // tn), rb % (icols // tn)
         nr = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(NV[0]))))
         e_raw = fx.Int32(EIDS[mb])  # read beside NV and the neighbours' ids, used below them
         if const_expr(hot):
@@ -282,17 +288,20 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
                 col = nb * tn + nk * 16 * ni
                 ar = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=m * H)
                 sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=m * (H // 32))
-                wr = buffer_ops.create_buffer_resource(W, max_size=False, num_records_bytes=I * H // 2,
-                                                       base_byte_offset=fx.Int64(expert) * (I * H // 2))
-                ws = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=ne * I * (H // 32))
-                qr = buffer_ops.create_buffer_resource(Q, max_size=False, num_records_bytes=rows * I)
-                ss = buffer_ops.create_buffer_resource(S, max_size=False, num_records_bytes=rows * (I // 32))
-                tok = [fx.Int32(IDS[mb * bm + mi * 16 + l16]) & 0xFFFFFF for mi in range_constexpr(mr)]
+                wr = buffer_ops.create_buffer_resource(W, max_size=False, num_records_bytes=icols * H // 2,
+                                                       base_byte_offset=fx.Int64(expert) * (icols * H // 2))
+                ws = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=ne * icols * (H // 32))
+                qr = buffer_ops.create_buffer_resource(Q, max_size=False, num_records_bytes=rows * icols)
+                ss = buffer_ops.create_buffer_resource(S, max_size=False, num_records_bytes=rows * (icols // 32))
+                idv = [fx.Int32(IDS[mb * bm + mi * 16 + l16]) for mi in range_constexpr(mr)]
+                tok = [v & 0xFFFFFF for v in idv]
+                if const_expr(route_out):
+                    route = [(v & 0xFFFFFF) * TOPK + ((v >> 24) & 255) for v in idv]
                 ad = [(tok[mi] * H + kk * (kt * 128) + q16 * 16) // 4 for mi in range_constexpr(mr)]
                 sd = [tok[mi] * (H // 32) // 4 + kk * kt for mi in range_constexpr(mr)]
                 wd = [((col // 16 + j) * KT1 * 1024 + q16 * 256 + l16 * 16) // 4 + kk * kt * 256
                       for j in range_constexpr(ni)]
-                swd = [((expert * (I // 32) + (col // 16 + j) // 2) * (KT1 // 2)) * 64 + q16 * 16 + l16
+                swd = [((expert * (icols // 32) + (col // 16 + j) // 2) * (KT1 // 2)) * 64 + q16 * 16 + l16
                        + kk * (kt // 2) * 64 for j in range_constexpr(ni)]
                 if const_expr(nbuf):
                     # DMA slot d of a stage: row tile d // 2, K half d % 2; this wave issues d = wave + nwv j
@@ -481,11 +490,17 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
                                 pk = _fp8(fx.Int32(0), y[t][0], y[t][1], scale, False)
                                 pk = _fp8(pk, y[t][2], y[t][3], scale, True)
                                 c16 = col // 16 + 2 * g + t  # 16-column tile
-                                off = (rblk * (KT2 * 2048) + (c16 // 8) * 2048 + ((c16 % 8) // 4) * 1024
-                                       + ((c16 % 4) * 16 + l16) * 16 + q16 * 4)
+                                if const_expr(route_out):
+                                    off = route[mi] * icols + c16 * 16 + q16 * 4
+                                else:
+                                    off = (rblk * (KT2 * 2048) + (c16 // 8) * 2048 + ((c16 % 8) // 4) * 1024
+                                           + ((c16 % 4) * 16 + l16) * 16 + q16 * 4)
                                 buffer_ops.buffer_store(pk, qr, off // 4, mask=tok[mi] < m, **st_kw)
                             sg = col // 32 + g
-                            s_off = rblk * (KT2 * 64) + (sg // 4) * 64 + l16 * 4 + sg % 4
+                            if const_expr(route_out):
+                                s_off = route[mi] * (icols // 32) + sg
+                            else:
+                                s_off = rblk * (KT2 * 64) + (sg // 4) * 64 + l16 * 4 + sg % 4
                             buffer_ops.buffer_store(e.to(fx.Int8), ss, s_off,
                                                     offset_is_bytes=True, mask=(tok[mi] < m) & (q16 == 0), **st_kw)
                 if const_expr(signal):
@@ -507,7 +522,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
 
 @functools.cache
 def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot=False, nwv=4, ne=E, sorted_out=False,
-                row_ssq=False):
+                row_ssq=False, ocols=H, gather=0):
     """The GEMM2 tile body ``tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows, nmb, ready, done)`` of
     workgroup ``rb`` and its LDS bytes. ``nbuf`` > 0: the intermediate rows stream through an ``nbuf``-stage LDS ring
     by async DMA. ``signal`` = GEMM1's tiles per block (> 0): the tile waits for them at ``ready`` after its weight
@@ -516,14 +531,24 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
     workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256). ``sorted_out``: the output row is the sorted row
     (``OUT`` ``[rows, 8192]``, addressed per block from a 64-bit base), and ``done`` is the address of the fp32 square
     sums ``[rows, 8192 / tn]`` of each row's bf16 values over this tile's columns. ``row_ssq``: the same square sums
-    per slot row, written through after the ``m * 8`` slot rows of ``OUT``."""
-    assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
+    per slot row, written through after the ``m * 8`` slot rows of ``OUT``. ``ocols``: the output columns of each
+    expert's W2 (``H``; a tensor-parallel rank's slice holds ``H / tp``). ``gather`` > 0: the intermediate is not
+    GEMM1's sorted operand tiles but route-major MXFP8 rows, row ``token * 8 + slot`` gathered for each sorted row, in
+    K blocks of ``gather`` columns: block ``b`` of route ``r`` at byte ``(b * rows + r) * gather`` of ``A`` and
+    ``(b * rows + r) * gather / 32`` of ``AS`` (``gather`` ``I``: ``[routes, I]`` row-major; ``I / tp``: the ``[tp,
+    rows, I / tp]`` slots of an all-gather); the rows stream through the LDS ring as whole 128-byte lines (16-byte
+    chunks rotated as GEMM1's ``afull``), the scales as GEMM1's scale tile."""
+    assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and ocols % tn == 0 and (nbuf == 0 or bm >= 32)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
+    assert gather == 0 or nbuf > 0 and I % gather == 0 and gather % 512 == 0  # a 16-byte scale chunk in one block
     ni, mr = tn // (16 * nwv), bm // 16
     tpr = tn // 8  # threads of an output row, 16 bytes each
     rpp = 64 * nwv // tpr  # rows per store pass
     pitch = bm * 128
     sc_bytes = (bm * (I // 32) + 1023) // 1024 * 1024  # the block's activation scale tile, staged in LDS
+    sc_rounds = -(-(sc_bytes // 1024) // nwv)  # DMA rounds of a gathered scale tile
+    if gather:
+        sc_bytes = sc_rounds * nwv * 1024
     row_b = tn * 2 + 16  # bytes per row of the bf16 output tile: the pad rotates the 16 rows of a store over the banks
     lds = max(nbuf * pitch + (sc_bytes if nbuf else 0), bm * row_b, 16)
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
@@ -534,7 +559,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
-        mb, nb = rb // (H // tn), rb % (H // tn)
+        mb, nb = rb // (ocols // tn), rb % (ocols // tn)
         nv_raw, e_raw = fx.Int32(NV[0]), fx.Int32(EIDS[mb])  # all four reads are in flight before the first is used
         if const_expr(hot):
             e_prev = fx.Int32(EIDS[(mb > 0).select(mb - 1, mb)])
@@ -543,30 +568,72 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
         expert = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(e_raw)))
 
         def run(wcm):
-            ar = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=rows * I)
-            sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=rows * (I // 32))
-            wr = buffer_ops.create_buffer_resource(W, max_size=False, num_records_bytes=H * I // 2,
-                                                   base_byte_offset=fx.Int64(expert) * (H * I // 2))
-            sw = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=ne * H * (I // 32))
+            if const_expr(gather):
+                # bytes up to the last route's row of the last block; a padding row reads past it (zeros)
+                nrec = ((I // gather - 1) * rows + m * TOPK) * gather
+                ar = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=nrec)
+                sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=nrec // 32)
+            else:
+                ar = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=rows * I)
+                sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=rows * (I // 32))
+            wr = buffer_ops.create_buffer_resource(W, max_size=False, num_records_bytes=ocols * I // 2,
+                                                   base_byte_offset=fx.Int64(expert) * (ocols * I // 2))
+            sw = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=ne * ocols * (I // 32))
             if const_expr(sorted_out):
-                out = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=bm * H * 2,
-                                                        base_byte_offset=fx.Int64(mb * bm) * (H * 2))
+                out = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=bm * ocols * 2,
+                                                        base_byte_offset=fx.Int64(mb * bm) * (ocols * 2))
                 ssq_r = buffer_ops.create_buffer_resource_from_addr(
-                    _raw(done + fx.Int64(mb * bm) * ((H // tn) * 4)), num_records_bytes=bm * (H // tn) * 4)
+                    _raw(done + fx.Int64(mb * bm) * ((ocols // tn) * 4)), num_records_bytes=bm * (ocols // tn) * 4)
             else:
                 out = buffer_ops.create_buffer_resource(OUT, max_size=False,
-                                                        num_records_bytes=m * (1 if rows_out else TOPK) * H * 2)
+                                                        num_records_bytes=m * (1 if rows_out else TOPK) * ocols * 2)
                 if const_expr(row_ssq):
                     ssq_r = buffer_ops.create_buffer_resource_from_addr(
-                        _raw(_tensor_addr(OUT) + fx.Int64(m) * (TOPK * H * 2)),
-                        num_records_bytes=m * TOPK * (H // tn) * 4)
+                        _raw(_tensor_addr(OUT) + fx.Int64(m) * (TOPK * ocols * 2)),
+                        num_records_bytes=m * TOPK * (ocols // tn) * 4)
             ad = [((mb * mr + mi) * (KT2 * 2048) + lane * 16) // 4 for mi in range_constexpr(mr)]
             sd = [(mb * mr + mi) * (KT2 * 16) + l16 for mi in range_constexpr(mr)]
             wd = [((nb * (tn // 16) + wave * ni + j) * KT2 * 1024 + q16 * 256 + l16 * 16) // 4
                   for j in range_constexpr(ni)]
-            swd = [((expert * (H // 32) + nb * (tn // 32) + (wave * ni + j) // 2) * (KT2 // 2)) * 64 + q16 * 16 + l16
-                   for j in range_constexpr(ni)]
-            if const_expr(nbuf):
+            swd = [((expert * (ocols // 32) + nb * (tn // 32) + (wave * ni + j) // 2) * (KT2 // 2)) * 64 + q16 * 16
+                   + l16 for j in range_constexpr(ni)]
+            if const_expr(gather):
+
+                def route_off(r, width):
+                    """Byte offset of sorted row ``r``'s route in block 0 (``width`` bytes a row), or past the end."""
+                    v = fx.Int32(IDS[mb * bm + r])
+                    tok = v & 0xFFFFFF
+                    return (tok < m).select((tok * TOPK + ((v >> 24) & 255)) * width, nrec // (gather // width))
+
+                # DMA slot d of a stage: rows (d % 2) * 8 + lane // 8 of row tile d // 2, one 128-byte line each
+                dma_src = []
+                for j in range_constexpr(2 * mr // nwv):
+                    d = wave + nwv * j
+                    r16 = (d % 2) * 8 + lane // 8
+                    dma_src.append(route_off((d // 2) * 16 + r16, gather) + ((lane % 8) ^ (r16 >> 1)) * 16)
+                # scale tile: lane chunk n = (nwv q + wave) * 64 + lane of 16 B is chunk n // bm (4 K steps) of row
+                # n % bm
+                sc_src = []
+                for q in range_constexpr(sc_rounds):
+                    n = (wave + nwv * q) * 64 + lane
+                    c = n // bm
+                    c = (c < I // 512).select(c, fx.Int32(I // 512 - 1))
+                    k0 = c * 512
+                    sc_src.append(route_off(n % bm, gather // 32) + (k0 // gather) * rows * (gather // 32)
+                                  + (k0 % gather) // 32)
+
+                def koff(t):
+                    b, w = divmod(t * 128, gather)
+                    return w if b == 0 else rows * (b * gather) + w
+
+                def issue(t):
+                    for j in range_constexpr(2 * mr // nwv):
+                        _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], koff(t))
+                    if const_expr(t == 0):
+                        for q in range_constexpr(sc_rounds):
+                            _dma(sr, base + nbuf * pitch + (q * nwv + wave) * 1024, sc_src[q], 0)
+                    fx.rocdl.asyncmark()
+            elif const_expr(nbuf):
                 # DMA slot d of a stage: row tile d // 2, half d % 2; this wave issues d = wave + nwv j
                 dma_src = [((mb * mr + (wave + nwv * j) // 2) * (KT2 * 2048) + ((wave + nwv * j) % 2) * 1024
                             + lane * 16) for j in range_constexpr(2 * mr // nwv)]
@@ -603,6 +670,10 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 return aa, sa
 
             def lds_sa(k):
+                if const_expr(gather):  # GEMM1's scale tile: [4-step chunk][row] 16 bytes
+                    sc = nbuf * pitch + (k % 4) * 4
+                    return [(fx.Int32(llvm.load(T.i32, _lds_ptr(base, sc + ((k // 4) * bm + mi * 16 + l16) * 16),
+                                                alignment=4)) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
                 return [(fx.Int32(llvm.load(T.i32, _lds_ptr(base, nbuf * pitch + ((mi * KT2 + k) * 16 + l16) * 4),
                                             alignment=4)) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
 
@@ -619,9 +690,15 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                     issue(t)
             aring = [load_a(k) for k in range_constexpr(pf)]
 
+            if const_expr(gather):
+                lane_row = (l16 // 8) * 1024 + (l16 % 8) * 128
+                lo_off, hi_off = lane_row + (q16 ^ (l16 >> 1)) * 16, lane_row + ((q16 + 4) ^ (l16 >> 1)) * 16
+            else:
+                lo_off, hi_off = lane * 16, 1024 + lane * 16
+
             def lds_frag(k, mi):
                 st = base + (k % nbuf) * pitch
-                return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
+                return _lds_load8(st, (mi * 2) * 1024 + lo_off, (mi * 2) * 1024 + hi_off)
 
             if const_expr(apipe):
                 fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1))
@@ -684,7 +761,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 dst = row if sorted_out else (token if rows_out else token * TOPK + slot)
                 col = tx % tpr * 8
                 v = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16))
-                buffer_ops.buffer_store(v, out, (dst * H + nb * tn + col) // 2, mask=token < m, **st_kw)
+                buffer_ops.buffer_store(v, out, (dst * ocols + nb * tn + col) // 2, mask=token < m, **st_kw)
                 if const_expr(sorted_out or row_ssq):
                     sq = fx.Float32(0.0)
                     for j in range_constexpr(4):
@@ -693,15 +770,15 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                         sq = fx.math.fma(hi, hi, fx.math.fma(lo, lo, sq))
                     for sh in range_constexpr(tpr.bit_length() - 1):
                         sq = sq + sq.shuffle_xor(1 << sh, 64)
-                    buffer_ops.buffer_store(sq, ssq_r, (row if sorted_out else dst) * (H // tn) + nb,
+                    buffer_ops.buffer_store(sq, ssq_r, (row if sorted_out else dst) * (ocols // tn) + nb,
                                             mask=(token < m) & (tx % tpr == 0), **({} if sorted_out else st_kw))
             if const_expr(signal):
                 fx.rocdl.s_waitcnt(vmcnt=0)
                 fx.gpu.barrier()
                 if const_expr(combine):
-                    _retire_block(counter, H // tn, done)
+                    _retire_block(counter, ocols // tn, done)
                 else:
-                    _retire(counter, H // tn)
+                    _retire(counter, ocols // tn)
 
         if mb * bm < nr:
             # an expert with several blocks reads its weights once per block: cached loads let concurrent blocks
@@ -895,12 +972,18 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
 
 @functools.cache
 @launcher
-def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks=1, wpe=0, afull=False):
-    tile, tn, lds = _gemm1_tile(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot, ks=ks, afull=afull)
+def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks=1, wpe=0, afull=False, icols=I,
+                  route_out=False, xcd=False):
+    """``xcd``: the 8 XCDs take contiguous ranges of the valid row blocks (workgroup ``p`` runs block ``(p % 8) * (G //
+    8) + p // 8`` of the ``G`` valid tiles, the rest as is), so an expert's blocks share one XCD's L2 instead of
+    spreading round-robin."""
+    tile, tn, lds = _gemm1_tile(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot, ks=ks, afull=afull,
+                                icols=icols, route_out=route_out)
     threads = 64 * nwv
-    name = (f"moe_gemm1_a8w4_relu2_mxfp8_h8192_i4096_bm{bm}_tn{tn}_kw{kw}_pf{pf}"
+    name = (f"moe_gemm1_a8w4_relu2_mxfp8_h8192_i{icols}_bm{bm}_tn{tn}_kw{kw}_pf{pf}"
             + (f"_ring{nbuf}" if nbuf else "") + (f"_ks{ks}" if ks != 1 else "") + (f"_w{nwv}" if nwv != 4 else "")
-            + ("_hot" if hot else "") + (f"_wpe{wpe}" if wpe else "") + ("_afull" if afull else ""))
+            + ("_hot" if hot else "") + (f"_wpe{wpe}" if wpe else "") + ("_afull" if afull else "")
+            + (f"_e{ne}_routes" if route_out else "") + ("_xcd" if xcd else ""))
 
     @fx.struct
     class Shared:
@@ -910,7 +993,12 @@ def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks
     def kernel(A: fx.Tensor, AS: fx.Tensor, W: fx.Tensor, WS: fx.Tensor, Q: fx.Tensor, S: fx.Tensor,
                IDS: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor, m: fx.Int32, rows: fx.Int32, nmb: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
-        tile(fx.Int32(fx.ptrtoint(smem.raw.ptr)), fx.Int32(fx.block_idx.x), A, AS, W, WS, Q, S, IDS, EIDS, NV, m,
+        rb = fx.Int32(fx.block_idx.x)
+        if const_expr(xcd):
+            nv = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(NV[0]))))
+            f = (nv // bm) * (icols // tn) // 8
+            rb = (rb < 8 * f).select((rb % 8) * f + rb // 8, rb)
+        tile(fx.Int32(fx.ptrtoint(smem.raw.ptr)), rb, A, AS, W, WS, Q, S, IDS, EIDS, NV, m,
              rows, nmb, fx.Int64(0))
 
     @flyc.jit
@@ -918,7 +1006,7 @@ def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks
                      IDS: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor, m: fx.Int32, rows: fx.Int32, nmb: fx.Int32,
                      stream: fx.Stream):
         kernel(A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows, nmb).launch(
-            grid=(nmb * (I // tn), 1, 1), block=(threads, 1, 1), stream=stream)
+            grid=(nmb * (icols // tn), 1, 1), block=(threads, 1, 1), stream=stream)
     launch_gemm1.kernel_name = name
     if wpe:
         launch_gemm1.compile_hints = {"waves_per_eu": wpe}
@@ -927,11 +1015,14 @@ def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks
 
 @functools.cache
 @launcher
-def compile_gemm2(*, tn=256, bm=16, pf=3, nbuf=0, hot=False, nwv=4, ne=E):
-    tile, lds = _gemm2_tile(tn=tn, bm=bm, pf=pf, nbuf=nbuf, hot=hot, nwv=nwv, ne=ne)
+def compile_gemm2(*, tn=256, bm=16, pf=3, nbuf=0, hot=False, nwv=4, ne=E, ocols=H, gather=0, xcd=False):
+    """``xcd``: the 8 XCDs take contiguous ranges of the valid tiles, as ``compile_gemm1``'s. With ``gather``, ``rows``
+    is the row stride of the intermediate's K blocks (``_gemm2_tile``)."""
+    tile, lds = _gemm2_tile(tn=tn, bm=bm, pf=pf, nbuf=nbuf, hot=hot, nwv=nwv, ne=ne, ocols=ocols, gather=gather)
     threads = 64 * nwv
-    name = (f"moe_gemm2_a8w4_slots_h8192_i4096_bm{bm}_tn{tn}_pf{pf}" + (f"_ring{nbuf}" if nbuf else "")
-            + ("_hot" if hot else "") + (f"_w{nwv}" if nwv != 4 else ""))
+    name = (f"moe_gemm2_a8w4_slots_h{ocols}_i4096_bm{bm}_tn{tn}_pf{pf}" + (f"_ring{nbuf}" if nbuf else "")
+            + ("_hot" if hot else "") + (f"_w{nwv}" if nwv != 4 else "")
+            + (f"_e{ne}_gather{gather}" if gather else "") + ("_xcd" if xcd else ""))
 
     @fx.struct
     class Shared:
@@ -941,7 +1032,12 @@ def compile_gemm2(*, tn=256, bm=16, pf=3, nbuf=0, hot=False, nwv=4, ne=E):
     def kernel(A: fx.Tensor, AS: fx.Tensor, W: fx.Tensor, WS: fx.Tensor, OUT: fx.Tensor, IDS: fx.Tensor,
                WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor, m: fx.Int32, rows: fx.Int32, nmb: fx.Int32):
         smem = fx.SharedAllocator().allocate(Shared).peek()
-        tile(fx.Int32(fx.ptrtoint(smem.raw.ptr)), fx.Int32(fx.block_idx.x), A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m,
+        rb = fx.Int32(fx.block_idx.x)
+        if const_expr(xcd):
+            nv = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(NV[0]))))
+            f = (nv // bm) * (ocols // tn) // 8
+            rb = (rb < 8 * f).select((rb % 8) * f + rb // 8, rb)
+        tile(fx.Int32(fx.ptrtoint(smem.raw.ptr)), rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m,
              rows, nmb, fx.Int64(0), fx.Int64(0))
 
     @flyc.jit
@@ -949,7 +1045,7 @@ def compile_gemm2(*, tn=256, bm=16, pf=3, nbuf=0, hot=False, nwv=4, ne=E):
                      WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor, m: fx.Int32, rows: fx.Int32, nmb: fx.Int32,
                      stream: fx.Stream):
         kernel(A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows, nmb).launch(
-            grid=(nmb * (H // tn), 1, 1), block=(threads, 1, 1), stream=stream)
+            grid=(nmb * (ocols // tn), 1, 1), block=(threads, 1, 1), stream=stream)
     launch_gemm2.kernel_name = name
     return launch_gemm2
 
