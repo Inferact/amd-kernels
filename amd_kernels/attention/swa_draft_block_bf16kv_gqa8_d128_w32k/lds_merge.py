@@ -219,7 +219,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         arg_q: fx.Int64,
         arg_cache: fx.Int64,
         arg_part: fx.Int64,
-        i64_part_bytes: fx.Int64,
+        i32_part_bytes: fx.Int32,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         vptr = smem.v.ptr
@@ -254,7 +254,6 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         qr = buffer_ops.create_buffer_resource_from_addr(
             arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * (HG * D * 2)
         )
-        pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
         btr = buffer_ops.create_buffer_resource_from_addr(arg_bt, num_records_bytes=fx.Int64(0x7FFFFFF0))
         page_b = fx.Int64(i32_page_b)
         # K / V: lane (li, g) loads key li of the chunk, dims 32 ks + 8 g .. + 8
@@ -285,10 +284,6 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
             wr = fx.Int32(fx.rocdl.readlane(T.i32, w_lane, req))
             st_r = fx.Int32(fx.rocdl.readlane(T.i32, st_lane, req))
             idx = wg - st_r
-            # the request's slot range for the combine, after the slots
-            buffer_ops.buffer_store(
-                (lane == 0).select(st_r, wr), pr, i32_g * PF + req * 2 + lane, mask=(idx == 0) & (w == 0) & (lane < 2)
-            )
             per_u = units // wr
             rem = units % wr
             a = (idx * per_u + (idx < rem).select(idx, rem)) * NS
@@ -475,6 +470,13 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     slots0.extend(issue(clamp(begin + j), pid0[j]))
                 ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
                 _fence()
+                # the partials' arguments are needed from here on (not preloaded)
+                pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
+                # the request's slot range for the combine, after the slots (workgroup idx 0 always has chunks)
+                buffer_ops.buffer_store(
+                    (lane == 0).select(st_r, wr), pr, i32_g * PF + req * 2 + lane,
+                    mask=(idx == 0) & (w == 0) & (lane < 2),
+                )
 
                 init = o0 + n0 + t0 + l0 + slots0 + ids0
 
@@ -528,6 +530,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + row_j, mask=(w == 0) & (g == 0) & (t_j < QL))
             else:
                 # a request with fewer chunk pairs than workgroups: an empty partial
+                pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
                 for j in range_constexpr(NT):
                     t_j = 2 * j + li // HG
                     buffer_ops.buffer_store(
@@ -541,7 +544,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         arg_bt: fx.Int64,
         arg_seq: fx.Int64,
         arg_part: fx.Int64,
-        i64_part_bytes: fx.Int64,
+        i32_part_bytes: fx.Int32,
         i32_reqs: fx.Int32,
         i32_g: fx.Int32,
         i32_bt_s: fx.Int32,
@@ -550,7 +553,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         stream: fx.Stream,
     ):
         kernel(i32_reqs, i32_g, i32_bt_s, i32_page_b, f32_c, arg_seq, arg_bt, arg_q, arg_cache, arg_part,
-               i64_part_bytes).launch(grid=(i32_g, 1, 1), block=(64 * NW, 1, 1), stream=stream)
+               i32_part_bytes).launch(grid=(i32_g, 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name
     launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1}
