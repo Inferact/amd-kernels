@@ -140,6 +140,10 @@ def test_uncovered_keys_decline_with_a_reason():
         attention.swa_decode_bf16kv_blocker(meta(16, 8, 64), meta(4, 1, 32, 128), None, None, None, 2, 1.0, 128, True),
         moe.expert_routing_blocker(meta(4, 7168), meta(256, 7168), meta(256, dtype=torch.float32), 8),
         sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None, meta(4, 7, dtype=torch.int64)),
+        moe.relu2_gemm1_mxfp8_blocker(meta(4, 8192, dtype=F8), meta(4, 256, dtype=U8), meta(256, 768, 4096, dtype=U8),
+                                      meta(256 * 768 * 256, dtype=U8), meta(4, 8, dtype=torch.int32)),
+        moe.relu2_gemm2_mxfp8_blocker(meta(32, 4096, dtype=U8), meta(32, 128, dtype=U8), meta(256, 768, 2048, dtype=U8),
+                                      meta(256 * 768 * 128, dtype=U8), meta(4, 8, dtype=torch.int32)),
     ]
     for i, reason in enumerate(cases):
         assert isinstance(reason, str) and reason, i
@@ -162,6 +166,35 @@ def test_limits_decline(stub):
     assert ep(6, 48, 1024) is None
     assert ep(3, 16, 1024) is None
     assert postmix(192, 2304, routed=True) is None
+    for rows, served in ((1023, False), (1024, True), (16384, True), (16385, False)):
+        reason = moe.relu2_gemm1_mxfp8_blocker(meta(rows, 8192, dtype=F8), meta(rows, 256, dtype=U8),
+                                               meta(256, 512, 4096, dtype=U8), meta(256 * 512 * 256, dtype=U8),
+                                               meta(rows, 8, dtype=torch.int32))
+        assert (reason is None) == served, (rows, reason)
+    ids = meta(1024, 8, dtype=torch.int32)
+    assert "no experts" in moe.relu2_gemm1_mxfp8_blocker(meta(1024, 8192, dtype=F8), meta(1024, 256, dtype=U8),
+                                                         meta(0, 512, 4096, dtype=U8), meta(0, dtype=U8), ids)
+    assert "no experts" in moe.relu2_gemm2_mxfp8_blocker(meta(8192, 4096, dtype=U8), meta(8192, 128, dtype=U8),
+                                                         meta(0, 1024, 2048, dtype=U8), meta(0, dtype=U8), ids)
+    w2, w2s = meta(256, 1024, 2048, dtype=U8), meta(256 * 1024 * 128, dtype=U8)
+    for rows, served in ((1023, False), (1024, True), (16384, True), (16385, False)):
+        reason = moe.relu2_gemm2_mxfp8_blocker(meta(rows * 8, 4096, dtype=U8), meta(rows * 8, 128, dtype=U8), w2, w2s,
+                                               meta(rows, 8, dtype=torch.int32))
+        assert (reason is None) == served, (rows, reason)
+    tpf = dict(hidden=8192, inter=4096, top_k=8)
+    for world, rows, served in ((8, 1, True), (8, 56, True), (8, 57, False), (4, 20, False), (4, 21, True),
+                                (4, 56, True), (2, 21, False)):
+        reason = moe.relu2_norm_tensor_parallel_blocker(0, world, None, None, rows=rows, **tpf)
+        assert (reason is None) == served, (world, rows, reason)
+    # an all-gather's K blocks: views of slots holding more rows, the same rows apart for codes and scales
+    codes, scales = meta(8, 10000, 512, dtype=U8)[:, 100:8292], meta(8, 10000, 16, dtype=U8)[:, 100:8292]
+    assert moe.relu2_gemm2_mxfp8_blocker(codes, scales, w2, w2s, ids) is None
+    assert "apart" in moe.relu2_gemm2_mxfp8_blocker(codes, meta(8, 9000, 16, dtype=U8)[:, :8192], w2, w2s, ids)
+    assert "512" in moe.relu2_gemm2_mxfp8_blocker(meta(16, 8192, 256, dtype=U8), meta(16, 8192, 8, dtype=U8), w2, w2s,
+                                                  ids)
+    # K blocks spanning 2 GiB from the first route's row: past the kernel's 32-bit buffer offsets
+    far = (meta(8, 600000, 512, dtype=U8)[:, :8192], meta(8, 600000, 16, dtype=U8)[:, :8192])
+    assert "2 GiB" in moe.relu2_gemm2_mxfp8_blocker(*far, w2, w2s, ids)
 
 
 def test_entries_route_to_the_shape_package(stub):
@@ -200,6 +233,9 @@ def test_entries_route_to_the_shape_package(stub):
     moe.expert_routing(meta(16, 8192), meta(256, 8192), meta(256, dtype=f32), 8)
     attention.verify_fp8kv(meta(16, 8, 128), meta(4, 1, 32, 256, dtype=F8), *range(7))
     attention.swa_decode_bf16kv(meta(16, 8, 128), meta(4, 1, 32, 256), *range(7))
+    moe.relu2_gemm1_mxfp8(meta(16, 8192, dtype=F8), 1, meta(256, 512, 4096, dtype=U8), 2, meta(16, 8, dtype=torch.int32))
+    moe.relu2_gemm2_mxfp8(meta(128, 4096, dtype=U8), 1, meta(256, 1024, 2048, dtype=U8), 2,
+                          meta(16, 8, dtype=torch.int32))
     called = [name for name, _, _ in stub.calls]
     assert called == [
         "sparse_mla_decode", "rope_fp8_kv_insert", "compressor_insert", "indexer_topk", "q_rope_mxfp4_quant",
@@ -208,6 +244,7 @@ def test_entries_route_to_the_shape_package(stub):
         "gated_post", "postmix_gemm", "postmix_gemm", "grouped_gemm_mxfp8", "bf16_gemm_n129280_k5120", "gemm",
         "qkv_norm_rope_insert", "bf16_gemm_n32768_k8192", "markov_chain", "markov_chain", "fp8kv_prefill",
         "fp8kv_prefill", "router_sigmoid_bias_top8_e256_h8192", "verify_fp8kv", "swa_decode_bf16kv",
+        "relu2_gemm1_mxfp8", "relu2_gemm2_mxfp8",
     ]  # fmt: skip
     # the routed add goes in the package's argument order (residual, routed, post_mix, comb_mix)
     assert stub.calls[17][1][4:8] == (3, 6, 4, 5)

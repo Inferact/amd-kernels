@@ -139,6 +139,121 @@ def gemm1_relu2_quant(x_codes, x_scales, w, ids, eids, nv, *, bm, kw, pf, rows, 
     return q, s
 
 
+# ``relu2_gemm1_mxfp8``: the prefill GEMM1 tile; XCD-contiguous row blocks keep an expert's blocks in one L2
+_BM, _PF1, _NI1, _NB1, _, _, _, _NWV, _AFULL, _KS1 = PREFILL_CONFIG
+TP_GEMM1_CONFIG = dict(kw=1, pf=_PF1, bm=_BM, ni=_NI1, nbuf=_NB1, nwv=_NWV, hot=True, ks=_KS1, afull=_AFULL, xcd=True)
+
+
+def _relu2_gemm1_mxfp8(x, x_scales, w1, w1_scale, topk_ids, *, out_codes=None, out_scales=None):
+    from aiter.fused_moe import moe_sorting
+
+    n, top_k = topk_ids.shape
+    ne, cols = w1.shape[0], w1.shape[1]
+    assert top_k == TOPK and cols in (512, 1024) and w1.numel() == ne * cols * (H // 2)
+    xq, xs, quant = _activation(x, x_scales)
+    assert not quant
+    dev = x.device
+    routes = n * TOPK
+    out_codes = torch.empty((routes, cols), dtype=torch.uint8, device=dev) if out_codes is None else out_codes
+    out_scales = torch.empty((routes, cols // 32), dtype=torch.uint8, device=dev) if out_scales is None else out_scales
+    assert out_codes.shape == (routes, cols) and out_scales.shape == (routes, cols // 32)
+    assert out_codes.is_contiguous() and out_scales.is_contiguous()
+    cfg = TP_GEMM1_CONFIG
+    # the package's sorts scan at most NE_MAX experts per wave
+    ones = torch.ones((n, TOPK), dtype=torch.float32, device=dev)
+    sid, _, eids, nv, _ = moe_sorting(topk_ids, ones, ne, H, torch.bfloat16, block_size=cfg["bm"], expert_mask=None,
+                                      accumulate=False)
+    _run_compiled(compile_gemm1(ne=ne, icols=cols, route_out=True, **cfg), xq.view(-1), xs.view(-1),
+                  w1.view(torch.uint8).view(-1), w1_scale.view(torch.uint8).view(-1),
+                  out_codes.view(torch.uint8).view(-1), out_scales.view(torch.uint8).view(-1), sid.view(-1),
+                  eids.view(-1), nv.view(-1), n, routes, eids.numel(), torch.cuda.current_stream())
+    return out_codes, out_scales
+
+
+def _gemm1_mode(x, x_scales, w1, w1_scale, topk_ids, **kwargs):
+    return w1.shape[0], w1.shape[1]
+
+
+def _gemm1_inputs(mode, n, x, x_scales, w1, w1_scale, topk_ids, **kwargs):
+    dev = x.device
+    return (torch.zeros((n, H), dtype=x.dtype, device=dev), torch.zeros((n, H // 32), dtype=x_scales.dtype, device=dev),
+            w1, w1_scale, torch.zeros((n, TOPK), dtype=torch.int32, device=dev)), {}
+
+
+relu2_gemm1_mxfp8 = entry("moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/tp_gemm1", mode=_gemm1_mode,
+                          sizes=lambda mode: (64,), inputs=_gemm1_inputs)(_relu2_gemm1_mxfp8)
+relu2_gemm1_mxfp8.__doc__ = """Stage 1 of a tensor-parallel rank's routed experts: route ``r = token * 8 + slot``'s
+ReLU² intermediate over the rank's columns of every expert's W1, quantized to MXFP8 from fp32, as ``(codes [routes,
+cols] u8 e4m3, scales [routes, cols / 32] u8 e8m0)``, row-major (``reference.relu2_gemm1_mxfp8``). ``x`` /
+``x_scales``: the tokens' MXFP8 rows; ``w1`` / ``w1_scale``: ``[experts, cols, 4096]`` packed FP4 and its e8m0 in
+AITER's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` layouts (``gate_up=False``); ``topk_ids`` ``[n, 8]`` int32
+in ``[0, experts)``. ``out_codes`` / ``out_scales`` may be the caller's buffers. CUDA-graph safe."""
+
+
+# ``relu2_gemm2_mxfp8``: the prefill GEMM2 tile on gathered rows, XCD-contiguous tiles as the TP GEMM1
+_, _, _, _, _TN2, _PF2, _NB2, _, _, _ = PREFILL_CONFIG
+TP_GEMM2_CONFIG = dict(bm=_BM, tn=_TN2, pf=_PF2, nbuf=_NB2, nwv=_NWV, hot=True, xcd=True)
+
+
+def _relu2_gemm2_mxfp8(codes, scales, w2, w2_scale, topk_ids, *, out=None):
+    from aiter.fused_moe import moe_sorting
+
+    n, top_k = topk_ids.shape
+    ne, cols = w2.shape[0], w2.shape[1]
+    routes = n * TOPK
+    assert top_k == TOPK and w2.numel() == ne * cols * (I // 2)
+    if codes.dim() == 3:  # the [tp, rows, I / tp] slots of an all-gather, as strided views
+        tp, _, width = codes.shape
+        stride = codes.stride(0) // width
+        assert codes.shape[1] == routes and codes.stride()[1:] == (width, 1) and tp * width == I
+        assert codes.stride(0) % width == 0 and stride >= routes
+        assert scales.shape == (tp, routes, width // 32) and scales.stride() == (stride * (width // 32), width // 32, 1)
+    else:
+        width, stride = I, routes
+        assert codes.shape == (routes, I) and scales.shape == (routes, I // 32)
+        assert codes.is_contiguous() and scales.is_contiguous()
+    span = ((I // width - 1) * stride + routes) * width  # bytes from the first route's row to past the last one's
+    dev = codes.device
+    out = torch.empty((routes, cols), dtype=torch.bfloat16, device=dev) if out is None else out
+    assert out.shape == (routes, cols) and out.dtype == torch.bfloat16 and out.is_contiguous()
+    cfg = TP_GEMM2_CONFIG
+    ones = torch.ones((n, TOPK), dtype=torch.float32, device=dev)
+    sid, wts, eids, nv, _ = moe_sorting(topk_ids, ones, ne, H, torch.bfloat16, block_size=cfg["bm"], expert_mask=None,
+                                        accumulate=False)
+    u8 = torch.uint8
+    _run_compiled(compile_gemm2(ne=ne, ocols=cols, gather=width, **cfg),
+                  codes.view(u8).as_strided((span,), (1,)), scales.view(u8).as_strided((span // 32,), (1,)),
+                  w2.view(u8).view(-1), w2_scale.view(u8).view(-1), out.view(-1), sid.view(-1), wts.view(-1),
+                  eids.view(-1), nv.view(-1), n, stride, eids.numel(), torch.cuda.current_stream())
+    return out
+
+
+def _gemm2_mode(codes, scales, w2, w2_scale, topk_ids, **kwargs):
+    return w2.shape[0], w2.shape[1], codes.shape[-1]
+
+
+def _gemm2_inputs(mode, n, codes, scales, w2, w2_scale, topk_ids, **kwargs):
+    dev = codes.device
+    routes, width = n * TOPK, mode[2]
+    tp = I // width
+    return (torch.zeros((tp, routes, width), dtype=codes.dtype, device=dev).squeeze(0),
+            torch.zeros((tp, routes, width // 32), dtype=scales.dtype, device=dev).squeeze(0), w2, w2_scale,
+            torch.zeros((n, TOPK), dtype=torch.int32, device=dev)), {}
+
+
+relu2_gemm2_mxfp8 = entry("moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/tp_gemm2", mode=_gemm2_mode,
+                          sizes=lambda mode: (64,), inputs=_gemm2_inputs)(_relu2_gemm2_mxfp8)
+relu2_gemm2_mxfp8.__doc__ = """Stage 2 of a tensor-parallel rank's routed experts: route ``r = token * 8 + slot``'s
+unnormalized output over the rank's rows of every expert's W2, ``bf16(q @ w2[e].T)`` (fp32 sums), as ``[routes, cols]``
+(``reference.relu2_gemm2_mxfp8``). ``codes`` / ``scales``: the whole MXFP8 intermediate (e4m3 or u8, e8m0 u8) as
+``[routes, 4096]`` / ``[routes, 128]`` rows, or as the ``[tp, routes, 4096 / tp]`` / ``[tp, routes, 128 / tp]`` K blocks
+of an all-gather's slots (views whose dim 0 may stride over more rows; 4096 / tp a multiple of 512), read with ordinary
+loads (the caller makes the landed bytes visible, e.g. an uncached buffer after the arrival wait); ``w2`` /
+``w2_scale``: ``[experts, cols, 4096]`` packed FP4 and its e8m0 in AITER's ``shuffle_weight_a16w4`` /
+``shuffle_scale_a16w4`` layouts (``gate_up=False``); ``topk_ids`` ``[n, 8]`` int32 in ``[0, experts)``. ``out`` may be
+the caller's buffer. CUDA-graph safe."""
+
+
 def gemm2_slots(q, s, w, ids, wts, eids, nv, n_tokens, *, bm, tn, pf, nbuf=0, hot=False, nwv=4):
     """Unnormalized bf16 slots ``[n_tokens, 8, 8192]``."""
     out = torch.zeros((n_tokens, TOPK, H), dtype=torch.bfloat16, device=q.device)

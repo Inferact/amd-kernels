@@ -17,6 +17,22 @@ codes (nearest even, saturating) of ``act * 2^(127 - e8m0)``; ``y = bf16(q @ w2[
 and the row's square sum is the kernel's own tree with the hardware rsqrt, so a bf16 slot or a code of ``act`` may
 differ near a rounding tie: the tests bound the cosine over the output >= 0.99999 (each row >= 0.9999) and check two
 runs, and a graph replay, bit for bit.
+
+The TP GEMM1 (``relu2_gemm1_mxfp8``): a tensor-parallel rank holds ``cols`` (512 or 1024) of each of its E experts'
+intermediate rows, ``w1 [E, cols, 4096]``, ``w1_scale [E, cols, 256]``. Route ``r = token * 8 + slot`` of expert e
+gets ``quantize_mxfp8(relu2(x @ w1[e].T))`` over those columns, row-major, as above. The kernel accumulates in the
+prefill GEMM1's order, so its rows equal the expert-parallel GEMM1's columns of the same routes bit for bit; that is
+the exactness check. This reference sums K in another order, so a code near a rounding tie may land one e4m3 step away:
+the tests require every code of a block with equal e8m0 to be the reference's or one step from it, at most 1e-3 of the
+codes and of the e8m0 to differ, and the mean dequantized row cosine >= 0.99999 (ReLU² can put most of a row's energy
+in a few columns, so a per-row cosine is no bound). Expert ids are in ``[0, E)``.
+
+The TP GEMM2 (``relu2_gemm2_mxfp8``): the rank holds ``cols`` (1024 or 2048) output rows of each expert's W2, ``w2 [E,
+cols, 2048]``, ``w2_scale [E, cols, 128]``, whole along K. Route ``r = token * 8 + slot`` of expert e gets ``bf16(q[r]
+@ w2[e].T)`` from the whole MXFP8 intermediate row ``q[r]``, fp32 sums. The kernel reads the rows, or the same bytes
+as an all-gather's K blocks, in the prefill GEMM2's K order, so its rows equal the expert-parallel GEMM2's columns of
+the same routes bit for bit, and the K-block layout equals the rows bit for bit; those are the exactness checks.
+Against this reference (another summation order) the tests bound each row's cosine >= 0.99999.
 """
 
 import torch
@@ -97,6 +113,32 @@ def weighted_sum(normed: torch.Tensor, topk_weights: torch.Tensor, topk_ids: tor
     for s in range(1, normed.shape[1]):
         acc = acc + normed[:, s].float() * (topk_weights[:, s].float() * routed[:, s]).unsqueeze(1)
     return acc.bfloat16()
+
+
+def relu2_gemm1_mxfp8(x_codes, x_scales, w1, w1_scale, topk_ids) -> tuple[torch.Tensor, torch.Tensor]:
+    """Route-major MXFP8 rows (e4m3 codes as u8 ``[n * 8, cols]``, e8m0 ``[n * 8, cols / 32]``) of the TP GEMM1."""
+    x = dequant_mxfp8(x_codes, x_scales)
+    n, k = topk_ids.shape
+    cols = w1.shape[1]
+    codes = torch.zeros((n * k, cols), dtype=torch.uint8, device=x.device)
+    scales = torch.zeros((n * k, cols // 32), dtype=torch.uint8, device=x.device)
+    for e in topk_ids.unique().tolist():
+        t, j = (topk_ids == e).nonzero(as_tuple=True)
+        q, s = quantize_mxfp8(relu2(x[t] @ dequant_mxfp4(w1[e], w1_scale[e]).t()))
+        codes[t * k + j], scales[t * k + j] = q.view(torch.uint8), s
+    return codes, scales
+
+
+def relu2_gemm2_mxfp8(codes, scales, w2, w2_scale, topk_ids) -> torch.Tensor:
+    """bf16 ``[n * 8, cols]``: the TP GEMM2 of the route-major MXFP8 rows (u8 / e4m3 ``[n * 8, 4096]``, e8m0
+    ``[n * 8, 128]``)."""
+    q = dequant_mxfp8(codes.view(torch.float8_e4m3fn), scales)
+    flat = topk_ids.reshape(-1)
+    out = torch.zeros((flat.numel(), w2.shape[1]), dtype=torch.bfloat16, device=q.device)
+    for e in flat.unique().tolist():
+        r = (flat == e).nonzero(as_tuple=True)[0]
+        out[r] = (q[r] @ dequant_mxfp4(w2[e], w2_scale[e]).t()).bfloat16()
+    return out
 
 
 def w1_layout(w1: torch.Tensor) -> torch.Tensor:
