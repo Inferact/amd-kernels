@@ -75,15 +75,18 @@ def _tile(m: int, shuffled: bool = False) -> tuple[int, int, int, int, int, int,
     return _LARGE
 
 
-def _check_eplb(eplb):
+def _check_eplb(eplb, device):
     """``eplb`` = (logical_to_physical int64 [128, S], replica_count int64 [128], expert_load int32 [P], record bool
     scalar, num_unpadded_tokens int32 scalar or None); returns the topk kernel's variant."""
     mapping, replicas, load, record, unpadded = eplb
-    assert mapping.dtype == torch.int64 and mapping.ndim == 2 and mapping.shape[0] == E and mapping.stride(1) == 1
+    assert (mapping.dtype == torch.int64 and mapping.ndim == 2 and mapping.shape[0] == E and mapping.shape[1] >= 1
+            and mapping.stride(1) == 1)
     assert replicas.dtype == torch.int64 and replicas.shape == (E,) and replicas.is_contiguous()
     assert load.dtype == torch.int32 and load.ndim == 1 and load.is_contiguous()
     assert record.dtype == torch.bool and record.numel() == 1
     assert unpadded is None or (unpadded.dtype == torch.int32 and unpadded.numel() == 1)
+    assert all(t.device == device for t in (mapping, replicas, load, record))
+    assert unpadded is None or unpadded.device == device
     return 1 if unpadded is None else 2
 
 
@@ -107,7 +110,7 @@ def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None,
     assert partials.shape == (ksp, m, E) and partials.dtype == torch.float32 and partials.is_contiguous()
     if is_padding is not None:
         assert is_padding.dtype == torch.bool and is_padding.shape == (m,) and is_padding.is_contiguous()
-    variant = 0 if eplb is None else _check_eplb(eplb)
+    variant = 0 if eplb is None else _check_eplb(eplb, dev)
     if variant:
         mapping, replicas, load, record, unpadded = eplb
         ep_args = (mapping.data_ptr(), replicas.data_ptr(), load.data_ptr(), record.data_ptr(),
@@ -133,7 +136,7 @@ def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None,
 
 
 def _mode(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None, weight_shuffled=False, eplb=None, **kw):
-    return (is_padding is not None, weight_shuffled, 0 if eplb is None else _check_eplb(eplb))
+    return (is_padding is not None, weight_shuffled, 0 if eplb is None else _check_eplb(eplb, x.device))
 
 
 def _sizes(mode):

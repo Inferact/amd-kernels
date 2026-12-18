@@ -197,12 +197,13 @@ def _eplb_place(out_id, keep, t, arg_map, arg_rc, arg_rec, arg_unpad, i32_stride
     mr = buffer_ops.create_buffer_resource_from_addr(arg_map, num_records_bytes=fx.Int64(E) * fx.Int64(i32_stride) * 8)
     # int64 tables: the low word holds the value (little endian, |value| < 2^31)
     rc = fx.Int32(buffer_ops.buffer_load(rcr, sid * 2, vec_width=1, dtype=fx.Int32))
-    rc = (valid & (rc > 0)).select(rc, fx.Int32(1))
+    valid = valid & (rc > 0)
+    rc = valid.select(rc, fx.Int32(1))
     slot = fx.Int32(((fx.Int64(t) * fx.Int64(KNUTH)) & fx.Int64(0xFFFFFFFF)) % fx.Int64(rc))
     phys = fx.Int32(buffer_ops.buffer_load(mr, (sid * i32_stride + slot) * 2, vec_width=1, dtype=fx.Int32))
     phys = valid.select(phys, fx.Int32(-1))
-    rr = buffer_ops.create_buffer_resource_from_addr(arg_rec, num_records_bytes=4)
-    count = ((fx.Int32(buffer_ops.buffer_load(rr, 0, vec_width=1, dtype=fx.Int32)) & 0xFF) != 0) & (phys >= 0) & (
+    rr = buffer_ops.create_buffer_resource_from_addr(arg_rec, num_records_bytes=1)
+    count = (fx.Int32(buffer_ops.buffer_load(rr, 0, vec_width=1, dtype=fx.Int8)) != 0) & (phys >= 0) & (
         phys < i32_nphys)
     if eplb == 2:
         ur = buffer_ops.create_buffer_resource_from_addr(arg_unpad, num_records_bytes=4)
