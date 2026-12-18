@@ -89,7 +89,7 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`gemm/bf16_n129280_k5120`](gemm/bf16_n129280_k5120/README.md): the full-vocabulary lm_head, N 129280 x K 5120,
   bf16.
 - [`gemm/bf16_n32768_k8192`](gemm/bf16_n32768_k8192/README.md): the TP8 lm_head vocabulary shard, N 32768 x K 8192,
-  bf16.
+  bf16 or fp32 out.
 - [`gemm/bf16_skinny_common`](gemm/bf16_skinny_common/README.md): the dense bf16 linears of a 1-192 row decode step
   (attention in/out projections, shared experts, latent down, lm_head, drafter context projection) on a load-time
   packed weight, one tuned tile table.

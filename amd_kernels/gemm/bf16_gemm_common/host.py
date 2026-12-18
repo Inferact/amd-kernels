@@ -62,9 +62,13 @@ def _call(x, weight, out) -> str | None:
         return f"{_OP}: x {tuple(x.shape)} {x.dtype} (contiguous bf16 [M, {k}])"
     if x.device != weight.device:
         return f"{_OP}: x on {x.device}, weight on {weight.device}"
-    if out is not None and (tuple(out.shape) != (x.shape[0], n) or out.dtype != torch.bfloat16
-                            or not out.is_contiguous() or out.device != x.device):
-        return f"{_OP}: out {tuple(out.shape)} {out.dtype} (contiguous bf16 [{x.shape[0]}, {n}])"
+    if out is None:
+        return None
+    dtypes = getattr(_package((n, k)), "OUT_DTYPES", (torch.bfloat16,))
+    if out.dtype not in dtypes:
+        return f"{_OP}: {out.dtype} output ({n} x {k} writes {', '.join(map(str, dtypes))})"
+    if tuple(out.shape) != (x.shape[0], n) or not out.is_contiguous() or out.device != x.device:
+        return f"{_OP}: out {tuple(out.shape)} (contiguous [{x.shape[0]}, {n}])"
     return None
 
 
@@ -75,8 +79,8 @@ def bf16_gemm_blocker(x, weight, out=None, *, shuffled: bool = False) -> str | N
 
 
 def bf16_gemm(x, weight, out=None, *, shuffled: bool = False):
-    """out [M, N] bf16 = x [M, K] bf16 @ W^T, fp32 accumulate; ``shuffled``: ``weight`` is in the load-time layout
-    (``bf16_gemm_shuffle_weight``)."""
+    """out [M, N] = x [M, K] bf16 @ W^T, fp32 accumulate, bf16 (or fp32 into an fp32 ``out`` where the package's
+    ``OUT_DTYPES`` has it); ``shuffled``: ``weight`` is in the load-time layout (``bf16_gemm_shuffle_weight``)."""
     key = tuple(weight.shape) if weight.dim() == 2 else None
     check(_ROUTES.blocker(key))
     return _gemm(key)(x, weight, out, shuffled=shuffled)
@@ -91,9 +95,13 @@ def bf16_gemm_shuffle_weight_(weight):
     return _package(tuple(weight.shape)).shuffle_weight_(weight)
 
 
-def warmup_bf16_gemm(device, n: int, k: int, shuffled: bool) -> None:
-    """Compile every row-count variant of this layout (before graph capture)."""
-    getattr(_package((n, k)), f"warmup_bf16_gemm_n{n}_k{k}")(device, shuffled)
+def warmup_bf16_gemm(device, n: int, k: int, shuffled: bool, out_dtype: torch.dtype = torch.bfloat16) -> None:
+    """Compile every row-count variant of this layout and output dtype (before graph capture)."""
+    warm = getattr(_package((n, k)), f"warmup_bf16_gemm_n{n}_k{k}")
+    if out_dtype == torch.bfloat16:
+        warm(device, shuffled)
+    else:
+        warm(device, shuffled, out_dtype)
 
 
 class Bf16Gemm(Prepared):

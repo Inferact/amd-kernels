@@ -72,6 +72,12 @@ def test_reasons(gfx950):
     assert "[N, K]" in E.bf16_gemm_blocker(t(7, 6144), t(6144))
 
 
+def test_fp32_output(gfx950):
+    for n, k in KEYS:
+        why = E.bf16_gemm_blocker(t(7, k), t(n, k), t(7, n, dtype=torch.float32))
+        assert (why is None) == ((n, k) == (32768, 8192)), (n, k, why)
+
+
 def test_no_device_reason(monkeypatch):
     monkeypatch.setattr(routes, "available", lambda: False)
     assert E.bf16_gemm_blocker(t(7, 6144), t(50016, 6144)).endswith("needs gfx950 with FlyDSL")

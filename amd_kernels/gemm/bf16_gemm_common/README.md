@@ -6,6 +6,7 @@
 time shuffled layout, keyed by the weight's (N, K): 50016 x 6144, 100032 x 6144, 129280 x 5120. And one GEMM that
 writes its first columns in fp32 and the rest in bf16, keyed by (K, bf16 columns): (5120, 32). `bf16_gemm_blocker`
 also declines the rows of 129280 x 5120 where vLLM's lm_head GEMM was faster (it wins at 113-128 and 496-512 rows).
+`bf16_gemm` writes bf16, or fp32 into an fp32 `out` where the package lists it in `OUT_DTYPES` (32768 x 8192).
 Numerics are the packages' `reference.py`.
 
 ## Entry points

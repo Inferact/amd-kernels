@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""bf16 [M, 8192] x bf16 [32768, 8192]^T -> bf16 [M, 32768], fp32 accumulate (the TP8 lm_head vocabulary shard).
+"""bf16 [M, 8192] x bf16 [32768, 8192]^T -> bf16 or fp32 [M, 32768], fp32 accumulate (the TP8 lm_head vocabulary
+shard).
 
 Tiles: the 2048 16-row vocabulary groups go to ``tiles`` workgroups of 2048 / tiles groups (256 tiles: 8 groups, one
 CU round; 512 tiles: 4 groups, two workgroups per CU); weight wave w (of 4) takes the groups w, w + 4, ... of its tile.
@@ -20,7 +21,8 @@ streams through.
 Weight layout ``shuf`` (load time, bit-exact permutation): [2048 groups, 128 K blocks, 16 rows, 64 K], so every DMA
 reads 1 KB in one piece; ``row`` is the checkpoint's row-major shard.
 
-Every output element is one wave's fp32 sum in K order (no split-K, no atomics), rounded once to bf16.
+Every output element is one wave's fp32 sum in K order (no split-K, no atomics), stored as is (``f32``) or rounded
+once to bf16.
 """
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -60,11 +62,11 @@ def ring_depth(tiles: int, mt: int, msplit: int) -> int:
 
 
 def compile_bf16_gemm_n32768_k8192(mt: int, shuf: int, msplit: int = 1, tiles: int = 256, ring: int = 0,
-                                   nsplit: int = 4, il: int = 0):
+                                   nsplit: int = 4, il: int = 0, f32: int = 0):
     NG = G16 // tiles  # groups per tile
     assert NG % nsplit == 0
     NRW = NG // nsplit  # groups per wave
-    MT, SHUF, MS, NS = mt, shuf, msplit, nsplit
+    MT, SHUF, MS, NS, F32 = mt, shuf, msplit, nsplit, f32
     NWT = NS * MS
     MTT = MT * MS
     R = ring or ring_depth(tiles, MT, MS)
@@ -84,7 +86,7 @@ def compile_bf16_gemm_n32768_k8192(mt: int, shuf: int, msplit: int = 1, tiles: i
         buf: fx.Array[fx.Uint8, LDS, 16]
 
     name = (f"bf16_gemm_n32768_k8192_t{tiles}_n{NS}_m{MS}_tm{TM}_r{R}" + ("_shuf" if SHUF else "_row")
-            + (f"_il{il}" if il else ""))
+            + (f"_il{il}" if il else "") + ("_f32" if F32 else ""))
 
     @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
     def kernel(arg_x: fx.Int64, arg_w: fx.Int64, arg_y: fx.Int64, i32_m: fx.Int32, i32_mtiles: fx.Int32,
@@ -237,8 +239,11 @@ def compile_bf16_gemm_n32768_k8192(mt: int, shuf: int, msplit: int = 1, tiles: i
             n = n0 + rn * 16 + g * 4
             for m in range_constexpr(MT):
                 r = m0 + (mhalf * MT + m) * 16 + l16
-                pk = acc[i][m].to(fx.BFloat16).bitcast(fx.Int32)
-                buffer_ops.buffer_store(pk, yr, r * i32_ldy + n // 2, mask=r < i32_m)
+                if const_expr(F32):
+                    buffer_ops.buffer_store(acc[i][m], yr, r * i32_ldy + n, mask=r < i32_m)
+                else:
+                    pk = acc[i][m].to(fx.BFloat16).bitcast(fx.Int32)
+                    buffer_ops.buffer_store(pk, yr, r * i32_ldy + n // 2, mask=r < i32_m)
 
     @flyc.jit
     def launch_bf16_gemm_n32768_k8192(arg_x: fx.Int64, arg_w: fx.Int64, arg_y: fx.Int64, i32_m: fx.Int32,
