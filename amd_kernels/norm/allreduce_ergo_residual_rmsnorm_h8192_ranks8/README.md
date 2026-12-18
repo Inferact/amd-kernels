@@ -35,10 +35,10 @@ a partial, as vLLM picks), then vLLM's Triton `ergo_residual_norm`.
 
 | M | 1 | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 | 512 | 2048 | 8192 | 16384 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| with the shared expert: stock | 13.1 | 17.9 | 18.7 | 20.7 | 27.2 | 31.3 | 38.0 | 43.8 | 57.6 | 71.8 | 105.7 | 413 | 1621 | 3051 |
-| with the shared expert: fused | 11.7 | 12.6 | 13.1 | 14.2 | 18.4 | 20.7 | 28.0 | 34.5 | 47.4 | 56.6 | 99.8 | 327 | 1103 | 2161 |
+| with the shared expert: stock | 13.1 | 17.9 | 18.7 | 20.7 | 27.2 | 31.3 | 38.0 | 43.8 | 57.6 | 71.8 | 105.4 | 413 | 1621 | 3051 |
+| with the shared expert: fused | 11.7 | 12.6 | 13.1 | 14.2 | 18.4 | 20.7 | 28.0 | 34.5 | 47.4 | 56.6 | 88.4 | 327 | 1103 | 2161 |
 | branch only: stock | 7.8 | 10.2 | 10.8 | 11.8 | 15.3 | 17.7 | 21.5 | 24.3 | 31.5 | 40.3 | 59.2 | 233 | 871 | 1633 |
-| branch only: fused | 8.2 | 8.8 | 9.2 | 10.5 | 13.4 | 15.5 | 19.6 | 23.3 | 32.0 | 39.2 | 68.1 | 222 | 742 | 1465 |
+| branch only: fused | 8.2 | 8.8 | 9.2 | 10.5 | 13.4 | 15.5 | 19.6 | 23.3 | 32.0 | 39.2 | 61.9 | 222 | 742 | 1465 |
 
 With the shared expert the fused call wins at every measured row count (1.27-1.52x from 7 to 288 rows, 1.41x at 16K).
 At 24576 / 32768 rows (vLLM's TP8 group, CUDA graphs over 4 input sets) the shared-expert call takes 4464 / 5959 us
