@@ -2,10 +2,9 @@
 
 ## What it does
 
-The routed experts of a 256-expert top-8 MoE with gate-only ReLU² experts, each expert's output RMS-normalized with
-its own scale before the weighted top-k sum (Amazon Ergo); hidden 8192, intermediate 4096, FlyDSL only. Two splits:
-- an expert-parallel rank: 32 local experts (the weights' first dimension, up to 64); GEMM1, GEMM2 and the
-  normalizing combine;
+The routed experts of a 256-expert top-8 MoE with gate-only ReLU² experts, each expert's output RMS-normalized with its
+own scale before the weighted top-k sum (Amazon Ergo); hidden 8192, intermediate 4096, FlyDSL only. Two splits:
+- an expert-parallel rank: 32 local experts (the weights' first dimension, up to 64); GEMM1, GEMM2 and the combine;
 - a tensor-parallel rank, every one of the 256 experts sliced: GEMM1 over its 512 / 1024 intermediate columns, and
   GEMM2 over its 1024 / 2048 hidden rows from the whole gathered intermediate, unnormalized.
 
@@ -24,9 +23,8 @@ Contract: `reference.py`. EP: local `topk_ids` (outside [0, E) contributes zero)
   RMSNorm reduction order. `kernel.compile_experts` / `host.DISPATCH`: GEMM1, GEMM2 and the combine in one launch after
   the sort; one call at a time per device. `prefill` / `host.PREFILL_CONFIG`: the many-workgroup sort, both GEMMs into
   sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
-- `relu2_gemm1_mxfp8` / `host.TP_GEMM1_CONFIG`: a TP rank's GEMM1, route-major MXFP8 rows.
-- `relu2_gemm2_mxfp8` / `host.TP_GEMM2_CONFIG`: a TP rank's GEMM2 from route-major rows or an all-gather's `[tp,
-  routes, 4096 / tp]` K blocks (`kernel._gemm2_tile`'s `gather`).
+- `relu2_gemm1_mxfp8` / `relu2_gemm2_mxfp8` (`host.TP_GEMM*_CONFIG`): a TP rank's GEMM1 into route-major MXFP8 rows;
+  its GEMM2 from those rows or an all-gather's `[tp, routes, 4096 / tp]` K blocks (`kernel._gemm2_tile`'s `gather`).
 
 ## Performance
 
@@ -45,11 +43,10 @@ One MI355X, one TP8 + EP8 rank (32 of 256 experts local), bf16 tokens, graph rep
 | TP GEMM1, uniform, 512 / 1024 cols | - | 111 / 195 | 142 / 229 | 192 / 332 | 289 / 537 | 511 / 976 | - |
 | TP GEMM2, uniform, 1024 / 2048 cols | - | 111 / 199 | 130 / 240 | 187 / 338 | 300 / 564 | 536 / 1033 | - |
 
-Limits: up to T 448 the HBM weight stream; T 72 uniform reads 29.4 experts (1.05 GB) at 5.95 TB/s, 86% of the
-6.9 TB/s pure-read ceiling. From T 8192 the prefill GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57%, held by the vector
-memory path (weights straight to VGPRs plus the activation DMA). The TP GEMM2 reaches 1.8-2.1 PFLOP/s from T 8192,
-within 1.5% on an all-gather's uncached K blocks of its time on rows; its XCD-contiguous tile order is worth 1.6x at
-1024 columns and T 8192.
+Limits: up to T 448 the HBM weight stream (T 72 uniform: 29.4 experts, 1.05 GB, at 86% of the 6.9 TB/s read ceiling).
+From T 8192 the prefill GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57%, held by the vector memory path (weights straight to
+VGPRs plus the activation DMA); the TP GEMM2 at 1.8-2.1 PFLOP/s, within 1.5% on an all-gather's uncached K blocks; its
+XCD-contiguous tile order is worth 1.6x at 1024 columns, T 8192.
 
 ## Tests
 
