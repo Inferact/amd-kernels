@@ -5,15 +5,15 @@ whole experts (cosine >= 0.99999 over the output, each row >= 0.9999), plus the 
 and are bit for bit the same on every rank; two runs, consecutive calls over two weight sets and row counts, and a CUDA
 graph replay with new inputs are bitwise identical to the eager run; thousands of consecutive calls over alternating
 inputs and weights, with one rank delayed now and then and no collective between calls, each equal their first run; with
-the call epoch moved over 2^31 calls ahead of every waited word, then to just below the 32-bit sign wrap, calls over new
-inputs with one rank late equal the reference without an error; a rank-divergent routing (different blocks, or the same
-blocks with routes in other slots) returns and sets the error, which every rank reports after its next call (also
-through ``poll_errors``), and the call after clearing it passes; an error set on one rank between calls is recorded as
-the group's on every rank at the same call, and ``poll_errors`` reads it at the same poll on every rank, with no call
-waiting; while one rank skips a call, every other rank's call returns within one deadline (2 s here) and its next call
-at once, and after the skipped rank catches up and the host clears the error a clean call passes. The family entry
-builds and warms up the object without an error and refuses what it has no kernel for. Skipped with fewer GPUs than the
-world."""
+the call epoch moved over 2^31 calls ahead of every waited word, then across the 32-bit signed and unsigned wraps
+(skipping 0), calls over new inputs with one rank late equal the reference without an error; a rank-divergent routing
+(different blocks, or the same blocks with routes in other slots) returns and sets the error, which every rank reports
+after its next call (also through ``poll_errors``), and the call after clearing it passes; an error set on one rank
+between calls is recorded as the group's on every rank at the same call, and ``poll_errors`` reads it at the same poll
+on every rank, with no call waiting; while one rank skips a call, every other rank's call returns within one deadline
+(2 s here) and its next call at once, and after the skipped rank catches up and the host clears the error a clean call
+passes. The family entry builds and warms up the object without an error and refuses what it has no kernel for. Skipped
+with fewer GPUs than the world."""
 
 import time
 
@@ -164,9 +164,10 @@ def worker(rank, errors, cases, graph_rows, calls):
     if bad.item() or tp.errors():
         errors.append(f"rank {rank}: {bad.item()} of {calls} consecutive calls differ, errors {tp.errors()}")
     # the call epoch (the same on every rank) moved 2^31 + 5 calls ahead: every waited word is then over 2^31 calls
-    # stale (a signed-difference wait would pass it); then to 3 calls below the 32-bit sign wrap, crossing it. Rank 0
-    # is late to every call, which runs over new inputs, row counts and weights
-    for jump in (lambda ep: ep + 2**31 + 5, lambda ep: 2**31 - 3):
+    # stale (a signed-difference wait would pass it); then to 3 calls below the 32-bit sign wrap, crossing it; then to
+    # -3 (0xFFFFFFFD), crossing the unsigned 32-bit wrap (-1 -> 1, skipping 0). Rank 0 is late to every call, which
+    # runs over new inputs, row counts and weights
+    for jump in (lambda ep: ep + 2**31 + 5, lambda ep: 2**31 - 3, lambda ep: -3):
         torch.cuda.synchronize()
         dist.barrier()
         tp.loc[LOC_EP] = (jump(int(tp.loc[LOC_EP].item())) + 2**31) % 2**32 - 2**31
@@ -177,9 +178,10 @@ def worker(rank, errors, cases, graph_rows, calls):
                 torch.cuda._sleep(2_000_000)
             out = tp(codes, scales, *slices[layer], tw, ids, ns, EPS)
             torch.cuda.synchronize()
+            ep_now = int(tp.loc[LOC_EP].item())
             cos, row = _cos(out, _want(codes, scales, fulls[layer], tw, ids, ns, None, None))
-            if not (cos >= 0.99999 and row >= 0.9999) or tp.errors():
-                errors.append(f"rank {rank}: epoch {int(tp.loc[LOC_EP].item())} after a jump, {n} rows: cosine "
+            if not (cos >= 0.99999 and row >= 0.9999) or tp.errors() or ep_now == 0:
+                errors.append(f"rank {rank}: epoch {ep_now} after a jump, {n} rows: cosine "
                               f"{cos:.7f}, worst row {row:.6f}, errors {tp.errors()}")
     # rank-divergent routing on the last rank: (a) a route moved to an unused expert (other blocks), (b) two routes
     # of a token swapped between slots (the same blocks). Every rank returns; the error is set somewhere (a), and on
@@ -219,22 +221,27 @@ def worker(rank, errors, cases, graph_rows, calls):
         cos, row = _cos(out, _want(codes, scales, fulls[0], tw, ids, ns, None, None))
         if not (cos >= 0.99999 and row >= 0.9999) or tp.errors():
             errors.append(f"rank {rank}: after ({kind}) cosine {cos:.7f}, worst row {row:.6f}, errors {tp.errors()}")
-    # an error set on the last rank between calls: no rank records the group's error at the call that raises it, every
-    # rank at the next one; poll_errors one poll back reads it a poll later on every rank; no call waits on a peer
+    # an error set on the last rank between calls (also across the unsigned 32-bit epoch wrap -1 -> 1): no rank records
+    # the group's error at the call that raises it, every rank at the next one; poll_errors one poll back reads it a
+    # poll later on every rank; no call waits on a peer
     ids, tw = _routes(21, 8, dev)
-    if rank == world - 1:
-        tp.loc[LOC_ERR] = 1
-    group, polled, slowest = [], [], 0.0
-    for _ in range(3):
-        t0 = time.monotonic()
-        tp(codes, scales, *slices[0], tw, ids, ns, EPS)
-        torch.cuda.synchronize()
-        slowest = max(slowest, time.monotonic() - t0)
-        group.append(bool(tp.errors() & PEER_ERROR))
-        polled.append(bool(tp.poll_errors(lag=1) & PEER_ERROR))
-    if group != [False, True, True] or polled != [False, False, True] or slowest > 0.5:
-        errors.append(f"rank {rank}: error set between calls: group {group}, polled {polled}, slowest {slowest:.3f} s")
-    tp.clear_errors()
+    for seed_ep in (None, -2, -1):
+        if seed_ep is not None:
+            tp.loc[LOC_EP] = seed_ep
+        if rank == world - 1:
+            tp.loc[LOC_ERR] = 1
+        group, polled, slowest = [], [], 0.0
+        for _ in range(3):
+            t0 = time.monotonic()
+            tp(codes, scales, *slices[0], tw, ids, ns, EPS)
+            torch.cuda.synchronize()
+            slowest = max(slowest, time.monotonic() - t0)
+            group.append(bool(tp.errors() & PEER_ERROR))
+            polled.append(bool(tp.poll_errors(lag=1) & PEER_ERROR))
+        if group != [False, True, True] or polled != [False, False, True] or slowest > 0.5:
+            errors.append(f"rank {rank}: error set between calls (ep {seed_ep}): group {group}, polled {polled}, "
+                          f"slowest {slowest:.3f} s")
+        tp.clear_errors()
     # the last rank skips two calls: every other rank's first call returns within one deadline (+1 s) with the error
     # set, its second at once; the last rank then runs both (the peers' words are ahead). Every rank records the
     # group's error at its second call, the timed-out ranks and the late one alike. The host clears the error and a
@@ -284,9 +291,12 @@ def worker_entry(rank, errors):
                shared_scale=torch.rand(H, device=dev, generator=g) + 0.5)
     if tp.errors() or tp.poll_errors():
         errors.append(f"rank {rank}: errors after warm_up {tp.errors()}")
-    for bad in (dict(world=2), dict(rows=65), dict(rows=0)):
+    if relu2_norm_tensor_parallel_blocker(rank, world, dist.group.WORLD, dev, deadline_s=2.0, **kw) is not None:
+        errors.append(f"rank {rank}: blocker refused valid deadline_s")
+    for bad in (dict(world=2), dict(rows=65), dict(rows=0), dict(deadline_s=0)):
         w = bad.get("world", world)
-        if relu2_norm_tensor_parallel_blocker(rank, w, dist.group.WORLD, dev, rows=bad.get("rows"), **kw) is None:
+        if relu2_norm_tensor_parallel_blocker(rank, w, dist.group.WORLD, dev, rows=bad.get("rows"),
+                                              deadline_s=bad.get("deadline_s"), **kw) is None:
             errors.append(f"rank {rank}: blocker accepted {bad}")
 
 
