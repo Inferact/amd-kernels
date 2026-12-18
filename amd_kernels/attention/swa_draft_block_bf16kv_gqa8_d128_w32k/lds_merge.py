@@ -233,9 +233,23 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         inv_c = arith.divf(_f32(1.0), c_scale)
         neg_inf = fx.Float32(float("-inf"))
 
-        s_lane, fc_lane, nch_lane, u_lane, w_lane, st_lane = _balance(arg_seq, i32_reqs, lane, QL, W, i32_g)
-        # requests (padding ones included, w = 0) that end at or before this workgroup
-        req = fx.Int32(fx.rocdl.readfirstlane(T.i32, _popcount_ballot((lane < i32_reqs) & (st_lane + w_lane <= wg))))
+        s_lane = fc_lane = nch_lane = u_lane = w_lane = st_lane = req = fx.Int32(0)
+        if i32_reqs == 1:
+            # one request: _balance in closed form, min(G, units) workgroups from workgroup 0
+            s_lane = fx.Int32(_global_i32_ptr(arg_seq)[0])
+            w0_tok = s_lane - (QL + W - 1)
+            fc_lane = (w0_tok > 0).select(w0_tok, fx.Int32(0)) // CH
+            nch_lane = (s_lane >= QL).select((s_lane + (CH - 1)) // CH - fc_lane, fx.Int32(0))
+            u_lane = (nch_lane + NS - 1) // NS
+            w_lane = (u_lane < i32_g).select(u_lane, i32_g)
+            st_lane = fx.Int32(0)
+            req = (w_lane <= wg).select(fx.Int32(1), fx.Int32(0))
+        else:
+            s_lane, fc_lane, nch_lane, u_lane, w_lane, st_lane = _balance(arg_seq, i32_reqs, lane, QL, W, i32_g)
+            # requests (padding ones included, w = 0) that end at or before this workgroup
+            req = fx.Int32(
+                fx.rocdl.readfirstlane(T.i32, _popcount_ballot((lane < i32_reqs) & (st_lane + w_lane <= wg)))
+            )
 
         qr = buffer_ops.create_buffer_resource_from_addr(
             arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * (HG * D * 2)
