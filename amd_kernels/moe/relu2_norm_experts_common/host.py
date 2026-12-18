@@ -92,9 +92,27 @@ def relu2_norm_experts_blocker(x, x_scales, w, topk_weights, topk_ids, norm_scal
                      and x_scales.dtype in scale_dtypes and x_scales.is_contiguous())
             else f"{_OP}: x_scales must be contiguous e8m0 [rows, {key[0] // 32}]",
         )
+    ring_tables = kwargs.get("ring_tables")
+    if ring_tables is None:
+        ring_reason = None
+    else:
+        ring_layer = kwargs.get("ring_layer", 0)
+        ring_reason = first(
+            None if w.n_experts >= host.RING_BLOCK
+            else f"{_OP}: ring_tables requires >= {host.RING_BLOCK} local experts",
+            None if (isinstance(ring_tables, torch.Tensor) and ring_tables.dtype == torch.int32
+                     and ring_tables.is_contiguous() and ring_tables.numel() >= host.T_WORDS)
+            else f"{_OP}: ring_tables must be contiguous int32 with >= {host.T_WORDS} elements",
+            None if 0 <= ring_layer < host.RING_LAYERS
+            else f"{_OP}: ring_layer {ring_layer} outside 0..{host.RING_LAYERS - 1}",
+            None if 0 <= expert_offset < host.RING_E and expert_offset % host.RING_BLOCK == 0
+            else f"{_OP}: ring expert_offset {expert_offset} must be a multiple of {host.RING_BLOCK} "
+            f"in 0..{host.RING_E - 1}",
+        )
     return first(
         _static(*key, w.n_experts, n),
         x_reason,
+        ring_reason,
         None if not (kwargs.get("return_slots", False) and n > host.MAX_TOKENS)
         else f"{_OP}: return_slots requires rows <= {host.MAX_TOKENS}",
         None if not (kwargs.get("return_slots", False) and w.w2_rows) else f"{_OP}: return_slots reads w2 shuffled",

@@ -11,9 +11,9 @@ from amd_kernels.common.tensor_shim import _run_compiled
 from amd_kernels.warm_up import entry
 
 from . import prefill
-from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, RING_BLOCK, SSQ_COLS, TOPK, W2R_SLICE,
-                     W2R_SWAP_BIT, compile_combine, compile_experts, compile_gemm1, compile_gemm2, compile_sort,
-                     max_blocks)
+from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, RING_BLOCK, RING_E, RING_LAYERS, SSQ_COLS,
+                     T_WORDS, TOPK, W2R_SLICE, W2R_SWAP_BIT, compile_combine, compile_experts, compile_gemm1,
+                     compile_gemm2, compile_sort, max_blocks)
 
 MAX_TOKENS = 1024
 # Larger batches use the prefill reduction tree (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py).
@@ -41,7 +41,10 @@ WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH}
 
 # w2 in the row layout (``ExpertWeights.w2_rows``): up to 256 tokens, 256-column GEMM2 tiles (whole 128-byte lines of
 # the slice rows) with the weights through a W2R_STAGES-stage LDS ring and the row skip; above, DISPATCH's tiles
-DISPATCH_W2R = ((256, (16, 4, 3, 2, 0, 256, 4, 0, 1, 4, 1)),) + DISPATCH[1:]
+DISPATCH_W2R = (
+    (161, (16, 4, 3, 2, 0, 256, 4, 0, 1, 4, 1)),
+    (256, (16, 4, 3, 4, 0, 256, 4, 0, 1, 4, 1)),
+) + DISPATCH[2:]
 W2R_STAGES = 4  # faster than 3 at 7-112 tokens: benchmark_experts.py --w2-rows --dead 0.75 --stages 3,4
 
 
@@ -187,6 +190,14 @@ def _activation(x, x_scales):
     return x.view(torch.uint8), x_scales.view(torch.uint8), False
 
 
+def _check_ring(ring_tables, ring_layer, expert_offset, ne):
+    assert RING_BLOCK <= ne <= NE_MAX
+    assert (isinstance(ring_tables, torch.Tensor) and ring_tables.dtype == torch.int32
+            and ring_tables.is_contiguous() and ring_tables.numel() >= T_WORDS)
+    assert 0 <= ring_layer < RING_LAYERS
+    assert 0 <= expert_offset < RING_E and expert_offset % RING_BLOCK == 0
+
+
 def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, expert_offset=0, ring_tables=None,
              ring_layer=0, slots=None):
     """Rows sorted by expert in blocks of ``block_m``: (ids, weights, block experts, [padded row count]); local expert
@@ -203,7 +214,10 @@ def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, ex
     quant = x is not None
     flat = topk_ids.contiguous().int().view(-1)
     ring = ring_tables is not None
-    assert not ring or (slots is not None and slots.shape == topk_ids.shape and slots.dtype == torch.int32)
+    if ring:
+        _check_ring(ring_tables, ring_layer, expert_offset, ne)
+        assert (slots is not None and slots.shape == topk_ids.shape and slots.dtype == torch.int32
+                and slots.is_contiguous())
     _run_compiled(compile_sort(block_m=block_m, max_tokens=tier, quant=quant, ne=ne, ring=ring), flat,
                   topk_weights.contiguous().float().view(-1), ids, wts, eids, nv, x.view(-1) if quant else flat,
                   xq.view(-1) if quant else flat, xs.view(-1) if quant else flat,
@@ -281,7 +295,12 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
     assert n <= MAX_TOKENS or not return_slots
-    ring_sorted = ring_tables is not None and n <= PREFILL_ABOVE and _use_sorted_decode(n, ne, x.device, ring=True)
+    if ring_tables is not None:
+        _check_ring(ring_tables, ring_layer, expert_offset, ne)
+        if n > PREFILL_ABOVE:
+            w, norm_scale = w.first(RING_BLOCK), norm_scale[:RING_BLOCK]
+            ne, ring_tables = RING_BLOCK, None
+    ring_sorted = ring_tables is not None and _use_sorted_decode(n, ne, x.device, ring=True)
     if not return_slots and ring_sorted:
         # the sort launch places the routes on the ring (every pair's local slot), the sorted GEMMs run every slot
         xq, xs, quant = _activation(x, x_scales)
@@ -293,8 +312,6 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
         return _experts_prefill(xq, xs, w, topk_weights, slots, norm_scale, eps, out, 0)
     if not return_slots and (n > PREFILL_ABOVE or _use_sorted_decode(n, ne, x.device)):
-        if ring_tables is not None:
-            w, norm_scale = w.first(RING_BLOCK), norm_scale[:RING_BLOCK]
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
@@ -315,7 +332,7 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
                            nwv=nwv)
     rows = ids.numel()
     dev = x.device
-    skip = w.w2_rows and n <= DISPATCH_W2R[0][0]
+    skip = w.w2_rows and kw > 1
     # with skip, GEMM1's live-column masks (one dword per block and 32-row K block) follow the rows' codes
     q = torch.empty(rows * I + (rows // bm) * (I // 32) * 4 * skip, dtype=torch.uint8, device=dev)
     s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=dev)

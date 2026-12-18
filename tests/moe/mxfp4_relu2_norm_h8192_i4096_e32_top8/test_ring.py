@@ -133,3 +133,60 @@ def test_experts_on_the_ring_sum_like_expert_parallelism(ring_weights, n):
         ring += out.float()
     cos = torch.nn.functional.cosine_similarity(ring.double().flatten(), ep.double().flatten(), dim=0).item()
     assert cos >= 0.99999
+
+
+def _rank_ring_setup(raw, ns, slots, rank, hot):
+    prev = (rank - 1) % RANKS
+    copy = [i for i in range(BLOCK) if slots[prev][i] >= 0]
+    order = [0] * (hot + 1)
+    for i in copy:
+        order[slots[prev][i]] = i
+    rows = torch.cat([torch.arange(BLOCK), torch.tensor(order)])
+    sliced = tuple(r[rows.cuda()] for r in raw)
+    own = ns[rank * BLOCK:(rank + 1) * BLOCK]
+    ns_ring = torch.cat([own, ns[prev * BLOCK + torch.tensor(order, device="cuda")]]).contiguous()
+    return sliced, ns_ring
+
+
+@pytest.mark.parametrize("n", [28, 200, 300, 1024])
+@torch.inference_mode()
+def test_ring_with_w2_rows_equals_shuffled(ring_weights, n):
+    """Ring placement with ``w2_rows=True`` matches shuffled bit for bit across all dispatch tiers."""
+    raw, ns = ring_weights
+    hot, rank = 8, 3
+    masks, slots = placement(hot, seed=n + 100)
+    xc, xs = make_activation(n, seed=n + 100)
+    ids, wt = routes(n, "skew", seed=n + 100)
+    sliced, ns_ring = _rank_ring_setup(raw, ns, slots, rank, hot)
+    w_shuf = ExpertWeights.from_row_major(*sliced, w2_rows=False)
+    w_rows = ExpertWeights.from_row_major(*sliced, w2_rows=True)
+    t_shuf = tables(masks, slots, rank, 0, seed=rank)
+    t_rows = tables(masks, slots, rank, 0, seed=rank)
+    a = mxfp4_experts(xc, xs, w_shuf, wt, ids, ns_ring, EPS, expert_offset=BLOCK * rank, ring_tables=t_shuf,
+                      ring_layer=LAYER)
+    b = mxfp4_experts(xc, xs, w_rows, wt, ids, ns_ring, EPS, expert_offset=BLOCK * rank, ring_tables=t_rows,
+                      ring_layer=LAYER)
+    assert torch.equal(a.float(), b.float()), (a.float() - b.float()).abs().max()
+    assert torch.equal(t_shuf[K.T_COUNT:], t_rows[K.T_COUNT:])
+    if n > host.PREFILL_ABOVE:
+        assert not t_rows[K.T_COUNT:].any()
+
+
+@torch.inference_mode()
+def test_ring_return_slots_above_prefill_runs_own_experts_only(ring_weights):
+    """Above ``PREFILL_ABOVE``, ``return_slots=True`` with ``ring_tables`` runs only the rank's own experts and counts
+    nothing."""
+    raw, ns = ring_weights
+    n, hot, rank = 512, 8, 2
+    masks, slots = placement(hot, seed=n)
+    xc, xs = make_activation(n, seed=n)
+    ids, wt = routes(n, "skew", seed=n)
+    sliced, ns_ring = _rank_ring_setup(raw, ns, slots, rank, hot)
+    w = ExpertWeights.from_row_major(*sliced)
+    t = tables(masks, slots, rank, 0, seed=rank)
+    got = mxfp4_experts(xc, xs, w, wt, ids, ns_ring, EPS, return_slots=True, expert_offset=BLOCK * rank,
+                        ring_tables=t, ring_layer=LAYER)
+    want = mxfp4_experts(xc, xs, w.first(BLOCK), wt, ids, ns_ring[:BLOCK], EPS, return_slots=True,
+                         expert_offset=BLOCK * rank)
+    assert torch.equal(got, want)
+    assert not t[K.T_COUNT:].any()

@@ -24,6 +24,15 @@ def _nibble(w, h, i):
     return (b >> 4) if i % 2 else (b & 15)
 
 
+def test_dispatch_w2r_tiers():
+    assert host.config_for(161, w2_rows=True)[3] == 2
+    assert host.config_for(162, w2_rows=True)[3] == 4
+    assert host.config_for(256, w2_rows=True)[3] == 4
+    assert host.config_for(161, w2_rows=True)[5] == 256
+    assert host.config_for(256, w2_rows=True)[5] == 256
+    assert host.config_for(257, w2_rows=True) == host.config_for(257)
+
+
 def test_rows_round_trip_and_placement():
     w = _codes(1, 0)[0]
     r = host._w2v_to_rows(w)

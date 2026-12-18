@@ -55,16 +55,27 @@ PASSES = {
 
 
 @pytest.mark.parametrize("warm_up_pass", PASSES)
-def test_other_thread_launches_during_warm_up(warm_up_pass, monkeypatch):
+def test_other_thread_launches_during_warm_up(warm_up_pass, monkeypatch, tmp_path):
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     workers, wait_at, stand_in, compile_only = PASSES[warm_up_pass]
     monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "1")
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     if compile_only:
         monkeypatch.setenv("COMPILE_ONLY", "1")
     else:
         monkeypatch.delenv("COMPILE_ONLY", raising=False)
     monkeypatch.setattr(store, "_cf", None, raising=False)
+    loaded_cf = []
+    if warm_up_pass == "load":
+        real_load_size = warm_up._load_size
+
+        def check_load_size(*a, **kw):
+            ok = real_load_size(*a, **kw)
+            loaded_cf.append((ok, getattr(store, "_cf", None)))
+            return ok
+
+        monkeypatch.setattr(warm_up, "_load_size", check_load_size)
     inside, go, calls, failed = threading.Event(), threading.Event(), [], []
 
     def inputs(mode, n, buf, slot, v):
@@ -87,6 +98,8 @@ def test_other_thread_launches_during_warm_up(warm_up_pass, monkeypatch):
             torch.cuda.synchronize()
         except Exception as e:  # noqa: BLE001 - reported by the main thread
             failed.append(e)
+        finally:
+            inside.set()
 
     a = threading.Thread(target=first_call)
     try:
@@ -104,6 +117,8 @@ def test_other_thread_launches_during_warm_up(warm_up_pass, monkeypatch):
         warm_up.set_workers(None)
         warm_up.REGISTRY.pop(name, None)
     assert not failed, failed
+    if warm_up_pass == "load":
+        assert len(loaded_cf) == 1 and loaded_cf[0][0] and loaded_cf[0][1] is not None
     if stand_in is None:
         assert not isinstance(reached, (warm_up._Recorder, warm_up._HandleMaker)), reached
     else:
