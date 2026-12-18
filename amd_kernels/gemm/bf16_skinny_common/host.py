@@ -21,7 +21,7 @@ def supports(n: int, k: int) -> bool:
 
 def prefers_stock(n: int, k: int, m: int) -> bool:
     """Whether the stock op was measured as fast as this kernel at ``m`` rows (the next measured row count up; above the
-    last measured row count of ``(n, k)`` the stock op)."""
+    last measured row count of ``(n, k)`` the stock op is preferred)."""
     rows = STOCK_FASTER.get((n, k))
     above = [r for r in rows if r >= m] if rows else []
     return not above or rows[min(above)]

@@ -19,7 +19,7 @@ the last workgroup of a tile, no output atomics). The tile (`wn`, `wk`, `ng`, `s
   `amd_kernels.warm_up` entry: the first call compiles every tile variant of the shape and allocates its split-K
   workspaces); one in-flight call per shape and device unless the caller passes its own `workspace`.
 - `warmup_bf16_linear`: the same warm-up, explicitly. `supports`, `prefers_stock`: shape known / the stock op measured
-  as fast as the kernel at that row count (`STOCK_FASTER`: small K at M >= 65-128, qkv_a, lm_head at M 65-128).
+  as fast as the kernel at that row count (`STOCK_FASTER`: small K at M >= 65-128, qkv_a, lm_head at M 65-128; Ergo's wo up to 768 rows).
 - Assumption: workgroup b runs on XCD b % 8 (the split-K tiles are exchanged through one XCD's L2; checked by
   `tests/.../test_xcd_placement.py`). `kernel.py` documents the tile; `host.py` maps M to a tier.
 

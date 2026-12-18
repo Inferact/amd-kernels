@@ -40,7 +40,7 @@ STOCK_FASTER = {
     (8448, 7168): {12: False, 24: False, 40: False, 64: False, 80: False, 96: False, 128: False, 160: False, 192: False},
     (7168, 4224): {12: False, 24: False, 40: False, 64: False, 80: False, 96: False, 128: False, 160: True, 192: True},
     (2880, 7168): {12: False, 24: False, 40: False, 64: False, 80: False, 96: False, 128: False, 160: False, 192: False},
-    (8192, 1024): {7: True, 14: False, 21: False, 28: False, 42: False, 56: False, 72: True, 96: True, 112: False, 144: False, 160: True, 192: True, 224: False, 256: False, 288: False,
+    (8192, 1024): {7: False, 14: False, 21: False, 28: False, 42: False, 56: False, 72: True, 96: True, 112: False, 144: False, 160: True, 192: True, 224: False, 256: False, 288: False,
                    336: False, 384: False, 448: False, 512: False, 640: False, 768: False},
     (7168, 35840): {12: False, 24: False, 40: False, 64: False, 80: False, 96: False, 128: False, 160: False, 192: False},
 }

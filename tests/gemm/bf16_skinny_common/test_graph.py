@@ -9,7 +9,7 @@ from amd_kernels.gemm.bf16_skinny_common import SHAPES, bf16_linear, pack_weight
 from amd_kernels.gemm.bf16_skinny_common.reference import bf16_linear_reference
 
 SERVED = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 64, 65, 80, 96, 128, 160, 192, 193, 224]
-WO_SERVED = SERVED + [288, 336, 448, 768]  # Ergo's wo: tiers above 192 rows
+WO_SERVED = SERVED + [288, 336, 448, 512, 640, 768]  # Ergo's wo: tiers above 192 rows
 
 
 @pytest.mark.parametrize("shape", [SHAPES[0], (8192, 1024)], ids=lambda s: f"n{s[0]}_k{s[1]}")
