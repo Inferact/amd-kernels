@@ -41,6 +41,8 @@ a partial, as vLLM picks), then vLLM's Triton `ergo_residual_norm`.
 | branch only: fused | 8.2 | 8.8 | 9.2 | 10.5 | 13.4 | 15.5 | 19.6 | 23.3 | 32.0 | 39.2 | 68.1 | 222 | 742 | 1465 |
 
 With the shared expert the fused call wins at every measured row count (1.27-1.52x from 7 to 288 rows, 1.41x at 16K).
+At 24576 / 32768 rows (vLLM's TP8 group, CUDA graphs over 4 input sets) the shared-expert call takes 4464 / 5959 us
+stock against 3157 / 4190 fused (1.41-1.42x), the branch-only call 2380 / 3173 against 2125 / 2829 (1.12x).
 A single input wins from 4 to 144 rows and on prefill chunks from 2048 rows; at 1-2 and 224-1024 rows the custom
 all-reduce's exchange plus the separate boundary is as fast or faster. In the model the spans are narrower: branch
 only is 0.91-0.97x from 144 to 2048 rows (vLLM serves it at 4-112 and >= 4096 rows), and against a stock path that
