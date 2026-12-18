@@ -93,8 +93,8 @@ def out_body(lds_base, cid, h, w_f32, arg_ws, i32_nc, arg_sb, arg_tab, arg_out, 
         sfv.append([Vec(buffer_ops.buffer_load(sr, (ks * 1024) // 4 + lane * 4, vec_width=4, dtype=fx.Int32)) for ks in range_constexpr(4)])
         vr = _fp(sbase + (SREC_VN + vs * 2048), 2048)
         vnv.append([Vec(buffer_ops.buffer_load(vr, (ksp * 1024) // 4 + lane * 4, vec_width=4, dtype=fx.Int32)) for ksp in range_constexpr(2)])
-    gr = _fp(arg_gate + fx.Int64(tok0) * (i32_gstride * 2), rows * (i32_gstride * 2))
-    out_r = _fp(arg_out + fx.Int64(tok0) * (i32_ostride * 2), rows * (i32_ostride * 2))
+    gr = _fp(arg_gate + fx.Int64(tok0) * fx.Int64(i32_gstride) * fx.Int64(2), rows * (i32_gstride * 2))
+    out_r = _fp(arg_out + fx.Int64(tok0) * fx.Int64(i32_ostride) * fx.Int64(2), rows * (i32_ostride * 2))
     w_r = _fp(arg_w, D * (4 if w_f32 else 2))
     gate, wt = [], []
     for vt in range_constexpr(2):
@@ -159,7 +159,7 @@ def out_body(lds_base, cid, h, w_f32, arg_ws, i32_nc, arg_sb, arg_tab, arg_out, 
 
 @launcher
 def compile_out(w_f32: bool):
-    name = "kda_prefill_out_h12_d128" + ("_wf32" if w_f32 else "")
+    name = "kda_prefill_out_h96_d128" + ("_wf32" if w_f32 else "")
 
     @fx.struct
     class Shared:

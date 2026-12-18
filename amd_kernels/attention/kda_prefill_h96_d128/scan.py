@@ -122,7 +122,7 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
     stage = CHAIN_STAGE if chain else WALK_STAGE
     ndma = -(-pieces // waves)
     ct_pitch = 16 * nsl + 4  # elements of a staged C^T row
-    name = f"kda_prefill_{'chain' if chain else 'walk'}_h12_d128_w{waves}_v{nvt}_s{stages}" + ("_ck" if ckpt else "") + ("_skel" if skeleton else "") + ("_fw" if foldwalk else "")
+    name = f"kda_prefill_{'chain' if chain else 'walk'}_h96_d128_w{waves}_v{nvt}_s{stages}" + ("_ck" if ckpt else "") + ("_skel" if skeleton else "") + ("_fw" if foldwalk else "")
     fold_stages = 3
     fold_stage = FRAGS_C + 1024 + 8192
     pieces_f = 32 + 1 + 8
@@ -316,9 +316,21 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                         return fx.Int64(fx.rocdl.ballot(T.i64, hit)) != fx.Int64(0)
 
                 if const_expr(not chain):
-                    out_r = buffer_ops.create_buffer_resource_from_addr(
-                        arg_out + fx.Int64(tok0 + lo * BT) * (i32_ostride * 2), num_records_bytes=(ntok - lo * BT) * (i32_ostride * 2))
                     out_lane = ((l16 * i32_ostride + h * D + 16 * vs0 + 4 * qg) * 2) >> 2
+
+                    def store_chunk_out(c_rel, vals):
+                        c_safe = fx.max(c_rel, fx.Int32(0))
+                        rem_tok = ntok - (lo + c_safe) * BT
+                        chunk_rows = (c_rel >= 0).select(fx.max(fx.Int32(0), fx.min(fx.Int32(BT), rem_tok)), fx.Int32(0))
+                        chunk_bytes = fx.Int64(chunk_rows) * fx.Int64(i32_ostride) * fx.Int64(2)
+                        cap = fx.Int64(0x7FFFFFF0)
+                        out_c = buffer_ops.create_buffer_resource_from_addr(
+                            arg_out + (fx.Int64(tok0) + fx.Int64(lo + c_safe) * fx.Int64(BT)) * fx.Int64(i32_ostride) * fx.Int64(2),
+                            num_records_bytes=(chunk_bytes < cap).select(chunk_bytes, cap),
+                        )
+                        for vt in range_constexpr(nvt):
+                            for nt_ in range_constexpr(4):
+                                buffer_ops.buffer_store(vals[vt * 4 + nt_], out_c, out_lane + ((nt_ * 16 * (i32_ostride * 2)) >> 2) + 8 * vt)
 
                 def dma(c, st):
                     rs = _fp(rec_addr(c), RECORD_BYTES)
@@ -377,10 +389,7 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                     barrier()
                     base = lds_base + (ci % stages) * stage + lane16
                     if const_expr(not chain):
-                        prow = ((ci - 1) * BT * (i32_ostride * 2)) >> 2
-                        for vt in range_constexpr(nvt):
-                            for nt_ in range_constexpr(4):
-                                buffer_ops.buffer_store(EX[vt * 4 + nt_], out_r, out_lane + prow + ((nt_ * 16 * (i32_ostride * 2)) >> 2) + 8 * vt)
+                        store_chunk_out(ci - 1, EX)
                     new_raw = load_u(ci + stages - 1)
                     jobs = dma(ci + stages - 1, (ci + stages - 1) % stages)
                     sched_barrier()
@@ -526,10 +535,7 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                         for vt in range_constexpr(nvt):
                             for kt in range_constexpr(8):
                                 buffer_ops.buffer_store(fin[vt][kt], dst_r, (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg)
-                    lrow = ((nch - 1) * BT * (i32_ostride * 2)) >> 2
-                    for vt in range_constexpr(nvt):
-                        for nt_ in range_constexpr(4):
-                            buffer_ops.buffer_store(Vec(results[nvt * 12 + vt * 4 + nt_]), out_r, out_lane + lrow + ((nt_ * 16 * (i32_ostride * 2)) >> 2) + 8 * vt)
+                    store_chunk_out(nch - 1, [Vec(results[nvt * 12 + i]) for i in range_constexpr(nvt * 4)])
 
     @flyc.jit
     def launch(

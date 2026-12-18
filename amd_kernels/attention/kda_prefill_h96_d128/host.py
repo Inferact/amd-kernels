@@ -121,9 +121,8 @@ def gated_norm(o, gate, norm_weight, eps, out=None):
     assert o.is_contiguous() and out.is_contiguous() and gate.shape == o.shape and gate.stride(2) == 1 and gate.stride(1) == D
     wf32 = norm_weight.dtype == torch.float32
     assert wf32 or norm_weight.dtype == torch.bfloat16
-    span = (t - 1) * gate.stride(0) + NH * D
     _run_compiled(_norm_launcher(wf32), o.data_ptr(), gate.data_ptr(), norm_weight.data_ptr(), out.data_ptr(), gate.stride(0),
-                  t * NH, span * 2, float(eps), torch.cuda.current_stream())
+                  t * NH, float(eps), torch.cuda.current_stream())
     return out
 
 
@@ -185,7 +184,7 @@ def prefill_mega(mixed, raw_g, beta_logit, gate, A_log, dt_bias, conv_weight, co
     cs = conv_state
     _run_compiled(
         _mega_launcher(wf32, ckpt, timestamps is not None),
-        mixed.data_ptr(), mixed.stride(0), mixed.shape[0] * mixed.stride(0) * 2, raw_g.data_ptr(),
+        mixed.data_ptr(), mixed.stride(0), raw_g.data_ptr(),
         raw_g.stride(-3) if raw_g.dim() > 2 else raw_g.stride(0), beta_logit.data_ptr(), beta_logit.stride(-2), A_log.data_ptr(),
         dt_bias.data_ptr(), conv_weight.data_ptr(), cs.data_ptr(), cs.stride(0), cs.stride(1), cs.stride(2), table.data_ptr(), ws.data_ptr(), nc,
         float(lower_bound), float(scale), state_cache.data_ptr(), state_cache.stride(0) * 4, state_indices.data_ptr(), has.data_ptr(),

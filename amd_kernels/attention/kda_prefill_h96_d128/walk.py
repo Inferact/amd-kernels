@@ -328,7 +328,7 @@ def walk_body(
 
 @launcher
 def compile_walk(ckpt: bool = False, ts: bool = False):
-    name = "kda_prefill_walk_h12_d128" + ("_ck" if ckpt else "") + ("_ts" if ts else "")
+    name = "kda_prefill_walk_h96_d128" + ("_ck" if ckpt else "") + ("_ts" if ts else "")
 
     @fx.struct
     class Shared:
