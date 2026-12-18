@@ -57,12 +57,13 @@ def test_reference(weights, shuffled, m, out_dtype):
         assert torch.equal(bits(y.bfloat16()), bits(bf16_gemm_n32768_k8192(x, w, shuffled=shuffled)))
 
 
-def test_rows_independent_of_m_and_layout(weights):
+@pytest.mark.parametrize("out_dtype", OUT_DTYPES)
+def test_rows_independent_of_m_and_layout(weights, out_dtype):
     x = torch.randn(300, K, device="cuda").to(torch.bfloat16)
-    full = bf16_gemm_n32768_k8192(x, weights[True], shuffled=True)
+    full = bf16_gemm_n32768_k8192(x, weights[True], shuffled=True, out_dtype=out_dtype)
     for m in (7, 72, 144, 288):
-        part = bf16_gemm_n32768_k8192(x[:m].contiguous(), weights[False], shuffled=False)
-        assert torch.equal(part.view(torch.int16), full[:m].view(torch.int16)), m
+        part = bf16_gemm_n32768_k8192(x[:m].contiguous(), weights[False], shuffled=False, out_dtype=out_dtype)
+        assert torch.equal(bits(part), bits(full[:m])), m
 
 
 @pytest.mark.parametrize("out_dtype", OUT_DTYPES)

@@ -73,9 +73,16 @@ def test_reasons(gfx950):
 
 
 def test_fp32_output(gfx950):
+    f32 = torch.float32
     for n, k in KEYS:
-        why = E.bf16_gemm_blocker(t(7, k), t(n, k), t(7, n, dtype=torch.float32))
+        why = E.bf16_gemm_blocker(t(7, k), t(n, k), t(7, n, dtype=f32))
         assert (why is None) == ((n, k) == (32768, 8192)), (n, k, why)
+        assert E.bf16_gemm_weight_blocker(t(n, k), out_dtype=f32) == why
+        if why is not None:  # declined before the weight is shuffled or anything compiles
+            assert E.prepare_bf16_gemm(t(n, k), out_dtype=f32) == why
+            with pytest.raises(ValueError) as e:
+                E.warmup_bf16_gemm(torch.device("meta"), n, k, True, f32)
+            assert str(e.value) == why
 
 
 def test_no_device_reason(monkeypatch):

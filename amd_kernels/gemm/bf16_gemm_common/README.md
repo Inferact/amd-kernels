@@ -12,7 +12,8 @@ Numerics are the packages' `reference.py`.
 ## Entry points
 
 - `bf16_gemm`: the GEMM; `bf16_gemm_blocker`, `bf16_gemm_weight_blocker` (load time), `bf16_gemm_shapes`,
-  `bf16_gemm_shuffle_weight[_]`, `warmup_bf16_gemm`, `prepare_bf16_gemm` (shuffled in place, compiled).
+  `bf16_gemm_shuffle_weight[_]`, `warmup_bf16_gemm`, `prepare_bf16_gemm` (shuffled in place, compiled; the
+  load-time checks, warm-ups and `prepare_bf16_gemm` take `out_dtype`).
 - `bf16_gemm_f32_bf16`: the fp32 + bf16 split GEMM; `bf16_gemm_f32_bf16_blocker`, `bf16_gemm_f32_bf16_shapes`,
   `bf16_gemm_f32_bf16_shuffle_weight`.
 

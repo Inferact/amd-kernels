@@ -16,7 +16,7 @@ the same bits. Contract (`reference.py`): the fp64 product rounded once to bf16;
   before graph capture (the draft lm_head aliases it, so both heads must call this GEMM).
 - `bf16_gemm_n32768_k8192`: the logits of any row count (launches of 320 rows), graph-safe, no host sync; `out` may be
   a column slice of a wider row-major tensor. An `amd_kernels.warm_up` entry.
-- `warmup_bf16_gemm_n32768_k8192`: compile the variants of one layout, explicitly.
+- `warmup_bf16_gemm_n32768_k8192`: compile the variants of one layout and output dtype, explicitly.
 - `supports`: whether a weight is the [32768, 8192] bf16 contiguous shard and there is no bias.
 - Routed by `gemm/bf16_gemm_common` (`bf16_gemm`, key (32768, 8192)); `host.tile_config` picks the tile by rows.
 
