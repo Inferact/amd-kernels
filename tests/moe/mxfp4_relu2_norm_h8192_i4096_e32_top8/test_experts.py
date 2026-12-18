@@ -45,6 +45,15 @@ def test_sorted_decode_dispatch(n, ne, sorted_decode):
     assert host._use_sorted_decode(n, ne, torch.device("cuda")) is sorted_decode
 
 
+@pytest.mark.parametrize("n,ne,bm,short", [
+    (256, 32, 64, False), (257, 32, 64, True), (449, 32, 64, True), (512, 32, 64, True),
+    (513, 32, 64, False), (405, 31, 64, False), (405, 64, 64, False), (405, 32, 32, False),
+])
+def test_short_sort_dispatch(n, ne, bm, short):
+    require_gfx950()
+    assert host._use_short_sort(n, ne, bm, torch.device("cuda")) is short
+
+
 @pytest.mark.parametrize("n", [257, 387, 405, 423, 448])
 @torch.inference_mode()
 def test_sorted_decode_matches_slots(experts, n):
@@ -192,7 +201,7 @@ def test_prefill_size_calls(experts, n, dist):
     assert torch.equal(mxfp4_experts(xc, xs, w, wt, glob, ns, EPS, expert_offset=96), got)
 
 
-@pytest.mark.parametrize("n", [1025, 4096, 32768])
+@pytest.mark.parametrize("n", [257, 384, 385, 448, 449, 504, 512, 513, 1025, 4096, 32768])
 @pytest.mark.parametrize("dist", ["uniform", "local"])
 @torch.inference_mode()
 def test_route_sort_places_every_local_pair_once(n, dist):
@@ -212,6 +221,32 @@ def test_route_sort_places_every_local_pair_once(n, dist):
     assert torch.equal(wts[:rows][real], wt[token[real], slot[real]])
     r = torch.arange(rows, device=sid.device)
     assert torch.equal(pos[token[real], slot[real]].long(), r[real]) and (pos[~local] == -1).all()
+
+
+@torch.inference_mode()
+def test_short_sort_graph_replay(experts):
+    """Alternate the decode and prefill reductions with fresh routes on every replay."""
+    _, w, ns = experts
+    graphs = []
+    for n in (387, 449):
+        x = torch.randn((n, 8192), device="cuda", dtype=torch.bfloat16)
+        ids, wt = make_routes(n, seed=n)
+        mxfp4_experts(x, None, w, wt, ids, ns, EPS)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = mxfp4_experts(x, None, w, wt, ids, ns, EPS)
+        graphs.append((graph, x, ids, wt, out))
+    for dist in ("local", "uniform", "skew"):
+        for graph, x, ids, wt, out in graphs:
+            x.normal_()
+            new_ids, new_wt = make_routes(len(x), dist, seed=len(x) + 1)
+            ids.copy_(new_ids)
+            wt.copy_(new_wt)
+            ids[::5] = -1
+            ids[1::5, :2] = 0
+            graph.replay()
+            assert not host.prefill_ready_counters(x.device, host.PREFILL_CONFIG[0]).any()
+            assert torch.equal(out, mxfp4_experts(x, None, w, wt, ids, ns, EPS))
 
 
 @pytest.mark.parametrize("n", [2048, 9000])

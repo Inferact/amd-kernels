@@ -25,8 +25,9 @@ unnormalized slots.
   sorted GEMMs with the decode RMSNorm reduction order. The host dispatches and warms each mode separately.
 - `kernel.compile_experts` / `host.DISPATCH`: GEMM1, GEMM2 and the normalizing combine in one launch after the sort
   launch; the token count -> tile table. One call at a time per device (`host.ready_counters`).
-- `prefill` / `host.PREFILL_CONFIG`: routing sort over many workgroups with the bf16 -> MXFP8 quant, GEMM1 + GEMM2
-  into sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
+- `prefill` / `host.PREFILL_CONFIG`: routing sort with optional bf16 to MXFP8 quantization, sorted GEMMs,
+  and a normalizing combine. With 32 local experts on gfx950, one workgroup sorts 257–512 rows and writes the
+  inverse slot map in the same launch.
 
 ## Performance
 
