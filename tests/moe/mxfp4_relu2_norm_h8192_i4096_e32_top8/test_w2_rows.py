@@ -25,11 +25,11 @@ def _nibble(w, h, i):
 
 
 def test_dispatch_w2r_tiers():
-    assert host.config_for(161, w2_rows=True)[3] == 2
-    assert host.config_for(162, w2_rows=True)[3] == 4
-    assert host.config_for(256, w2_rows=True)[3] == 4
-    assert host.config_for(161, w2_rows=True)[5] == 256
-    assert host.config_for(256, w2_rows=True)[5] == 256
+    for table in (host.DISPATCH, host.DISPATCH_W2R):
+        bounds = [bound for bound, _ in table]
+        assert bounds == sorted(set(bounds)), "a tier no token count reaches"
+    for n in (1, 161, 162, 256):
+        assert host.config_for(n, w2_rows=True)[3] == 2 and host.config_for(n, w2_rows=True)[5] == 256
     assert host.config_for(257, w2_rows=True) == host.config_for(257)
 
 

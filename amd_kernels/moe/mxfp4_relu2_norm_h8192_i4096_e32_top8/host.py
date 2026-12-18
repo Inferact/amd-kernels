@@ -40,11 +40,10 @@ WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH}
 
 
 # w2 in the row layout (``ExpertWeights.w2_rows``): up to 256 tokens, 256-column GEMM2 tiles (whole 128-byte lines of
-# the slice rows) with the weights through a W2R_STAGES-stage LDS ring and the row skip; above, DISPATCH's tiles
-DISPATCH_W2R = (
-    (161, (16, 4, 3, 2, 0, 256, 4, 0, 1, 4, 1)),
-    (256, (16, 4, 3, 4, 0, 256, 4, 0, 1, 4, 1)),
-) + DISPATCH[2:]
+# the slice rows) with the weights through a W2R_STAGES-stage LDS ring and the row skip, and 32-column GEMM1 tiles (with
+# the row layout faster than DISPATCH's 64-column tiles at 162-256 tokens: benchmark_experts.py --w2-rows); above,
+# DISPATCH's tiles
+DISPATCH_W2R = ((256, (16, 4, 3, 2, 0, 256, 4, 0, 1, 4, 1)),) + DISPATCH[2:]
 W2R_STAGES = 4  # faster than 3 at 7-112 tokens: benchmark_experts.py --w2-rows --dead 0.75 --stages 3,4
 
 
