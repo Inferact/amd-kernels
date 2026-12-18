@@ -44,8 +44,8 @@ def _get_kernel(ql, block_size, waves):
 
 
 @functools.cache
-def _get_combine(ql, heads):
-    return _combine.compile_combine(ql, heads, 16)
+def _get_combine(ql, heads, loads):
+    return _combine.compile_combine(ql, heads, loads)
 
 
 @functools.cache
@@ -128,7 +128,7 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
         kv_cache.stride(0), kv_cache.stride(1), c, stream,
     )
     _run_compiled(
-        _get_combine(ql, heads),
+        _get_combine(ql, heads, 32 if num_reqs == 1 else 16),  # one request: up to 256 slots in one step
         seq_lens.data_ptr(), v_scale.data_ptr(), part.data_ptr(), part.numel() * 4, output.data_ptr(), num_reqs, G,
         num_heads, num_kv_heads, stream,
     )
