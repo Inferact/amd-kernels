@@ -13,7 +13,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from amd_kernels.common import buffer_ops
 
-from .kernel import HG, D, _as_f32, _exp2, _global_i32_ptr, _maxf_nn, _pk_bf16, part_floats
+from .kernel import HG, PRELOAD_HINTS, D, _as_f32, _exp2, _global_i32_ptr, _maxf_nn, _pk_bf16, part_floats
 
 THREADS = 256
 
@@ -54,8 +54,9 @@ def compile_combine(ql: int, heads: int, loads: int):
         req = bx // (QL * (HG // HW))
         t = (bx // (HG // HW)) % QL
         row = t * HG + (bx % (HG // HW)) * HW + hl
-        f32p = fx.PointerType.get(T.f32, address_space=fx.AddressSpace.Global, alignment=4)
-        v_scale = fx.Float32(fx.inttoptr(f32p, fx.Int64(arg_vs))[0])
+        # a vector load, issued first: its wait at the merge then finds it landed
+        vsr = buffer_ops.create_buffer_resource_from_addr(arg_vs, num_records_bytes=4)
+        v_scale = _as_f32(buffer_ops.buffer_load(vsr, 0, vec_width=1, dtype=fx.Int32))
         seq = fx.Int32(_global_i32_ptr(arg_seq)[req])
         neg_inf = fx.Float32(float("-inf"))
         zero4 = Vec.filled(4, 0.0, fx.Float32)
@@ -148,4 +149,5 @@ def compile_combine(ql: int, heads: int, loads: int):
         )
 
     launch.kernel_name = name
+    launch.compile_hints = dict(PRELOAD_HINTS)
     return launch
