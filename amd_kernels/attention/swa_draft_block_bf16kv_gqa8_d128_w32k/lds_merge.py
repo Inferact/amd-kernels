@@ -673,4 +673,5 @@ def compile_combine(ql: int, heads: int, loads: int):
         )
 
     launch.kernel_name = name
+    launch.compile_hints = dict(PRELOAD_HINTS)
     return launch
