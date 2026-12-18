@@ -235,6 +235,7 @@ def relu2_gemm1_mxfp8_blocker(x, x_scales, w1, w1_scale, topk_ids, *, out_codes=
     hidden, cols, top_k = key = (2 * w1.shape[2], w1.shape[1], topk_ids.shape[1])
     n, routes = topk_ids.shape[0], topk_ids.numel()
     return first(
+        None if w1.shape[0] > 0 else f"{_G1_OP}: w1 has no experts",
         _TP_GEMM1.blocker(key),
         _TP_GEMM1_ROWS.blocker(_G1_OP, n),
         None if (x.dtype in (torch.float8_e4m3fn, torch.uint8) and tuple(x.shape) == (n, hidden)
@@ -299,6 +300,7 @@ def relu2_gemm2_mxfp8_blocker(codes, scales, w2, w2_scale, topk_ids, *, out=None
     inter, cols, top_k = key = (2 * w2.shape[2], w2.shape[1], topk_ids.shape[1])
     n, routes = topk_ids.shape[0], topk_ids.numel()
     return first(
+        None if w2.shape[0] > 0 else f"{_G2_OP}: w2 has no experts",
         _TP_GEMM2.blocker(key),
         _TP_GEMM2_ROWS.blocker(_G2_OP, n),
         _gemm2_rows_blocker(codes, scales, routes, inter),

@@ -44,11 +44,10 @@ One MI355X, one TP8 + EP8 rank (32 of 256 experts local), bf16 tokens, graph rep
 | TP GEMM1, uniform, 512 / 1024 cols | - | 111 / 195 | 142 / 229 | 192 / 332 | 289 / 537 | 511 / 976 | - |
 | TP GEMM2, uniform, 1024 / 2048 cols | - | 111 / 199 | 130 / 240 | 187 / 338 | 300 / 564 | 536 / 1033 | - |
 
-Limits: up to T 448 the HBM weight stream; T 72 uniform reads 29.4 experts (1.05 GB) at 5.95 TB/s, 86% of the 6.9 TB/s
-pure-read ceiling. From T 8192 the prefill GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57%, held by the vector memory path
-(weights straight to VGPRs plus the activation DMA). The TP GEMM2 reaches 1.8-2.1 PFLOP/s from T 8192, within 1.5% on an
-all-gather's uncached K blocks; its XCD-contiguous tile order is worth 1.6x at 1024 columns, T 8192. The TP8 sort +
-fused launches, uniform routes: 138.7 us per layer at T 28.
+Limits: up to T 448 the HBM weight stream (T 72 uniform: 29.4 experts, 1.05 GB, at 86% of the 6.9 TB/s read ceiling).
+From T 8192 the prefill GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57%, held by the vector memory path (weights straight to
+VGPRs plus the activation DMA); the TP GEMM2 at 1.8-2.1 PFLOP/s, within 1.5% on an all-gather's uncached K blocks; its
+XCD-contiguous tile order is worth 1.6x at 1024 columns, T 8192. TP8 sort + fused launches: 138.7 us a layer at T 28.
 
 ## Tests
 
