@@ -444,11 +444,10 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                 ngroups = (rs2 - lead_done) // NS
                 mid = lead_done + ngroups * NS
                 tail_groups = (end - mid + NS - 1) // NS
-                slots0 = []
-                for j in range_constexpr(NS):
-                    cj = clamp(begin + j)
-                    slots0.extend(issue(cj, page_id(cj)))
-                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
+                pid0 = [page_id(clamp(begin + j)) for j in range_constexpr(NS)]
+                _fence()
+                # Q before the KV: vmcnt retires in issue order, so the first chunk's wait then leaves the second
+                # chunk's loads in flight
                 qf = []
                 for nt in range_constexpr(NT):
                     n = li + 16 * nt
@@ -456,6 +455,12 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     for ks in range_constexpr(4):
                         raw4 = buffer_ops.buffer_load(qr, (qbase + ks * 32 + g * 8) // 2, vec_width=4, dtype=fx.Int32)
                         qf.append(_raw(Vec(raw4).bitcast(fx.BFloat16)))
+                _fence()
+                slots0 = []
+                for j in range_constexpr(NS):
+                    slots0.extend(issue(clamp(begin + j), pid0[j]))
+                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
+                _fence()
 
                 init = o0 + n0 + t0 + l0 + slots0 + ids0
 
