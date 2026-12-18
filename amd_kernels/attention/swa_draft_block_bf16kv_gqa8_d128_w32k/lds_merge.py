@@ -373,8 +373,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                         s.append(sv)
                     return s
 
-                def finish(chunk, kraw, vbase, o_acc, negm, thr, l_run, masked):
-                    s = scores(chunk, kraw, masked)
+                def finish(chunk, s, vbase, o_acc, negm, thr, l_run, masked):
                     lmax = []
                     need = None
                     for nt in range_constexpr(NT):
@@ -436,9 +435,12 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     refill = []
                     for j in range_constexpr(NS):
                         kraw, vb = prepare(c0 + j, list(st[L_END + LOADS * j : L_END + LOADS * (j + 1)]), j % 2, masked)
+                        s = scores(c0 + j, kraw, masked)
+                        # the refill goes out after this slot's K is last read, so it can land in the slot's registers
+                        fx.rocdl.sched_barrier(0)
                         refill.extend(issue(clamp(c0 + NS + j), pids[j]))
                         _fence()
-                        o_a, n_a, t_a, l_a = finish(c0 + j, kraw, vb, o_a, n_a, t_a, l_a, masked)
+                        o_a, n_a, t_a, l_a = finish(c0 + j, s, vb, o_a, n_a, t_a, l_a, masked)
                         _fence()
                     return o_a + n_a + t_a + l_a + refill + nxt
 
