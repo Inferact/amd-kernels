@@ -181,6 +181,11 @@ def test_limits_decline(stub):
         reason = moe.relu2_gemm2_mxfp8_blocker(meta(rows * 8, 4096, dtype=U8), meta(rows * 8, 128, dtype=U8), w2, w2s,
                                                meta(rows, 8, dtype=torch.int32))
         assert (reason is None) == served, (rows, reason)
+    tpf = dict(hidden=8192, inter=4096, top_k=8)
+    for world, rows, served in ((8, 1, True), (8, 56, True), (8, 57, False), (4, 20, False), (4, 21, True),
+                                (4, 56, True), (2, 21, False)):
+        reason = moe.relu2_norm_tensor_parallel_blocker(0, world, None, None, rows=rows, **tpf)
+        assert (reason is None) == served, (world, rows, reason)
     # an all-gather's K blocks: views of slots holding more rows, the same rows apart for codes and scales
     codes, scales = meta(8, 10000, 512, dtype=U8)[:, 100:8292], meta(8, 10000, 16, dtype=U8)[:, 100:8292]
     assert moe.relu2_gemm2_mxfp8_blocker(codes, scales, w2, w2s, ids) is None
