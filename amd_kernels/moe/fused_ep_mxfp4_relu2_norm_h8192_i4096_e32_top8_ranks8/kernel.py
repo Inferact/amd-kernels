@@ -63,8 +63,8 @@ CTL_FIN = CTL_ARRIVE + 16 * 64  # and its finish counter
 CTL_BYTES = 65536
 ARRIVE_GROUPS = 16  # workgroups of the dispatch count themselves in this many groups, the last of each in a final counter
 LOC_EP, LOC_RETIRE, LOC_DONE = 0, 32, 48  # word indices of the local state
-LOC_QH = 2560  # the first-wave work-queue heads of the 8 XCDs, 16 words apart
-LOC_QG = 96  # the work-queue head of the items after the first wave
+LOC_QH = 2560  # the work-queue heads of the 8 XCDs, 16 words apart (the first wave; every item on the 8-wave tier)
+LOC_QG = 96  # the work-queue head of the items after the first wave (other tiers)
 XCDS = 8
 LOC_RETIRE_G = 1024  # the retire counters of RETIRE_GROUPS workgroup groups, 16 words apart
 LOC_ARR_G, LOC_ARR = 2048, 80  # the dispatch's group counters (16 words apart) and its final counter
@@ -1158,8 +1158,11 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, fp8_ret=False,
                   w2r=0):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine.
-    ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``)."""
+    ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``). On the 8-wave tier every work item comes from its XCD's
+    queue (item ``8 k + xcd``), and expert e's GEMM2 tiles are rotated by e: each (expert, column tile) of the
+    weights is read by one XCD, and every XCD gets every GEMM2 column offset over the experts."""
     nt = 64 * nwv
+    xcdq = nwv == 8
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot)
     c1 = I // tn1
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
@@ -1169,6 +1172,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     red = _reduce_tile(world=world, epr=epr, tn2=tn2, nt=nt, fp8_ret=fp8_ret)
     layout = pool_layout(world, epr)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
+    assert not xcdq or nw % XCDS == 0  # workgroups on every XCD, the same number on each (round-robin placement)
     lds = max(lds1, lds2)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_relu2_norm_h8192_i4096_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
@@ -1208,12 +1212,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             dispatch(plan, bid, me, m, ep, par, X, XS, TID, TW, pools, ctls, loc)
         _trace(loc, bid, 1)
         def pop():
-            """Thread 0: the next work item. Items [0, nw) come from the queue of this XCD (``8 k + xcd``), the later
-            ones from one global queue: the first wave of pops does not contend on one word, and a workgroup that
-            has started never waits for an item that no running workgroup can take."""
+            """Thread 0: the next work item. Items [0, nw) come from the queue of this XCD (``8 k + xcd``), so the first
+            wave of pops does not contend on one word; the later ones from one global queue, or with ``xcdq`` from the
+            XCD's queue too. A workgroup that has started never waits for an item no running workgroup can take: every
+            queue lists its GEMM1 items before its GEMM2 items, and GEMM1 never waits."""
             it = xcd + XCDS * _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
-            if it >= nw:
-                it = nw + _atomic_agent(llvm.AtomicBinOp.add, loc + LOC_QG * 4, 1)
+            if const_expr(not xcdq):
+                if it >= nw:
+                    it = nw + _atomic_agent(llvm.AtomicBinOp.add, loc + LOC_QG * 4, 1)
             return it
 
         first = fx.Int32(0)
@@ -1270,6 +1276,10 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 cand = e + (1 << sh)
                 e = ((cand <= epr) & (plan_word(64 + cand - 1) <= mb)).select(cand, e)
             fb = (e == 0).select(fx.Int32(0), plan_word(64 + (e > 0).select(e - 1, fx.Int32(0))))
+            if const_expr(xcdq):
+                # expert e's GEMM2 tiles rotated by e: every XCD sees every column offset, and each (expert, tile)
+                # stays on one XCD
+                nbt = is1.select(nbt, (nbt + e) % c2)
             # block b of an expert with nbe blocks takes records b, b + nbe, ...: records arrive clustered by source
             # rank, so a contiguous split sends a hot expert's GEMM2 returns over one or two links at a time
             j0 = mb - fb
