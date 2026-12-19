@@ -7,18 +7,21 @@ a time; a head's groups merge through LDS in group order, so the result does not
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from amd_kernels.common import buffer_ops
 
-from .kernel import HG, PRELOAD_HINTS, D, _as_f32, _exp2, _global_i32_ptr, _maxf_nn, _pk_bf16, part_floats
+from . import MAX_REQS
+from .kernel import (
+    HG, PRELOAD_HINTS, D, _as_f32, _exp2, _global_i32_ptr, _maxf_nn, _pk_bf16, _request_group, part_floats,
+)
 
 THREADS = 256
 
 
-def compile_combine(ql: int, heads: int, loads: int):
+def compile_combine(ql: int, heads: int, loads: int, grouped: bool = False):
     """``heads``: query heads per workgroup (1, 2, 4 or 8); ``loads``: slot loads in flight per thread."""
     assert HG % heads == 0
     QL, HW, U = ql, heads, loads
@@ -26,6 +29,8 @@ def compile_combine(ql: int, heads: int, loads: int):
     PF = part_floats(QL)
     LSE0 = QL * HG * D // 2
     name = f"verify_fp8kv_combine_gqa8_d128_q{QL}_h{HW}_u{U}"
+    if grouped:
+        name += "_grouped"
 
     @fx.struct
     class Shared:
@@ -57,7 +62,14 @@ def compile_combine(ql: int, heads: int, loads: int):
         # a vector load, issued first: its wait at the merge then finds it landed
         vsr = buffer_ops.create_buffer_resource_from_addr(arg_vs, num_records_bytes=4)
         v_scale = _as_f32(buffer_ops.buffer_load(vsr, 0, vec_width=1, dtype=fx.Int32))
-        seq = fx.Int32(_global_i32_ptr(arg_seq)[req])
+        if const_expr(grouped):
+            first, i32_reqs, arg_seq, arg_part = _request_group(i32_reqs, arg_seq, arg_part, i64_part_bytes)
+            arg_out = arg_out + fx.Int64(first) * QL * fx.Int64(i32_H) * (D * 2)
+            valid = req < i32_reqs
+            seq = fx.Int32(_global_i32_ptr(arg_seq)[valid.select(req, fx.Int32(0))])
+            seq = valid.select(seq, fx.Int32(0))
+        else:
+            seq = fx.Int32(_global_i32_ptr(arg_seq)[req])
         neg_inf = fx.Float32(float("-inf"))
         zero4 = Vec.filled(4, 0.0, fx.Float32)
         pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
@@ -144,8 +156,10 @@ def compile_combine(ql: int, heads: int, loads: int):
         i32_hkv: fx.Int32,
         stream: fx.Stream,
     ):
+        groups = (i32_reqs + MAX_REQS - 1) // MAX_REQS if const_expr(grouped) else 1
+        width = (i32_reqs + groups - 1) // groups if const_expr(grouped) else i32_reqs
         kernel(i32_reqs, i32_g, i32_H, i32_hkv, arg_seq, arg_vs, arg_part, i64_part_bytes, arg_out).launch(
-            grid=(i32_reqs * (QL * (HG // HW)), i32_hkv, 1), block=(THREADS, 1, 1), stream=stream
+            grid=(width * (QL * (HG // HW)), i32_hkv, groups), block=(THREADS, 1, 1), stream=stream
         )
 
     launch.kernel_name = name

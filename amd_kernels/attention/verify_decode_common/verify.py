@@ -59,11 +59,15 @@ def verify_fp8kv_blocker(q, kv_cache, block_table, seq_lens, query_len, sm_scale
     if c.dtype not in _FP8 or c.stride(3) != 1 or c.stride(2) != 2 * d or c.shape[2] % pkg.CH:
         return (f"{_OP}: KV cache {tuple(c.shape)} {c.dtype} stride {c.stride()} (e4m3 [pages, KV heads, page, "
                 f"{2 * d}], packed tokens, page a multiple of {pkg.CH})")
+    if (seq_lens.ndim != 1 or block_table.ndim != 2
+            or block_table.shape[0] < seq_lens.shape[0] or not block_table.shape[1]):
+        return f"{_OP}: expected a vector of sequence lengths and one block table row per request"
     reqs = seq_lens.shape[0]
     if not 1 <= query_len <= pkg.MAX_QL or q.shape[0] != reqs * query_len:
         return f"{_OP}: {q.shape[0]} rows for {reqs} requests of {query_len} (1..{pkg.MAX_QL} each)"
-    if reqs > pkg.MAX_REQS:
-        return f"{_OP}: {reqs} requests (at most {pkg.MAX_REQS})"
+    limit = pkg.max_requests(c.shape[1], query_len)
+    if reqs > limit:
+        return f"{_OP}: {reqs} requests (at most {limit})"
     for name, t in (("block table", block_table), ("seq lens", seq_lens)):
         if t.dtype != _I32 or t.stride(-1) != 1:
             return f"{_OP}: {name} {t.dtype} (int32, unit last stride)"

@@ -38,7 +38,8 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from . import CH, MAX_QL
+from . import CH, MAX_QL, MAX_REQS
+from .kernel import _request_group
 
 D = 128
 HG = 8  # query heads per KV head
@@ -205,7 +206,7 @@ def _swz(key):
     return (key & 3) | ((((key >> 2) ^ (key >> 3)) & 1) << 2) | (((key >> 4) & 1) << 3)
 
 
-def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True):
+def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True, grouped: bool = False):
     """``ql``: query positions per request (1..10). ``block_size``: tokens per page (a multiple of 32).
     ``stages``: chunks per wave in LDS (``stages - 1`` in flight while one is computed)."""
     assert 1 <= ql <= MAX_QL and block_size % CH == 0 and stages >= 2
@@ -218,6 +219,8 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
     QSZ = NT * NKS * 64 * 4
     STG_B = CH * TOK_B  # one staged chunk
     name = f"verify_fp8kv_bf16mfma_gqa8_d128_q{QL}_p{BS}_s{NSTG}" + ("_st" if stale else "")
+    if grouped:
+        name += "_grouped"
     assert NW * NDT * 64 * 16 + NW * 2 * 64 * 4 <= NW * NSTG * STG_B
 
     @fx.struct
@@ -245,6 +248,10 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tx = fx.thread_idx.x
+        if const_expr(grouped):
+            first, i32_reqs, arg_seq, arg_part = _request_group(i32_reqs, arg_seq, arg_part, i64_part_bytes)
+            arg_q = arg_q + fx.Int64(first) * QL * fx.Int64(i32_q_s) * 2
+            arg_bt = arg_bt + fx.Int64(first) * fx.Int64(i32_bt_s) * 4
         wg = fx.block_idx.x
         kvh = fx.block_idx.y
         lane = tx % 64
@@ -563,10 +570,11 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
         f32_c: fx.Float32,
         stream: fx.Stream,
     ):
+        groups = (i32_reqs + MAX_REQS - 1) // MAX_REQS if const_expr(grouped) else 1
         kernel(
             i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_q_s, i32_hkv, i32_head_b, f32_c, arg_seq, arg_bt, arg_q,
             arg_cache, arg_ks, arg_part, i64_part_bytes,
-        ).launch(grid=(i32_g, i32_hkv, 1), block=(64 * NW, 1, 1), stream=stream)
+        ).launch(grid=(i32_g, i32_hkv, groups), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name
     launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1}

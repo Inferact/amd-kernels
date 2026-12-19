@@ -8,17 +8,19 @@ depend on timing."""
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from . import MAX_REQS
+from .kernel import _request_group
 from .kernel_ranges import D, HG, NC, NDT, _as_f32, _exp2, _maxf_nn, _pk_bf16, _work_map, part_floats, tiles
 
 CW = 4  # waves per workgroup
 LOADS = 16  # 16-byte slot loads in flight per lane
 
 
-def compile_combine(ql: int, dg: int):
+def compile_combine(ql: int, dg: int, grouped: bool = False):
     """``dg``: d-tiles per workgroup (1, 2, 4 or 8)."""
     assert NDT % dg == 0
     QL, DG = ql, dg
@@ -28,6 +30,8 @@ def compile_combine(ql: int, dg: int):
     U = max(1, LOADS // DG)
     NDG = NDT // DG
     name = f"verify_fp8kv_combine_gqa8_d128_q{QL}_g{DG}"
+    if grouped:
+        name += "_grouped"
 
     @fx.struct
     class Shared:
@@ -49,6 +53,9 @@ def compile_combine(ql: int, dg: int):
         sh = smem.acc.ptr
         lane = fx.thread_idx.x % 64
         wv = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.thread_idx.x // 64))
+        if const_expr(grouped):
+            first, i32_reqs, arg_seq, arg_part = _request_group(i32_reqs, arg_seq, arg_part, i64_part_bytes)
+            arg_out = arg_out + fx.Int64(first) * QL * fx.Int64(i32_H) * (D * 2)
         bx = fx.block_idx.x
         kvh = fx.block_idx.y
         req = bx // (NT * NDG)
@@ -157,8 +164,11 @@ def compile_combine(ql: int, dg: int):
         i32_hkv: fx.Int32,
         stream: fx.Stream,
     ):
+        groups = (i32_reqs + MAX_REQS - 1) // MAX_REQS if const_expr(grouped) else 1
+        # A shorter slice's extra lane has zero chunks in _work_map.
+        width = (i32_reqs + groups - 1) // groups if const_expr(grouped) else i32_reqs
         kernel(i32_reqs, i32_g, i32_H, i32_hkv, arg_seq, arg_vs, arg_part, i64_part_bytes, arg_out).launch(
-            grid=(i32_reqs * (NT * NDG), i32_hkv, 1), block=(64 * CW, 1, 1), stream=stream
+            grid=(width * (NT * NDG), i32_hkv, groups), block=(64 * CW, 1, 1), stream=stream
         )
 
     launch.kernel_name = name

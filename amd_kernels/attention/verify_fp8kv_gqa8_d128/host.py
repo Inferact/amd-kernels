@@ -9,7 +9,7 @@ import functools
 import numpy as np
 import torch
 
-from . import MAX_REQS
+from . import MAX_GROUPS, MAX_REQS, max_requests
 from . import combine as _combine
 from . import combine_ranges as _combine_ranges
 from . import kernel as _kernel
@@ -74,23 +74,46 @@ def _get_combine_ranges(ql, dg):
     return _combine_ranges.compile_combine(ql, dg)
 
 
-def _verify_ranges(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_scale, output, G):
+def _launch(q, kv_cache, block_table, seq_lens, sm_scale, k_scale, v_scale, output, G, words, main, combine):
     num_reqs = seq_lens.shape[0]
     num_heads, num_kv_heads = q.shape[1], kv_cache.shape[1]
-    part = _part_buffer(q.device, (G + MAX_REQS) * _kernel_ranges.part_floats(ql) * num_kv_heads)
+    # One bounded descriptor per z slice. Reserve all slices at warm-up for graph replay.
+    assert words * 4 < 1 << 31
+    part = _part_buffer(q.device, words * (MAX_GROUPS if num_reqs > MAX_REQS else 1))
     c = float(np.float32(sm_scale) * np.float32(_kernel.LOG2E))
     stream = torch.cuda.current_stream(q.device)
     _run_compiled(
-        _get_kernel_ranges(ql, kv_cache.shape[2], 3 if num_reqs <= 16 else 4),  # 2-5% faster, same bits, up to 16 requests
+        main,
         q.data_ptr(), kv_cache.data_ptr(), block_table.data_ptr(), seq_lens.data_ptr(), k_scale.data_ptr(),
-        part.data_ptr(), part.numel() * 4, num_reqs, G, q.stride(0), num_kv_heads, block_table.stride(0),
+        part.data_ptr(), words * 4, num_reqs, G, q.stride(0), num_kv_heads, block_table.stride(0),
         kv_cache.stride(0), kv_cache.stride(1), c, stream,
     )
     _run_compiled(
-        _get_combine_ranges(ql, 2 if num_reqs <= 16 else 8),
-        seq_lens.data_ptr(), v_scale.data_ptr(), part.data_ptr(), part.numel() * 4, output.data_ptr(), num_reqs, G,
+        combine,
+        seq_lens.data_ptr(), v_scale.data_ptr(), part.data_ptr(), words * 4, output.data_ptr(), num_reqs, G,
         num_heads, num_kv_heads, stream,
     )
+
+
+def _verify_ranges(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_scale, output, G):
+    n = seq_lens.shape[0]
+    words = (G + MAX_REQS) * _kernel_ranges.part_floats(ql) * kv_cache.shape[1]
+    main = _get_kernel_ranges(ql, kv_cache.shape[2], 3 if n <= 16 else 4)
+    combine = _get_combine_ranges(ql, 2 if n <= 16 else 8)
+    _launch(q, kv_cache, block_table, seq_lens, sm_scale, k_scale, v_scale, output, G, words, main, combine)
+
+
+@functools.cache
+def _grouped_plan(ql, block_size, cus):
+    """A group has 32..64 requests. Use single-wave workgroups up to four query tiles."""
+    if _kernel.tiles(ql) <= SINGLE_WAVE_MAX_TILES:
+        G = cus * _kernel.NW
+        return (G, G * _kernel.part_floats(ql) + 2 * MAX_REQS,
+                _kernel.compile_verify(ql, block_size, 1, grouped=True),
+                _combine.compile_combine(ql, 4, 16, grouped=True))
+    return (cus, (cus + MAX_REQS) * _kernel_ranges.part_floats(ql),
+            _kernel_ranges.compile_verify(ql, block_size, grouped=True),
+            _combine_ranges.compile_combine(ql, 8, grouped=True))
 
 
 def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_scale, output, grid=None):
@@ -100,13 +123,21 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
     num_reqs = seq_lens.shape[0]
     if num_reqs == 0:
         return
-    assert num_reqs <= MAX_REQS and rows == num_reqs * ql
+    assert num_reqs <= max_requests(kv_cache.shape[1], ql) and rows == num_reqs * ql
     assert q.stride(2) == 1 and q.stride(1) == head_dim and q.stride(0) >= num_heads * head_dim
     assert q.stride(0) % 8 == 0 and q.data_ptr() % 16 == 0 and rows * q.stride(0) < 1 << 31
     assert output.is_contiguous()
     num_kv_heads, block_size = kv_cache.shape[1], kv_cache.shape[2]
     assert kv_cache.shape[3] == 2 * _kernel.D and kv_cache.stride(2) == 2 * _kernel.D and kv_cache.stride(3) == 1
     cus = _cu_count(q.device)
+    if num_reqs > MAX_REQS:
+        assert num_heads == _kernel.HG and num_kv_heads == 1 and head_dim == _kernel.D
+        assert seq_lens.ndim == 1 and seq_lens.stride(0) == 1
+        assert block_table.ndim == 2 and block_table.shape[0] >= num_reqs
+        assert block_table.shape[1] > 0 and block_table.stride(1) == 1
+        plan = _grouped_plan(ql, block_size, cus)
+        _launch(q, kv_cache, block_table, seq_lens, sm_scale, k_scale, v_scale, output, *plan)
+        return
     long_block = _kernel.tiles(ql) > SINGLE_WAVE_MAX_TILES
     if num_kv_heads >= FOUR_WAVE_MIN_KV_HEADS:
         min_cus = 1  # one workgroup per CU: the grid still has to cover the requests
@@ -123,19 +154,7 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
     G = grid or grid_size(num_reqs, cus) * (_kernel.NW // waves)
     heads = 4 if num_reqs * WIDE_COMBINE_MAX_CUS >= cus else 1
     assert G >= num_reqs
-    pf = _kernel.part_floats(ql)
-    part = _part_buffer(q.device, G * pf * num_kv_heads + 2 * MAX_REQS)
-    assert part.numel() * 4 < 1 << 31  # the kernels take its byte count as an i32
-    c = float(np.float32(sm_scale) * np.float32(_kernel.LOG2E))
-    stream = torch.cuda.current_stream(q.device)
-    _run_compiled(
-        _get_kernel(ql, block_size, waves),
-        q.data_ptr(), kv_cache.data_ptr(), block_table.data_ptr(), seq_lens.data_ptr(), k_scale.data_ptr(),
-        part.data_ptr(), part.numel() * 4, num_reqs, G, q.stride(0), num_kv_heads, block_table.stride(0),
-        kv_cache.stride(0), kv_cache.stride(1), c, stream,
-    )
-    _run_compiled(
-        _get_combine(ql, heads, 32 if num_reqs == 1 else 16),  # one request: up to 256 slots in one step
-        seq_lens.data_ptr(), v_scale.data_ptr(), part.data_ptr(), part.numel() * 4, output.data_ptr(), num_reqs, G,
-        num_heads, num_kv_heads, stream,
-    )
+    words = G * _kernel.part_floats(ql) * num_kv_heads + 2 * MAX_REQS
+    main = _get_kernel(ql, block_size, waves)
+    combine = _get_combine(ql, heads, 32 if num_reqs == 1 else 16)
+    _launch(q, kv_cache, block_table, seq_lens, sm_scale, k_scale, v_scale, output, G, words, main, combine)

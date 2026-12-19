@@ -3,9 +3,8 @@
 """``verify_fp8kv`` against the contract in ``verify_fp8kv_gqa8_d128/reference.py``.
 
 Served shapes: Ergo's global layers at TP8 (8 query heads, 1 KV head, head dim 128) and TEP4 (2 KV heads),
-speculative verify with 7 or 9 query positions per request (k = 6 or 8), 32-token kernel pages (vLLM's 128-token pages
-viewed as 4 kernel blocks), 1 to 64 requests (every kernel mode and combine variant), ragged contexts, CUDA-graph
-padding requests (seq_len 0).
+1 to 64 requests or up to 256 at TP8 in groups of at most 64 with 5, 7 or 9 query positions per request,
+ragged contexts and CUDA-graph padding requests (seq_len 0).
 The batches carry e4m3 NaN bytes in every slot past a sequence end and garbage block-table entries past a request's
 last page. Every case: each request against the fp64 reference, three launches bit for bit equal, a CUDA graph
 replayed into NaN-filled outputs; small grids exercise the page-table refills (more than 64 chunks per wave), large
@@ -18,6 +17,7 @@ import flydsl.compiler as flyc
 import pytest
 import torch
 
+from amd_kernels import routes
 from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
 from amd_kernels.attention.verify_fp8kv_gqa8_d128 import MAX_REQS, host
 from amd_kernels.attention.verify_fp8kv_gqa8_d128.reference import HG, D, check_close, verify_reference
@@ -50,6 +50,13 @@ CASES = [
     ("q5_r24_pad1", 24, 5, 32, 1, 9000, None),
     ("q6_r4", 4, 6, 32, 0, 9000, None),
     ("q10_r2", 2, 10, 32, 0, 9000, None),
+    ("q5_r65", 65, 5, 32, 0, 300, None),
+    ("q7_r80", 80, 7, 32, 0, 300, None),
+    ("q9_r96", 96, 9, 32, 0, 300, None),
+    ("q7_r128", 128, 7, 32, 0, 300, None),
+    ("q9_r129", 129, 9, 128, 0, 300, None),
+    ("q5_r193", 193, 5, 32, 0, 300, None),
+    ("q9_r256", 256, 9, 32, 0, 300, None),
 ]
 CASES = [c + (1,) for c in CASES] + [
     (f"q{ql}_r{r}_hkv2", r, ql, 32, pad, ctx_hi, None, 2)
@@ -256,6 +263,64 @@ def test_dispatch_every_request_count(cus, monkeypatch):
                 assert len(ran) == 1, (cus, hkv, ql, reqs, ran)
 
 
+def test_grouped_blocker(monkeypatch):
+    monkeypatch.setattr(routes, "available", lambda: True)
+    scale = torch.tensor(1.0)
+    for reqs, hkv, lengths in (
+        (64, 2, range(1, 11)), (65, 1, (5, 7, 9)), (65, 2, ()), (256, 1, (5, 7, 9)), (257, 1, ()),
+    ):
+        pool = torch.empty((1, hkv, 32, 2 * D), dtype=torch.uint8)
+        bt = torch.zeros((reqs, 1), dtype=torch.int32)
+        seq = torch.zeros(reqs, dtype=torch.int32)
+        for ql in range(1, 11):
+            q = torch.empty((reqs * ql, hkv * HG, D), dtype=torch.bfloat16)
+            reason = verify_fp8kv_blocker(q, pool, bt, seq, ql, SM_SCALE, scale, scale, torch.empty_like(q))
+            assert (reason is None) == (ql in lengths), (reqs, hkv, ql, reason)
+
+
+def test_grouped_block_table(monkeypatch):
+    monkeypatch.setattr(routes, "available", lambda: True)
+    q = torch.empty((65 * 7, HG, D), dtype=torch.bfloat16)
+    kv = torch.empty((1, 1, 32, 2 * D), dtype=torch.uint8)
+    bt = torch.zeros((65, 3), dtype=torch.int32)
+    seq = torch.zeros(65, dtype=torch.int32)
+    scale = torch.tensor(1.0)
+    for table, lens in ((bt[:-1], seq), (bt[:, :0], seq), (bt[:, 0], seq), (bt, bt[:, :1])):
+        assert verify_fp8kv_blocker(q, kv, table, lens, 7, SM_SCALE, scale, scale, torch.empty_like(q)) is not None
+
+
+@pytest.mark.parametrize("ql", [7, 9])
+@torch.inference_mode()
+def test_grouped_graph_replay(ql):
+    """Replay strided Q with fresh data and entire groups switching between live and padding."""
+    require_gfx950()
+    n = 193
+    pool, bt, seq, q = make_batch(n, ql, 32, 0, 300, torch.Generator().manual_seed(42))
+    qs = torch.empty((n * ql, HG + 2, D), device=q.device, dtype=q.dtype)[:, :HG]
+    qs.copy_(q)
+    out = torch.full_like(q, float("nan"))
+    ks, vs = scales()
+    assert verify_fp8kv_blocker(qs, pool, bt, seq, ql, SM_SCALE, ks, vs, out) is None
+    batch = [pool, bt, seq, qs]
+    launch(batch, ql, out)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        launch(batch, ql, out)
+
+    live = seq.clone()
+    for lo, hi in ((48, 96), (144, n), (0, n), (0, 0)):
+        seq.copy_(live)
+        seq[lo:hi].zero_()
+        qs.normal_()
+        expected = torch.full_like(q, float("nan"))
+        launch([pool, bt, seq, qs.contiguous()], ql, expected)
+        out.fill_(float("nan"))
+        g.replay()
+        assert same_bits(out, expected)
+        assert torch.isnan(out[lo * ql:hi * ql]).all()
+        assert torch.isfinite(out[:lo * ql]).all() and torch.isfinite(out[hi * ql:]).all()
+
+
 @torch.inference_mode()
 def test_q_layouts_refused():
     """Rows that overlap (a row stride below the packed row, or 0 from expand) or are not 16-byte aligned are refused."""
@@ -276,9 +341,7 @@ def test_q_layouts_refused():
 
 @torch.inference_mode()
 def test_warmup_no_compile_after(monkeypatch):
-    """A served query length compiles every kernel / combine tier it reaches (one-request kernel with 4 or 1 waves,
-    combine at 1 or 4 heads, equal-range kernel with either combine): after calls at every power of two up to 64
-    requests, no request count compiles."""
+    """No new compilations after the single-group tiers and the first grouped batch."""
     require_gfx950()
     compiled = []
     real = flyc.compile
@@ -289,15 +352,15 @@ def test_warmup_no_compile_after(monkeypatch):
 
     monkeypatch.setattr(flyc, "compile", counting)
     gen = torch.Generator().manual_seed(7)
-    for ql in (7, 9):
-        full = make_batch(64, ql, 32, 0, 500, gen)
+    for ql in (5, 7, 9):
+        full = make_batch(256, ql, 32, 0, 128, gen)
         pool, bt, seq_lens, q = full
         out = torch.empty_like(q)
-        for reqs in (1, 2, 4, 8, 16, 32, 64):
+        for reqs in (1, 2, 4, 8, 16, 32, 64, 65):
             launch([pool, bt[:reqs], seq_lens[:reqs], q[: reqs * ql]], ql, out[: reqs * ql])
         torch.cuda.synchronize()
         before = len(compiled)
-        for reqs in (3, 5, 12, 17, 24, 31, 33, 48, 63):
+        for reqs in (3, 5, 12, 17, 24, 31, 33, 48, 63, 80, 96, 127, 128, 129, 192, 193, 255, 256):
             launch([pool, bt[:reqs], seq_lens[:reqs], q[: reqs * ql]], ql, out[: reqs * ql])
         torch.cuda.synchronize()
         assert len(compiled) == before, compiled[before:]
