@@ -29,19 +29,19 @@ count (a rank idle in this call still receives the busy ranks' routes: serving p
 
 ## Performance
 
-8 x MI350X, graph replay of 20 distinct inputs, us per call (max over ranks), best of 2 A B B A samples; zipf = Zipf
-1.2 expert popularity. Staged = what a DP + EP deployment runs without it (vLLM's all-gather / reduce-scatter EP): RCCL
-all-gather of the bf16 rows, ids and weights, the single-rank `moe/mxfp4_relu2_norm_h8192_i4096_e32_top8` on every
-gathered token, RCCL reduce-scatter.
+8 x MI355X, graph replay of 20 distinct inputs, us per call (max over ranks), best of 2 samples (staged: 1); zipf =
+Zipf 1.2 expert popularity. Staged = what a DP + EP deployment runs without it (vLLM's all-gather / reduce-scatter
+EP): RCCL all-gather of the bf16 rows, ids and weights, the single-rank `moe/mxfp4_relu2_norm_h8192_i4096_e32_top8` on
+every gathered token, RCCL reduce-scatter.
 
 | T per rank | 1 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 |
 |---|---|---|---|---|---|---|---|---|---|
-| fused uniform | 90 | 198 | 223 | 224 | 224 | 287 | 401 | 651 | 1127 |
-| staged uniform | 130 | 241 | 268 | 293 | 335 | 460 | 838 | 1592 | 3114 |
-| fused zipf | 70 | 166 | 185 | 237 | 319 | 445 | 673 | 1162 | 2168 |
-| staged zipf | 115 | 192 | 267 | 387 | 377 | 545 | 1025 | 1988 | 3972 |
+| fused uniform | 86 | 199 | 199 | 202 | 231 | 254 | 332 | 538 | 972 |
+| fused zipf | 67 | 160 | 168 | 224 | 253 | 357 | 566 | 987 | 1877 |
+| staged uniform | 119 | 230 | 258 | 292 | 339 | 389 | 717 | 1371 | 2669 |
+| staged zipf | 102 | 184 | 260 | 354 | 346 | 443 | 828 | 1594 | 3174 |
 
-1.16-2.76x. From T 32 every local expert is read once per call (1 GB per rank); from T 256 the return of unreduced
+1.15-2.75x. From T 32 every local expert is read once per call (1 GB per rank); from T 256 the return of unreduced
 route rows (T 1024: 134 MB per rank) over xGMI binds.
 
 `w2_rows` (w2 in the row layout; 8 x MI355X, graph replay, two A B B A rounds): -0.6..+0.4% a call at T 1024,
