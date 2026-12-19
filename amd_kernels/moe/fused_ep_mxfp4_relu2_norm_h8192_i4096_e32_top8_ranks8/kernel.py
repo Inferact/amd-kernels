@@ -223,8 +223,8 @@ def _lane0_add(addr, value):
 
 
 def _poll(addr):
-    """Thread 0's first read of the counter at ``addr``, issued before the tile's loads so its latency overlaps them
-    (on the hot tiers it is retired at once): ``_await`` consumes it."""
+    """Thread 0's first read of the counter at ``addr``, issued early so its latency overlaps the route-record loads
+    (off the hot tiers also the tile's first weight loads): ``_await`` consumes it."""
     return _lane0_add(addr, 0)
 
 
