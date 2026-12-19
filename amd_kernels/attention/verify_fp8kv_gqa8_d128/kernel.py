@@ -215,6 +215,8 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
     assert 1 <= ql <= MAX_QL and block_size % CH == 0 and waves in (1, NW)
     QL, BS = ql, block_size
     NT = tiles(QL)
+    # up to 4 query tiles the loop streams KV; with more it is bound by its compute chain, where an early refill pays
+    REFILL_AFTER_QK = NT <= 4
     PF = part_floats(QL)
     LSE0 = QL * HG * D // 2
     O_END = NDT * NT
@@ -422,8 +424,7 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                             s.append(sv)
                     return s
 
-                def finish(chunk, kraw, vbase, o_acc, negm, thr, l_run, masked):
-                    s = scores(chunk, kraw, masked)
+                def finish(chunk, s, vbase, o_acc, negm, thr, l_run, masked):
                     lmax = []
                     need = None
                     for nt in range_constexpr(NT):
@@ -496,9 +497,17 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                     refill = []
                     for j in range_constexpr(NS):
                         kraw, vb = prepare(list(st[L_END + LOADS * j : L_END + LOADS * (j + 1)]), j % 2)
-                        refill.extend(issue(c0 + NS + j, pids[j]))
-                        _fence()
-                        o_a, n_a, t_a, l_a = finish(c0 + j, kraw, vb, o_a, n_a, t_a, l_a, masked)
+                        if fx.const_expr(REFILL_AFTER_QK):
+                            s = scores(c0 + j, kraw, masked)
+                            fx.rocdl.sched_barrier(0)  # the QK MFMAs (the K's last reads) stay above the refill
+                            # the refill goes out once this slot's K is consumed, so it can land in its registers
+                            refill.extend(issue(c0 + NS + j, pids[j]))
+                            _fence()
+                        else:
+                            refill.extend(issue(c0 + NS + j, pids[j]))
+                            _fence()
+                            s = scores(c0 + j, kraw, masked)
+                        o_a, n_a, t_a, l_a = finish(c0 + j, s, vb, o_a, n_a, t_a, l_a, masked)
                         _fence()
                     return o_a + n_a + t_a + l_a + refill + nxt
 
