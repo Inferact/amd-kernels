@@ -55,6 +55,19 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
     def unexpected(*a, **kw):
         raise AssertionError("compile after warm-up")
 
+    def check(tag, out, q, s, tw, ids):
+        """The first ``len(q)`` rows of ``out`` against the reference on the MXFP8 rows ``q`` / ``s``; no NaN."""
+        k = q.shape[0]
+        want = ref.ep_reference(q, s, raws, tw, ids, ns, wl.EPS, fp8_return=fp8)
+        live = want.double().norm(dim=1) > 0
+        if (out[:k][~live] != 0).any():
+            errors.append(f"{tag}: unrouted tokens not zero")
+        cos, row = _cos(out[:k][live], want[live]) if live.any() else (1.0, 1.0)
+        if not (cos >= 0.99999 and row >= 0.9999):
+            errors.append(f"{tag}: cosine {cos:.7f}, worst row {row:.6f}")
+        if torch.isnan(out.float()).any():
+            errors.append(f"{tag}: NaN")
+
     MlirCompiler.compile = unexpected
     try:
         for ci, (kind, counts, bf16, bad_ids) in enumerate(cases):
@@ -89,15 +102,7 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
             k = min(m, CHECKED)
             if k:
                 q, s = ref.quantize_mxfp8(x[:k]) if bf16 else (codes[:k], scales[:k])
-                want = ref.ep_reference(q, s, raws, tw[:k], ids[:k], ns, wl.EPS, fp8_return=fp8)
-                live = want.double().norm(dim=1) > 0
-                if (out[:k][~live] != 0).any():
-                    errors.append(f"{tag}: unrouted tokens not zero")
-                cos, row = _cos(out[:k][live], want[live]) if live.any() else (1.0, 1.0)
-                if not (cos >= 0.99999 and row >= 0.9999):
-                    errors.append(f"{tag}: cosine {cos:.7f}, worst row {row:.6f}")
-                if torch.isnan(out.float()).any():
-                    errors.append(f"{tag}: NaN")
+                check(tag, out, q, s, tw[:k], ids[:k])
         # CUDA graph: replay with new inputs equals the eager run on them, bit for bit
         for graph_counts in graph_cases:
             m = graph_counts[rank]
@@ -124,29 +129,33 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
                     torch.cuda.synchronize()
                     if not torch.equal(gout, base):
                         errors.append(f"rank {rank}: graph of {graph_counts} replay {seed} differs from shuffled")
-        # rows_hint landing in DISPATCH[4] (161..192) must already be compiled by warm_up
+        # rows_hint landing in DISPATCH[4] (161..192): compiled by warm_up, checked as the cases are
         hx, hc, hs = wl.make_tokens(16, 404 + rank, dev)
         hids, htw = wl.make_routes(16, world, "uniform", 404 + rank, dev, epr)
-        ep(hx, None, w, htw, hids, ns, wl.EPS, rows_hint=180, fp8_return=fp8)
-        ep(hc, hs, w, htw, hids, ns, wl.EPS, rows_hint=180, fp8_return=fp8)
-        torch.cuda.synchronize()
+        for args in ((hx, None), (hc, hs)):
+            tag = f"rank {rank} rows_hint 180 {'bf16' if args[1] is None else 'mxfp8'}"
+            out = ep(*args, w, htw, hids, ns, wl.EPS, rows_hint=180, fp8_return=fp8)
+            torch.cuda.synchronize()
+            check(tag, out, hc, hs, htw, hids)
+            if w2_rows:
+                base = ep(*args, shuffled, htw, hids, ns, wl.EPS, rows_hint=180, fp8_return=fp8)
+                torch.cuda.synchronize()
+                if not torch.equal(out, base):
+                    errors.append(f"{tag}: the row layout differs from the shuffled layout")
     finally:
         MlirCompiler.compile = orig
-
-
-UNIFORM = [16] * WORLD
 
 
 @pytest.mark.parametrize("w2_rows", [False, True])
 def test_ranks8_experts32(w2_rows):
     cases = [
-        ("uniform", UNIFORM, True, False),
+        ("uniform", [16, 16, 16, 16, 16, 16, 16, 3], True, False),
         ("uniform", [64] * WORLD, False, True),
         ("skew", [192] * WORLD, True, False),
         ("hot", [0, 5, 300, 64, 1, 0, 128, 33], True, False),
         ("uniform", [768] * WORLD, True, False),
     ]
-    graphs = [[64] * WORLD, [768] * WORLD, [768, 1, 0, 33, 200, 64, 5, 128]]
+    graphs = [[64] * WORLD, [768] * WORLD, [768, 1, 0, 33, 200, 64, 5, 3]]
     run_on_8_gpus(worker, 32, cases, graphs, False, w2_rows, timeout=2400)
 
 
@@ -157,9 +166,9 @@ def test_ranks8_experts33():
 
 @pytest.mark.parametrize("w2_rows", [False, True])
 def test_ranks8_fp8_return(w2_rows):
-    cases = [("uniform", [64] * WORLD, True, True), ("skew", [192] * WORLD, False, False),
+    cases = [("uniform", [64, 64, 64, 3, 64, 64, 64, 64], True, True), ("skew", [192] * WORLD, False, False),
              ("hot", [0, 5, 300, 64, 1, 0, 128, 33], True, False), ("uniform", [1024] * WORLD, True, False)]
-    run_on_8_gpus(worker, 32, cases, [[64] * WORLD, [768, 1, 0, 33, 200, 64, 5, 128]], True, w2_rows, timeout=2400)
+    run_on_8_gpus(worker, 32, cases, [[64] * WORLD, [768, 1, 0, 33, 200, 64, 5, 3]], True, w2_rows, timeout=2400)
 
 
 def test_ranks4_experts32():

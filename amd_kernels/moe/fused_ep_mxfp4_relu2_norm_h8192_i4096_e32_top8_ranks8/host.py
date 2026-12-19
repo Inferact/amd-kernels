@@ -34,7 +34,7 @@ DISPATCH = (
 assert len({cfg[5] for _, cfg in DISPATCH}) == 1
 # w2 in the row layout (``ExpertWeights.w2_rows``): the same tiers; the weights share the GEMM2 activation ring's stages
 # (an own 4-stage ring on the bm-16 tiers), so its stage count also sizes the weight ring's LDS.
-# Last tier 4 stages, not 6: 0.8 % faster at T 1024 and 49 KiB less LDS (benchmark_experts.py --w2-rows on).
+# Last tier 4 stages, not 6: 0.8 % faster at T 1024 and 48 KiB less LDS (benchmark_experts.py --w2-rows on).
 DISPATCH_W2R = DISPATCH[:-1] + ((MAX_TOKENS, DISPATCH[-1][1][:7] + (4,) + DISPATCH[-1][1][8:]),)
 
 
