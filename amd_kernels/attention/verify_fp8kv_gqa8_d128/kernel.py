@@ -196,11 +196,6 @@ def _cvt8(lo_word, hi_word):
     return _raw(fx.Vector.from_elements(parts, fx.Int32).bitcast(fx.BFloat16))
 
 
-def _global_load16(addr):
-    ptr = _llvm.IntToPtrOp(_ir.Type.parse("!llvm.ptr<1>"), _raw(addr)).result
-    return _llvm.LoadOp(T.vec(4, T.i32), ptr, alignment=16).result
-
-
 def _v2(x):
     return fx.Vector.from_elements([fx.Float32(x), fx.Float32(x)], fx.Float32)
 
@@ -300,8 +295,8 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
         btr = buffer_ops.create_buffer_resource_from_addr(arg_bt, num_records_bytes=fx.Int64(0x7FFFFFF0))
         head = arg_cache + fx.Int64(kvh * i32_head_b)
         page_b = fx.Int64(i32_page_b)
-        # K: key 16 mt + li of a chunk, dims 64 hh + 16 g .. + 16 (bytes)
-        k_lanes = [head + fx.Int64(li * TOK_B + hh * HD2 + g * 16) for hh in range_constexpr(2)]
+        # KV byte offsets within a chunk. K: key 16 mt + li, dims 64 hh + 16 g .. + 16
+        k_offs = [li * TOK_B + hh * HD2 + g * 16 for hh in range_constexpr(2)]
         # V: lane l stages keys lane // 4 + 16 u (permuted so the transposed reads see 8-key runs), 16 B of
         # dims 64 hh + 16 (l % 4 ^ key bits) .. + 16
         v_keys = []
@@ -310,12 +305,12 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
             gp = kp // 8
             ip = kp % 8
             v_keys.append((ip < 4).select(gp * 4 + ip, gp * 4 + ip + 12))
-        v_lanes = []
+        v_offs = []
         for hh in range_constexpr(2):
             for u in range_constexpr(2):
                 kp = lane // 4 + 16 * u
                 logical = fx.Int32(arith.xori(_raw(lane % 4), _raw((kp // 4) % 4)))
-                v_lanes.append(head + fx.Int64(v_keys[u] * TOK_B + D + hh * HD2 + logical * 16))
+                v_offs.append(v_keys[u] * TOK_B + D + hh * HD2 + logical * 16)
         lds_base = w * WAVE_B
 
         lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
@@ -364,29 +359,30 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                 def clamp(chunk):
                     return (chunk < last_chunk).select(chunk, last_chunk)
 
-                def issue(chunk_clamped, pid):
-                    base = fx.Int64(pid) * page_b + fx.Int64(((chunk_clamped % (BS // CH)) * CH) * TOK_B)
+                def issue(chunk, pid):
+                    # one descriptor per chunk, sized to the chunk's keys below seq_len and empty past the wave's
+                    # range: keys out of range read zero and chunks past the range make no memory request
+                    chunk_c = clamp(chunk)
+                    pid_s = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(pid)))
+                    base = head + fx.Int64(pid_s) * page_b + fx.Int64(((chunk_c % (BS // CH)) * CH) * TOK_B)
+                    keys = seq_len - chunk * CH
+                    keys = (keys < CH).select(keys, fx.Int32(CH))
+                    keys = (chunk < end).select(keys, fx.Int32(0))
+                    kv = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=keys * TOK_B)
                     loads = []
                     for mt in range_constexpr(2):
                         for hh in range_constexpr(2):
-                            loads.append(_global_load16(k_lanes[hh] + base + fx.Int64(16 * mt * TOK_B)))
+                            loads.append(buffer_ops.buffer_load(
+                                kv, k_offs[hh] // 4, vec_width=4, dtype=fx.Int32, soffset_bytes=16 * mt * TOK_B
+                            ))
+                    _fence()  # K ahead of V: a wait on the K registers leaves V in flight
                     for idx in range_constexpr(4):
-                        loads.append(_global_load16(v_lanes[idx] + base))
+                        loads.append(buffer_ops.buffer_load(kv, v_offs[idx] // 4, vec_width=4, dtype=fx.Int32))
                     return loads
 
-                def prepare(chunk, loaded, stage, masked):
+                def prepare(loaded, stage):
                     kraw = loaded[:4]
                     vraw = loaded[4:]
-                    if fx.const_expr(masked):
-                        zero = fx.full(4, 0, fx.Int32)
-                        vraw_new = []
-                        for hh in range_constexpr(2):
-                            for u in range_constexpr(2):
-                                keep = chunk * CH + v_keys[u] < seq_len
-                                vraw_new.append(
-                                    _raw(keep.select(fx.Vector(vraw[hh * 2 + u], shape=4, dtype=fx.Int32), zero))
-                                )
-                        vraw = vraw_new
                     vbase = lds_base + stage * (CH * D)
                     for hh in range_constexpr(2):
                         for u in range_constexpr(2):
@@ -499,8 +495,8 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                     nxt = [_raw(page_id(clamp(c0 + 2 * NS + j))) for j in range_constexpr(NS)]
                     refill = []
                     for j in range_constexpr(NS):
-                        kraw, vb = prepare(c0 + j, list(st[L_END + LOADS * j : L_END + LOADS * (j + 1)]), j % 2, masked)
-                        refill.extend(issue(clamp(c0 + NS + j), pids[j]))
+                        kraw, vb = prepare(list(st[L_END + LOADS * j : L_END + LOADS * (j + 1)]), j % 2)
+                        refill.extend(issue(c0 + NS + j, pids[j]))
                         _fence()
                         o_a, n_a, t_a, l_a = finish(c0 + j, kraw, vb, o_a, n_a, t_a, l_a, masked)
                         _fence()
@@ -529,10 +525,10 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                     q_put.append((item, full, Q0 + r_q * QROW_B + piece * 16,
                                   buffer_ops.buffer_load(qr, src // 2, vec_width=4, dtype=fx.Int32)))
                 _fence()
+                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
                 slots0 = []
                 for j in range_constexpr(NS):
-                    slots0.extend(issue(clamp(begin + j), pid0[j]))
-                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
+                    slots0.extend(issue(begin + j, pid0[j]))
                 _fence()
                 # the partials' arguments are needed from here on (not preloaded)
                 pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
