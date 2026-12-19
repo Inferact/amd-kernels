@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Graph replay of the sorted launches at decode token counts (``host._use_sorted_decode``) per tile config, A B B A
-against ``host.SORTED_DECODE_CONFIG`` over ``--layers`` weight sets; median us per call."""
+"""Graph replay of the sorted launches at decode token counts (``host._use_sorted_decode``) per tile config and column
+tile rotation, A B B A against ``host.SORTED_DECODE_CONFIG`` as shipped (rotated) over ``--layers`` weight sets; median
+us per call."""
 import argparse
 import statistics
 
@@ -38,18 +39,18 @@ def make_inputs(dist, n, seed):
     return xc, xs, glob, wt, torch.empty((n, 8192), dtype=torch.bfloat16, device="cuda")
 
 
-def call(cfg, w, ns, inputs):
+def call(cfg, rotate, w, ns, inputs):
     xc, xs, ids, wt, out = inputs
-    return host._experts_prefill_fused(xc, xs, w, wt, ids, ns, EPS, out, RANK_OFFSET, cfg)
+    return host._experts_prefill_fused(xc, xs, w, wt, ids, ns, EPS, out, RANK_OFFSET, cfg, rotate=rotate)
 
 
-def graph_of(cfg, ws, ns, inputs):
-    call(cfg, ws[0], ns, inputs[0])  # compiles and allocates the counters before capture
+def graph_of(cfg, rotate, ws, ns, inputs):
+    call(cfg, rotate, ws[0], ns, inputs[0])  # compiles and allocates the counters before capture
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         for w, x in zip(ws, inputs):
-            call(cfg, w, ns, x)
+            call(cfg, rotate, w, ns, x)
     for _ in range(3):
         graph.replay()
     torch.cuda.synchronize()
@@ -71,6 +72,7 @@ def main():
     p.add_argument("--tokens", default="288,360,448")
     p.add_argument("--dist", default="skew")
     p.add_argument("--configs", help="comma-separated, as CANDIDATES (default: CANDIDATES)")
+    p.add_argument("--rotate", default="1", help="comma-separated 0 / 1: candidate column tiles rotated by expert id")
     p.add_argument("--layers", type=int, default=8, help="distinct weight sets, one call each per graph")
     p.add_argument("--rounds", type=int, default=5, help="A B B A passes")
     p.add_argument("--replays", type=int, default=20)
@@ -82,11 +84,11 @@ def main():
     for dist in a.dist.split(","):
         for n in [int(t) for t in a.tokens.split(",")]:
             inputs = [make_inputs(dist, n, 1000 * n + layer) for layer in range(a.layers)]
-            shipped = graph_of(host.SORTED_DECODE_CONFIG, ws, ns, inputs)
-            for cfg in cfgs:
-                label = ":".join(str(int(v)) for v in cfg)
+            shipped = graph_of(host.SORTED_DECODE_CONFIG, True, ws, ns, inputs)
+            for cfg, rotate in [(c, bool(int(r))) for c in cfgs for r in a.rotate.split(",")]:
+                label = ":".join(str(int(v)) for v in cfg) + f" r{int(rotate)}"
                 try:
-                    graph = graph_of(cfg, ws, ns, inputs)
+                    graph = graph_of(cfg, rotate, ws, ns, inputs)
                 except Exception as e:  # noqa: BLE001 - a combination the kernel rejects is skipped
                     print(f"{dist:>8} {n:4d} {label:<24} skipped: {type(e).__name__}: {str(e)[:100]}", flush=True)
                     continue

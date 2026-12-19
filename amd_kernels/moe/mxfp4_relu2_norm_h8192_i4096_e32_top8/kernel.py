@@ -258,7 +258,8 @@ def _signal(addr):
 
 
 @functools.cache
-def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, ks=1, afull=False, mask_out=False):
+def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, ks=1, afull=False, mask_out=False,
+                rotate=False):
     """The GEMM1 tile body ``tile(base, rb, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows, nmb, ready)`` of workgroup
     ``rb`` (``base`` its LDS), and its columns per workgroup and LDS bytes. ``nbuf`` > 0: the activation rows of the
     block stream through an ``nbuf``-stage LDS ring by async DMA (gathered by token, written in MFMA fragment order)
@@ -267,7 +268,8 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
     cached, so that the blocks running at the same time share them in L2. ``ks``: 128-K steps per ring stage (one
     barrier per stage). ``afull``: a DMA slot holds 8 whole 128-byte row segments (one cache line each) with the
     16-byte chunks of row ``r`` (in its 16-row tile) rotated by ``chunk ^ (r >> 1)``, so the fragment reads stay free of
-    bank conflicts; otherwise a slot holds 16 rows x 64 bytes (two slots per line)."""
+    bank conflicts; otherwise a slot holds 16 rows x 64 bytes (two slots per line). ``rotate``: workgroup ``rb`` runs
+    column tile ``(rb + expert) & (I / tn - 1)`` of its block (``I / tn`` is a power of two, so the mask wraps)."""
     assert ks == 1 or nbuf > 0 and bm >= 32
     assert not afull or nbuf > 0 and bm >= 32
     # mask_out: the block's live mask, one dword per 32 columns after the ``rows`` x 4096 codes of ``Q``
@@ -277,6 +279,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
     nw = nwv // kw
     tn, kt, mr = nw * 16 * ni, KT1 // kw, bm // 16
     assert kt % 2 == 0 and I % tn == 0  # one weight-scale word covers two K steps
+    assert not rotate or (I // tn) & (I // tn - 1) == 0
     sag = 4 if kt % 4 == 0 else 2  # K steps per activation-scale load
     nacc = mr * ni
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
@@ -298,6 +301,8 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
             e_prev = fx.Int32(EIDS[(mb > 0).select(mb - 1, mb)])
             e_next = fx.Int32(EIDS[(mb + 1 < nmb).select(mb + 1, mb)])
         expert = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(e_raw)))
+        if const_expr(rotate):
+            nb = (nb + expert) & (I // tn - 1)
 
         def run(wcm):
                 col = nb * tn + nk * 16 * ni
@@ -541,7 +546,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
 
 @functools.cache
 def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot=False, nwv=4, ne=E, sorted_out=False,
-                row_ssq=False, w2r=0, nbw=3, skip=False):
+                row_ssq=False, w2r=0, nbw=3, skip=False, rotate=False):
     """The GEMM2 tile body ``tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows, nmb, ready, done)`` of
     workgroup ``rb`` and its LDS bytes. ``nbuf`` > 0: the intermediate rows stream through an ``nbuf``-stage LDS ring
     by async DMA. ``signal`` = GEMM1's tiles per block (> 0): the tile waits for them at ``ready`` after its weight
@@ -551,11 +556,14 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
     (``OUT`` ``[rows, 8192]``, addressed per block from a 64-bit base), and ``done`` is the address of the fp32 square
     sums ``[rows, 8192 / tn]`` of each row's bf16 values over this tile's columns. ``row_ssq``: the same square sums
     per slot row (one per ``SSQ_COLS`` columns), written through after the ``m * 8`` slot rows of ``OUT``.
+    ``rotate``: workgroup ``rb`` runs column tile ``(rb + expert) & (8192 / tn - 1)`` of its block (a mask: ``tn`` is
+    a power of two).
 
     ``w2r`` 1: w2's codes in the row layout (module docstring), the scales shuffled as for ``w2r`` 0. Each 128-K step's
     ``128 x tn / 2`` bytes go through an ``nbw``-stage LDS ring (the same DMA count on every path); the 16-byte chunks
     of a K row are rotated per row pair."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
+    assert not rotate or (H // tn) & (H // tn - 1) == 0
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
     tpr = tn // 8  # threads of an output row, 16 bytes each
@@ -593,6 +601,8 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
             e_next = fx.Int32(EIDS[(mb + 1 < nmb).select(mb + 1, mb)])
         nr = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(nv_raw)))
         expert = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(e_raw)))
+        if const_expr(rotate):
+            nb = (nb + expert) & (H // tn - 1)
 
         def run(wcm):
             ar = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=rows * I)

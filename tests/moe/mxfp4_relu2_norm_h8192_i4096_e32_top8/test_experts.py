@@ -45,17 +45,28 @@ def test_sorted_decode_dispatch(n, ne, sorted_decode):
     assert host._use_sorted_decode(n, ne, torch.device("cuda")) is sorted_decode
 
 
-@pytest.mark.parametrize("n", [257, 387, 405, 423, 448])
+def counters_reset(device):
+    return not any(c.any() for c in (host.ready_counters(device),
+                                     *(host.prefill_ready_counters(device, cfg[0])
+                                       for cfg in (host.SORTED_DECODE_CONFIG, host.PREFILL_CONFIG))))
+
+
+@pytest.mark.parametrize("n,dist", [(257, "uniform"), (387, "uniform"), (405, "uniform"), (423, "uniform"),
+                                    (448, "uniform"), (448, "skew"), (257, "local"), (448, "local"), (333, "few"),
+                                    (288, "none")])
 @torch.inference_mode()
-def test_sorted_decode_matches_slots(experts, n):
-    """Sorted GEMMs must preserve the decode reduction order for global and repeated ids."""
+def test_sorted_decode_matches_slots(experts, n, dist):
+    """Sorted GEMMs must preserve the decode reduction order for global and repeated ids, from no valid rows (every
+    block past them) to dense routing, and leave their ready counters at zero."""
     _, w, ns = experts
     g = torch.Generator(device="cuda").manual_seed(n)
     x = torch.randn((n, 8192), device="cuda", generator=g).bfloat16()
     xc, xs = ref.quantize_mxfp8(x)
-    ids, wt = make_routes(n, seed=n)
+    ids, wt = make_routes(n, "local" if dist in ("few", "none") else dist, seed=n)
     ids[::5] = -1
     ids[1::5, :2] = 0
+    if dist in ("few", "none"):
+        ids[3 if dist == "few" else 0:] = -1
     slots = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True)
     expected = host.combine_slots(slots, ids, wt, ns, EPS)
     glob = torch.where(ids < 0, 7, ids + 96)
@@ -64,6 +75,7 @@ def test_sorted_decode_matches_slots(experts, n):
         out.fill_(float("nan"))
         got = mxfp4_experts(act, scales, w, wt, glob, ns, EPS, out=out, expert_offset=96)
         assert got is out and torch.equal(got, expected)
+        assert counters_reset(x.device)
 
 
 @pytest.mark.parametrize("dist", ["uniform", "skew", "local"])
@@ -84,7 +96,7 @@ def test_matches_reference_and_repeats(experts, n, dist):
         assert torch.equal(got, combined)
     else:
         assert torch.equal(got, combined) or cosine(got, combined) >= 0.999999
-    assert not host.ready_counters(xc.device).any()
+    assert counters_reset(xc.device)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         replayed = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS)
