@@ -871,6 +871,11 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                             part = fx.math.fma(x, x, part)
                 for sh in range_constexpr(tpr.bit_length() - 1):
                     part = part + part.shuffle_xor(1 << sh, 64)
+                if const_expr(rr == 0):
+                    # every earlier load of the tile is complete before the first remote store: after it only stores
+                    # are outstanding, and vmcnt counts a store until its write is acknowledged, so a wait placed
+                    # between the passes' stores would wait for remote write acks
+                    fx.rocdl.s_waitcnt(vmcnt=0)
                 if ok:
                     if const_expr(fp8_ret):
                         _store64_sys(dst + nb * tn + col,
