@@ -472,19 +472,24 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                     out = [_raw(x) for x in o_acc]
                     kp = g * 8 + li // 2
                     swz = (kp // 4) % 4
-                    for hh in range_constexpr(2):
-                        hbase = vbase + hh * (CH * HD2)
-                        for mt4 in range_constexpr(4):
-                            dt = hh * 4 + mt4
-                            phys = fx.Int32(arith.xori(_raw(fx.Int32(mt4)), _raw(swz)))
-                            addr = hbase + kp * HD2 + phys * 16 + (li % 2) * 8
-                            raw = _rocdl.ds_read_tr8_b64(T.vec(2, T.i32), fx.to_llvm_ptr(vptr + fx.Int64(addr))).result
-                            pair = fx.Vector(raw, shape=2, dtype=fx.Int32)
-                            vf = _cvt8(pair[0], pair[1])
-                            for nt in range_constexpr(NT):
-                                out[dt * NT + nt] = fx.rocdl.mfma_f32_16x16x32_bf16(
-                                    T.f32x4, [vf, pf[nt], out[dt * NT + nt], 0, 0, 0]
-                                )
+
+                    def v_read(dt):
+                        hh, mt4 = dt // 4, dt % 4
+                        phys = fx.Int32(arith.xori(_raw(fx.Int32(mt4)), _raw(swz)))
+                        addr = vbase + hh * (CH * HD2) + kp * HD2 + phys * 16 + (li % 2) * 8
+                        return _rocdl.ds_read_tr8_b64(T.vec(2, T.i32), fx.to_llvm_ptr(vptr + fx.Int64(addr))).result
+
+                    # the next V tile's read goes out before this tile's MFMAs, so its LDS latency overlaps them
+                    raw = v_read(0)
+                    for dt in range_constexpr(NDT):
+                        pair = fx.Vector(raw, shape=2, dtype=fx.Int32)
+                        if fx.const_expr(dt + 1 < NDT):
+                            raw = v_read(dt + 1)
+                        vf = _cvt8(pair[0], pair[1])
+                        for nt in range_constexpr(NT):
+                            out[dt * NT + nt] = fx.rocdl.mfma_f32_16x16x32_bf16(
+                                T.f32x4, [vf, pf[nt], out[dt * NT + nt], 0, 0, 0]
+                            )
                     return out, [_raw(x) for x in negm], [_raw(x) for x in thr], l_out
 
                 def group_step(c0, st, masked):
