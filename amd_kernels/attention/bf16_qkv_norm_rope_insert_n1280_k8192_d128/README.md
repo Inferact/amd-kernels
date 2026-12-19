@@ -13,7 +13,8 @@ cross-workgroup hand-off; `norm_rope_insert.py` is the tail alone on a bf16 qkv 
 
 ## Entry points
 - `qkv_norm_rope_insert`: the whole prologue, 1-512 rows (an `amd_kernels.warm_up` entry, modes: sliding / global x
-  block size); the tile per row count is `host.CONFIGS`.
+  block size); the tile per row count is `host.CONFIGS`; launches that share a workspace (one per device and stream; a
+  graph uses its capture stream's) must not overlap (`host._workspace`).
 - `norm_rope_insert`: the tail in place on a bf16 qkv [M, 1280] (any M).
 - `pack_weight`: the weight layout. Family entry: `amd_kernels.attention.bf16_qkv_norm_rope_insert`.
 
@@ -21,12 +22,12 @@ cross-workgroup hand-off; `norm_rope_insert.py` is the tail alone on a bf16 qkv 
 One MI355X, graph replay over 39 cold weight copies (> 800 MB, HBM every call), min us per call. Chain = vLLM today:
 vLLM's unquantized GEMM + `fused_qk_norm_rope` + `reshape_and_cache_flash`.
 
-| M | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 192 | 224 | 288 | 336 | 384 | 448 | 512 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| sliding: chain | 15.70 | 12.81 | 13.33 | 14.55 | 17.59 | 18.03 | 20.67 | 21.05 | 20.83 | 26.59 | 26.10 | 26.75 | 29.54 | 31.15 |
-| sliding: this | 7.54 | 7.89 | 9.26 | 11.29 | 11.39 | 13.03 | 13.98 | 15.88 | 17.80 | 19.76 | 19.58 | 22.19 | 22.84 | 26.99 |
-| global: chain | 16.35 | 13.33 | 13.95 | 15.15 | 17.99 | 18.41 | 20.96 | 21.47 | 21.19 | 27.33 | 27.22 | 27.27 | 30.12 | 31.65 |
-| global: this | 7.57 | 8.11 | 9.40 | 11.53 | 11.40 | 13.44 | 14.69 | 16.40 | 18.39 | 20.22 | 19.82 | 23.03 | 23.18 | 27.52 |
+| M | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 192 | 224 | 288 | 336 | 384 | 432 | 448 | 480 | 512 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| sliding: chain | 15.70 | 12.81 | 13.33 | 14.55 | 17.59 | 18.03 | 20.67 | 21.05 | 20.87 | 26.53 | 26.02 | 26.67 | 29.41 | 29.50 | 30.00 | 31.24 |
+| sliding: this | 7.54 | 7.89 | 9.26 | 11.29 | 11.39 | 13.03 | 13.98 | 15.88 | 15.37 | 17.04 | 18.62 | 20.39 | 22.81 | 22.95 | 24.54 | 27.01 |
+| global: chain | 16.35 | 13.33 | 13.95 | 15.15 | 17.99 | 18.41 | 20.96 | 21.47 | 21.24 | 27.32 | 27.06 | 27.53 | 29.92 | 30.19 | 30.68 | 31.79 |
+| global: this | 7.57 | 8.11 | 9.40 | 11.53 | 11.40 | 13.44 | 14.69 | 16.40 | 15.56 | 17.21 | 18.79 | 20.41 | 23.05 | 23.11 | 25.27 | 27.54 |
 
 ## Tests
 ```bash

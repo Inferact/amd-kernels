@@ -12,7 +12,8 @@ from .kernel import DUMMY_OFF, N, K, compile_qkv_norm_rope_insert, counter_words
 from .norm_rope_insert import compile_norm_rope_insert
 
 MAX_ROWS = 512
-# rows (upper bound) -> (mt, wn, wk, ng, s, depth, ring), the fastest tile per tier (sweep_tiles.py in benchmarks/)
+# rows (upper bound) -> (mt, wn, wk, ng, s, depth, ring[, dist]), the fastest tile per tier (sweep_tiles.py in
+# benchmarks/ times every tier's tile); dist: kernel.py
 CONFIGS = [
     (8, (1, 2, 4, 1, 4, 4, 3)),
     (16, (1, 1, 4, 2, 4, 8, 6)),
@@ -23,9 +24,13 @@ CONFIGS = [
     (128, (3, 4, 2, 1, 4, 12, 2)),
     (160, (3, 4, 1, 1, 4, 8, 6)),
     (192, (4, 4, 2, 1, 4, 8, 3)),
-    (256, (6, 4, 2, 1, 4, 4, 3)),
-    (384, (4, 4, 2, 1, 2, 4, 3)),
-    (448, (5, 4, 2, 1, 2, 4, 3)),
+    (240, (5, 8, 1, 1, 8, 8, 4, True)),
+    (288, (6, 8, 1, 1, 8, 4, 4, True)),
+    (336, (7, 8, 1, 1, 8, 4, 4, True)),
+    (384, (8, 8, 1, 1, 8, 4, 3, True)),
+    (432, (9, 8, 1, 1, 8, 4, 3, True)),
+    (448, (5, 4, 2, 1, 2, 4, 3)),  # three dist tiles pad 433-448 rows to 480; four take a second dispatch round
+    (480, (10, 8, 1, 1, 8, 4, 3, True)),
     (MAX_ROWS, (6, 4, 2, 1, 2, 4, 3)),
 ]
 _WORKSPACE: dict = {}
@@ -48,7 +53,7 @@ def config_for(m: int) -> tuple:
 
 def _workspace(dev, stream, slab_n: int):
     """The (slab, counters) of one device and stream, sized for every row count of ``CONFIGS`` (the counters reset
-    themselves)."""
+    themselves). Graphs captured on one stream share it: replay them one at a time (kernel.py, ``dist``)."""
     ws = _WORKSPACE.get((dev, stream))
     if ws is None or ws[0].numel() < slab_n:
         assert ws is None or not torch.cuda.is_current_stream_capturing(), "workspace grows inside graph capture"
@@ -61,7 +66,7 @@ def _workspace(dev, stream, slab_n: int):
 
 @functools.cache
 def _kernel(cfg: tuple, sliding: bool, block_size: int):
-    return compile_qkv_norm_rope_insert(*cfg, sliding, block_size)
+    return compile_qkv_norm_rope_insert(*cfg[:7], sliding, block_size, dist=len(cfg) > 7 and cfg[7])
 
 
 def _run(exe, *args):
@@ -90,7 +95,7 @@ def _qkv_norm_rope_insert(x, wp, out, positions, slots, cos_sin_cache, q_weight,
     mtiles = -(-m // (16 * mt))
     assert m <= MAX_ROWS, m
     slab, cnt = _workspace(x.device, torch.cuda.current_stream().cuda_stream, slab_floats(mt, cfg[4], mtiles))
-    exe = _kernel(cfg[:7], sliding, k_cache.shape[1])
+    exe = _kernel(cfg, sliding, k_cache.shape[1])
     es = k_cache.element_size()
     st = torch.cuda.current_stream()
     _run(exe, x.data_ptr(), wp.data_ptr(), out.data_ptr(), slab.data_ptr(), cnt.data_ptr(), m,
