@@ -13,7 +13,8 @@ bits = struct.unpack("<i", struct.pack("<f", 2.828))[0]
 bias = (torch.randn(256, device=dev) * 0.05).float()
 ws = [shuffle_weight((torch.randn(256, 8192, device=dev) * 0.02).to(torch.bfloat16)) for _ in range(80)]
 splits = [(8, 1), (16, 1), (32, 1), (8, 2), (16, 2), (32, 2), (8, 4), (16, 4), (8, 8), (16, 8)]
-for m in [int(v) for v in sys.argv[1:]] or [7, 28, 56, 72, 112, 144, 224, 288]:
+LDS_X_MAX = 144 * 1024  # of the 160 KiB LDS: the x tile's bytes, the rest (sort table, bias) stays under 16 KiB
+for m in [int(v) for v in sys.argv[1:]] or [7, 28, 56, 72, 112, 144, 224, 288, 304, 336, 384, 448]:
     mt = (m + 15) // 16; bm = 16 if m <= 256 else 32; rows = max_blocks(m, bm) * bm
     x = torch.randn(m, 8192, device=dev).to(torch.bfloat16)
     xq = torch.empty(m, 8192, dtype=torch.uint8, device=dev); xs = torch.empty(m, 256, dtype=torch.uint8, device=dev)
@@ -24,12 +25,12 @@ for m in [int(v) for v in sys.argv[1:]] or [7, 28, 56, 72, 112, 144, 224, 288]:
     for sp in splits:
         ks, ms = sp
         mtp = -(-mt // ms)
-        if 4 * ks * ms > 256 or mtp * 16 * 2 * (128 // ks) * 64 > 96 * 1024 or (D.grid(mt, sp) // 4) * 3 * 4 < 16 * mt:
+        if 4 * ks * ms > 256 or mtp * 16 * 2 * (128 // ks) * 64 > LDS_X_MAX or (D.grid(mt, sp) // 4) * 3 * 4 < 16 * mt:
             continue
         part = torch.zeros(D.partial_bytes(mt, sp), dtype=torch.uint8, device=dev); flags = torch.zeros(D.FLAG_WORDS, dtype=torch.int32, device=dev)
         exe = D.compile_route_decode(mt, bm, 0, sp)
         f = lambda w: _run_compiled(exe, x.data_ptr(), w.data_ptr(), bias.data_ptr(), part.data_ptr(), flags.data_ptr(), xq.data_ptr(), xs.data_ptr(),
                                     tw.data_ptr(), ti.data_ptr(), sid.data_ptr(), swt.data_ptr(), eid.data_ptr(), nv.data_ptr(), m, 64, bits, rows, torch.cuda.current_stream())
         f(ws[0]); torch.cuda.synchronize()
-        out += f" {ks}x{ms}={timing([lambda w=w: f(w) for w in ws])[0]:6.2f}"
+        out += f" {ks}x{ms}={timing([lambda w=w: f(w) for w in ws]):6.2f}"
     print(out, flush=True)
