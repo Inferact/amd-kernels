@@ -23,6 +23,9 @@ MAX_CALL_TOKENS = prefill.MAX_TOKENS
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, waves per workgroup, whole-line activation DMA, K steps per GEMM1
 # stage); measured at 2K-32K tokens: benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_prefill.py
 PREFILL_CONFIG = (64, 3, 4, 3, 512, 3, 3, 8, True, 1)
+# the same fields for the decode-size sorted launches (``_use_sorted_decode``); with the decode combine tree outputs do
+# not depend on its GEMM2 tile width; measured at 288-448 tokens: sweep_sorted_decode.py in benchmarks/
+SORTED_DECODE_CONFIG = (32, 4, 4, 4, 256, 4, 4, 4, True, 1)
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weight loads for experts with several blocks (1 GEMM2,
 # 2 GEMM1, 3 both), waves per workgroup, tokens per combine workgroup);
@@ -314,7 +317,8 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
-        return _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
+        return _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset,
+                                      SORTED_DECODE_CONFIG if n <= PREFILL_ABOVE else PREFILL_CONFIG)
     cfg = config_for(n, w.w2_rows)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
