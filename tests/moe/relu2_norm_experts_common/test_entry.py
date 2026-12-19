@@ -84,6 +84,19 @@ def test_reasons(weights):
     big_tw = torch.ones(1025, 8, device="cuda", dtype=torch.float32)
     assert "return_slots requires" in relu2_norm_experts_blocker(big_x, None, w, big_tw, big_ids, ns, wl.EPS,
                                                                  return_slots=True)
+    from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import kernel as K
+
+    rt = torch.zeros(K.T_WORDS, dtype=torch.int32, device="cuda")
+    assert relu2_norm_experts_blocker(x, None, w, tw, ids, ns, wl.EPS, expert_offset=K.RING_BLOCK,
+                                      ring_tables=rt, ring_layer=0) is None
+    assert "ring_tables" in relu2_norm_experts_blocker(x, None, w, tw, ids, ns, wl.EPS, ring_tables=rt[:10])
+    assert "ring_tables" in relu2_norm_experts_blocker(x, None, w, tw, ids, ns, wl.EPS, ring_tables=rt.float())
+    assert "ring_layer" in relu2_norm_experts_blocker(x, None, w, tw, ids, ns, wl.EPS,
+                                                      ring_tables=rt, ring_layer=K.RING_LAYERS)
+    assert "expert_offset" in relu2_norm_experts_blocker(x, None, w, tw, ids, ns, wl.EPS,
+                                                         expert_offset=1, ring_tables=rt)
+    assert "local experts" in relu2_norm_experts_blocker(x, None, w.first(16), tw, ids, ns[:16], wl.EPS,
+                                                         ring_tables=rt)
 
 
 def test_expert_parallel_reasons():

@@ -32,6 +32,10 @@ DISPATCH = (
 # the owner's inbox, and the owner's _reduce_tile reads H // tn2 partials using its own tier's tn2. Ranks with unequal
 # token counts may pick different DISPATCH tiers, so every tier must share one tn2.
 assert len({cfg[5] for _, cfg in DISPATCH}) == 1
+# w2 in the row layout (``ExpertWeights.w2_rows``): the same tiers; the weights share the GEMM2 activation ring's stages
+# (an own 4-stage ring on the bm-16 tiers), so its stage count also sizes the weight ring's LDS.
+# Last tier 4 stages, not 6: 0.8 % faster at T 1024 and 48 KiB less LDS (benchmark_experts.py --w2-rows on).
+DISPATCH_W2R = DISPATCH[:-1] + ((MAX_TOKENS, DISPATCH[-1][1][:7] + (4,) + DISPATCH[-1][1][8:]),)
 
 
 def sized_tokens(m: int, rows_hint=None) -> int:
@@ -48,8 +52,8 @@ def sized_tokens(m: int, rows_hint=None) -> int:
     return s
 
 
-def config_for(n_tokens: int):
-    return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
+def config_for(n_tokens: int, w2_rows: bool = False):
+    return next(cfg for bound, cfg in (DISPATCH_W2R if w2_rows else DISPATCH) if n_tokens <= bound)
 
 
 def _eps_bits(eps: float) -> int:
@@ -65,6 +69,7 @@ class ExpertWeights:
     w1_scale: torch.Tensor
     w2: torch.Tensor
     w2_scale: torch.Tensor
+    w2_rows: bool = False  # w2 codes in ``moe/mxfp4_relu2_norm_h8192_i4096_e32_top8``'s row layout; scales shuffled
 
     @classmethod
     def from_row_major(cls, w1, w1_scale, w2, w2_scale) -> "ExpertWeights":
@@ -84,10 +89,12 @@ class ExpertWeights:
         )
 
     @classmethod
-    def from_shuffled(cls, w1, w1_scale, w2, w2_scale) -> "ExpertWeights":
-        """Tensors already in those layouts (vLLM's AITER MXFP4 MoE weights): uint8 views, no copy."""
+    def from_shuffled(cls, w1, w1_scale, w2, w2_scale, w2_rows=False) -> "ExpertWeights":
+        """Tensors already in those layouts (vLLM's AITER MXFP4 MoE weights): uint8 views, no copy. ``w2_rows``: w2's
+        codes already re-laid to the row layout (``moe/mxfp4_relu2_norm_h8192_i4096_e32_top8``'s
+        ``w2_shuffled_to_rows_``)."""
         u8 = torch.uint8
-        return cls(w1.view(u8), w1_scale.view(u8), w2.view(u8), w2_scale.view(u8))
+        return cls(w1.view(u8), w1_scale.view(u8), w2.view(u8), w2_scale.view(u8), w2_rows)
 
 
 class _IpcHandle(ctypes.Structure):
@@ -166,10 +173,11 @@ class ExpertParallel:
 
     def warm_up(self, w: ExpertWeights, fp8_return: bool = False) -> None:
         """A collective before graph capture: runs every variant (token-count tier x MXFP8 / bf16 rows) once on batches
-        nobody routes, so nothing compiles while serving; ``fp8_return`` as the calls will use it."""
+        nobody routes, so nothing compiles while serving; ``fp8_return`` as the calls will use it, and ``w``'s w2
+        layout (``w2_rows``) as theirs."""
         dev = self.device
         seen = {}
-        for bound, cfg in DISPATCH:
+        for bound, cfg in DISPATCH_W2R if getattr(w, "w2_rows", False) else DISPATCH:
             seen.setdefault(cfg, bound)
         scale = torch.zeros((self.epr * self.world, H), dtype=torch.float32, device=dev)
         ids = torch.full((1, TOPK), -1, dtype=torch.int32, device=dev)
@@ -192,11 +200,13 @@ class ExpertParallel:
         ``[epr * world, 8192]``: every physical expert's output norm scale. Every rank calls it once per layer, idle
         ranks with ``m`` = 0 included. ``rows_hint``: a token count the tiles are sized for at least.
         ``fp8_return``: the expert outputs travel back as MXFP8 rather than bf16 (half the return bytes;
-        ``reference.ep_reference`` with ``fp8_return``); every rank of a call passes the same value."""
+        ``reference.ep_reference`` with ``fp8_return``); every rank of a call passes the same value. ``w.w2_rows``:
+        w2's codes in the row layout (the same output bits as the shuffled layout)."""
         m = x.shape[0]
         assert 0 <= m <= MAX_TOKENS and x.shape[1] == H
         dev = x.device
-        bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = config_for(sized_tokens(m, rows_hint))
+        w2r = bool(getattr(w, "w2_rows", False))  # this class or the experts package's ``ExpertWeights``
+        bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = config_for(sized_tokens(m, rows_hint), w2r)
         quant_in = x.dtype == torch.bfloat16
         if out is None:
             out = torch.empty((max(m, 1), H), dtype=torch.bfloat16, device=dev)
@@ -206,7 +216,8 @@ class ExpertParallel:
         assert w.w1.numel() == self.epr * I * (H // 2), (w.w1.shape, self.epr)
         assert norm_scale.shape == (self.epr * self.world, H) and norm_scale.dtype == torch.float32
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
-                           tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, fp8_ret=fp8_return)
+                           tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, fp8_ret=fp8_return,
+                           w2r=int(w2r))
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w1.view(-1),
                       w.w1_scale.view(-1), self.q, self.s, w.w2.view(-1), w.w2_scale.view(-1), out,
                       norm_scale.contiguous().view(-1), self.loc, self.ready, self.rank, m, self._rows,
