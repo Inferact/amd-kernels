@@ -96,12 +96,12 @@ def _tree_sum(v):
 
 
 def grid_for(m: int) -> int:
-    """Workgroups of an ``m``-row call: one row each up to 144 rows, then equal shares of at most 3 rows up to 384
-    rows, beyond that ``MAX_SLOTS`` workgroups (measured at 144 / 224 / 288 rows: 1 / 2 / 3 rows per workgroup are
-    fastest; ``benchmark_allreduce.py --rows-per-wg``)."""
+    """Workgroups of an ``m``-row call: one row each up to 144 rows, then equal shares over at most 128 workgroups up
+    to 576 rows, beyond that equal shares over at most ``MAX_SLOTS`` (fastest at 144-576 rows:
+    ``benchmark_allreduce.py --rows-per-wg``)."""
     if m <= 144:
         return m
-    per = -(-m // 128) if m <= 384 else -(-m // MAX_SLOTS)
+    per = -(-m // 128) if m <= 576 else -(-m // MAX_SLOTS)
     return -(-m // per)
 
 

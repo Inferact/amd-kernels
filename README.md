@@ -73,7 +73,8 @@ dimensions the kernel fixes (`h` hidden, `i` per-GPU MoE intermediate, `e` exper
 ### 7. Deterministic: no atomic adds into outputs
 
 A kernel never accumulates its output with atomic adds. Split-K and expert partials are summed in a fixed order: by a
-reduce kernel, by the last workgroup of a tile, or inside the next kernel (the all-reduce, the norm / RoPE / KV insert).
+reduce kernel, by the last workgroup of a tile, by the workgroups of a tile (a row chunk each), or inside the next
+kernel (the all-reduce, the norm / RoPE / KV insert).
 Atomics only count tickets and flags. A wrong result then reproduces run to run, which an atomic sum cannot promise.
 We accept the reduce step that an atomic would skip for that.
 

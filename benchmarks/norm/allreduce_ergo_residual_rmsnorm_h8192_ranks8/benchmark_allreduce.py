@@ -33,6 +33,7 @@ def fused(comm, x, res, pw, bc, rc, nw, s, ss, rout, nxt, combined=None, per=Non
     m = x.shape[0]
     comb = host.combined(m, s is not None) if combined is None else combined
     g = K.grid_for(m) if per is None else -(-m // per)
+    assert g <= K.MAX_SLOTS, f"{m} rows at {per} a workgroup need {g} workgroups, the mailboxes hold {K.MAX_SLOTS}"
     _run_compiled(K.compile_allreduce_ergo_residual_rmsnorm(s is not None, comm.world, comb), m, g, comm.rank,
                   x.data_ptr(), s.data_ptr() if s is not None else 0, comm.buf_table.data_ptr(),
                   comm.counts.data_ptr(), res.data_ptr(), rout.data_ptr(), pw.data_ptr(), bc.data_ptr(),

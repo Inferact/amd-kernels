@@ -13,6 +13,22 @@ S * 128 / (16 WN NG) workgroups resets the counter and runs the epilogue of the 
 holding columns 2l, 2l + 1 (an interleaved RoPE pair): the S partials summed in split order and rounded once to
 bf16 (the GEMM output), the sum of squares by an xor butterfly, y = (x * rsqrt(ss / 128 + eps)) * w, RoPE in fp32,
 one bf16 rounding. No output atomics; the counters reset themselves.
+
+``dist`` (head-wide tiles) reduces in every workgroup instead of the last one. The S workgroups of an (M tile, head) are
+its K splits and have consecutive ids (in SPX mode with S = 8, one per XCD), so each XCD reads one K range of W and x;
+only locality depends on that map. Each stores its partial as above, waits for the stores and counts itself with a
+returning system-scope add, which is also its first poll; thread 0 polls until all S have counted. Split j then sums row
+chunk j (16 MT / S rows) over the S partials in split order and runs the epilogue for it; the chunk's pos / slot loads
+issue before the mainloop, its cos / sin loads in K stage ``CS_STAGE``. Once its partial loads are issued each workgroup
+counts itself again; the one that reads 2S - 1 resets the counter to 0 with an atomic exchange.
+
+The wait needs the S workgroups of the oldest unfinished tile to become co-resident. Workgroups dispatch in id order; in
+SPX mode the ids are dealt round robin to the 8 XCDs, so with S = 8 one free CU per XCD lets a launch progress (a
+partition or CU mask with fewer XCDs needs S free slots). A caller breaks this by running beside it (i) a kernel that
+keeps every slot of an XCD until this launch, or something waiting on it, completes, or (ii) a kernel that itself needs
+co-residency (a grid barrier, a persistent kernel, cross-workgroup waits) whose missing workgroups need the CUs this
+launch's waiting splits hold; or by overlapping two launches that share a workspace (``host._workspace``: one per device
+and stream; a graph uses its capture stream's). Serial launches and graph replays on one stream are safe.
 """
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -34,6 +50,7 @@ CNT_STRIDE = 32
 KB = 128
 LDS_MAX = 160 * 1024
 PREFETCH_STEPS = 8
+CS_STAGE = 1
 
 
 def _raw(v):
@@ -53,6 +70,35 @@ def _atomic_add(addr, v):
     return fx.Int32(_llvm.inline_asm(
         T.i32, [fx.as_ir_value(inc), fx.as_ir_value(pointer)], "s_atomic_add $0, $2, 0 glc\n\ts_waitcnt lgkmcnt(0)",
         "=s,0,s,~{memory}", has_side_effects=True, is_align_stack=False, asm_dialect=_llvm.AsmDialect.AD_ATT))
+
+
+def _atomic_agent(op, addr, value):
+    ptr = fx.inttoptr(fx.PointerType.get(T.i32, address_space=fx.AddressSpace.Global, alignment=4), fx.Int64(addr))
+    return fx.Int32(_llvm.AtomicRMWOp(op, ptr.llvm_ptr, fx.Int32(value).ir_value(), _llvm.AtomicOrdering.monotonic,
+                                      syncscope="agent", alignment=4).result)
+
+
+def _count(addr, v):
+    """Thread 0's returning system-scope (sc1) add of ``v`` at ``addr`` (the other lanes' out-of-range offset drops
+    theirs)."""
+    rsrc = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=8)
+    off = (fx.thread_idx.x == 0).select(fx.Int32(0), fx.Int32(0x7FFFFFF0))
+    return fx.Int32(_llvm.call_intrinsic(T.i32, "llvm.amdgcn.raw.ptr.buffer.atomic.add.i32",
+                                         [_raw(fx.Int32(v)), _raw(rsrc), _raw(off), _raw(fx.Int32(0)),
+                                          _raw(fx.Int32(SC1))], [], []))
+
+
+@flyc.jit
+def _await(addr, need, got):
+    """Thread 0 spins from its first read ``got`` until the counter at ``addr`` reaches ``need`` (every producer
+    stored its partial write-through, then counted); the workgroup waits at a barrier. No acquire fence: the partials
+    are first read after the wait, with sc1 loads that skip L1, and the producers' write-through stores invalidate
+    other XCDs' L2 copies, so no ``buffer_inv sc1`` is needed."""
+    if fx.thread_idx.x == 0:
+        while got < need:
+            fx.rocdl.s_sleep(2)
+            got = _atomic_agent(_llvm.AtomicBinOp.add, addr, 0)
+    fx.gpu.barrier()
 
 
 def _barrier():
@@ -103,8 +149,9 @@ def counter_words(mtiles: int) -> int:
 
 @launcher
 def compile_qkv_norm_rope_insert(mt: int, nwn: int, nwk: int, ng: int, s: int, depth: int, ring: int, sliding: bool,
-                                 block_size: int):
-    """``sliding``: RoPE and a bf16 cache; else no RoPE and an e4m3 cache."""
+                                 block_size: int, dist: bool = False):
+    """``sliding``: RoPE and a bf16 cache; else no RoPE and an e4m3 cache. ``dist``: the distributed reduction of
+    head-wide tiles (module docstring)."""
     n, k = N, K
     assert (D // 16) % (nwn * ng) == 0 and k % (KB * s * nwk) == 0, (nwn, ng, s, nwk)
     nw = nwn * nwk
@@ -129,8 +176,11 @@ def compile_qkv_norm_rope_insert(mt: int, nwn: int, nwk: int, ng: int, s: int, d
     LDS = max(R * SLOT, nwk * UN * 1024 if nwk > 1 else 0)
     D_ = min(depth, NSTEP)
     assert LDS + 16 <= LDS_MAX and 64 * nw <= 1024 and (XPW * (R - 1) + D_ * ng) <= 63, (LDS, XPW, D_, ng)
+    CH = RT // s
+    SD = (CH + 2 * nw - 1) // (2 * nw)
+    assert not dist or (TPH == 1 and RT % s == 0 and NBK > CS_STAGE + 2), (TPH, RT, s, NBK)
     name = (f"bf16_qkv_norm_rope_insert_n{n}_k{k}_mt{mt}_wn{nwn}_wk{nwk}_ng{ng}_s{s}_d{D_}_r{R}_"
-            f"{'swa' if sliding else 'global'}_p{block_size}")
+            f"{'swa' if sliding else 'global'}_p{block_size}{'_dist' if dist else ''}")
 
     @fx.struct
     class Shared:
@@ -218,6 +268,9 @@ def compile_qkv_norm_rope_insert(mt: int, nwn: int, nwk: int, ng: int, s: int, d
 
         acc = [[Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(mt)] for _ in range_constexpr(ng)]
 
+        if const_expr(dist):
+            dmeta = _meta(arg_pos, arg_slot, i32_nsl, i32_m, m0 + sp * CH, CH, head, wave, lane, 0, SD)
+            _sb()
         for r in range_constexpr(min(R - 1, NBK)):
             issue_x(r)
         for t in range_constexpr(D_):
@@ -228,6 +281,10 @@ def compile_qkv_norm_rope_insert(mt: int, nwn: int, nwk: int, ng: int, s: int, d
             _sb()
             if r + R - 1 < NBK:
                 issue_x(r + R - 1)
+            if const_expr(dist and sliding and r == CS_STAGE):
+                _cos_sin(arg_cs, dmeta, lane)
+                log.extend([("c", r)] * (2 * SD))
+                _sb()
             xv = read_x(r, 0)
             _sb()
             for j in range_constexpr(4):
@@ -278,71 +335,100 @@ def compile_qkv_norm_rope_insert(mt: int, nwn: int, nwk: int, ng: int, s: int, d
                 tiles.append((tot, nn, rl, ok & ((m0 + rl) < i32_m)))
 
         sr = buffer_ops.create_buffer_resource_from_addr(arg_slab, num_records_bytes=0x7FFFFFF0)
-        steps = (RT + 2 * nw - 1) // (2 * nw)
-        pre = steps <= PREFETCH_STEPS
-        meta = _meta(arg_pos, arg_slot, arg_cs, i32_nsl, i32_m, m0, head, wave, lane, steps) if pre else None
-        for tot, nn, rl, live in tiles:
-            buffer_ops.buffer_store(tot, sr, ((mtile * s + sp) * RT + rl) * N + nn, mask=live, cache_modifier=SC1)
-        fx.rocdl.s_waitcnt(vmcnt=0)
-        fx.gpu.barrier()
-        if tx == 0:
-            cnt = arg_cnt + fx.Int64(mtile * HEADS + head) * (CNT_STRIDE * 4)
-            old = _atomic_add(cnt, fx.Int32(1))
-            last = old == (TARGET - 1)
-            if last:
-                _atomic_add(cnt, fx.Int32(-TARGET))
-            smem.flag.ptr[0] = last.select(fx.Int32(1), fx.Int32(0))
-        fx.gpu.barrier()
-        if fx.Int32(smem.flag.ptr[0]) == 1:
-            _epilogue(arg_out, arg_pos, arg_slot, arg_cs, arg_qw, arg_kw, arg_kc, arg_vc, arg_ks, arg_vs, i64_blk_b,
-                      i32_tok_b, i32_nsl, f32_eps, i32_m, sr, mtile, head, wave, lane, steps, meta, arg_cnt + DUMMY_OFF)
+        if const_expr(dist):
+            for tot, nn, rl, live in tiles:
+                buffer_ops.buffer_store(tot, sr, ((mtile * s + sp) * RT + rl) * N + nn, mask=live, cache_modifier=SC1)
+            fx.rocdl.s_waitcnt(vmcnt=0)
+            fx.gpu.barrier()
+            tcnt = arg_cnt + fx.Int64(mtile * HEADS + head) * (CNT_STRIDE * 4)
+            _await(tcnt, TARGET, _count(tcnt, 1) + 1)
+            dep = _epilogue(arg_out, arg_pos, arg_slot, arg_cs, arg_qw, arg_kw, arg_kc, arg_vc, arg_ks, arg_vs,
+                            i64_blk_b, i32_tok_b, i32_nsl, f32_eps, i32_m, sr, mtile, head, wave, lane, SD, dmeta,
+                            arg_cnt + DUMMY_OFF, tcnt)
+            if tx == 0:
+                if dep == 2 * TARGET - 1:
+                    _atomic_agent(_llvm.AtomicBinOp.xchg, tcnt, 0)
+        else:
+            steps = (RT + 2 * nw - 1) // (2 * nw)
+            pre = steps <= PREFETCH_STEPS
+            meta = _cos_sin(arg_cs, _meta(arg_pos, arg_slot, i32_nsl, i32_m, m0, RT, head, wave, lane, 0, steps),
+                            lane) if pre else None
+            for tot, nn, rl, live in tiles:
+                buffer_ops.buffer_store(tot, sr, ((mtile * s + sp) * RT + rl) * N + nn, mask=live, cache_modifier=SC1)
+            fx.rocdl.s_waitcnt(vmcnt=0)
+            fx.gpu.barrier()
+            if tx == 0:
+                cnt = arg_cnt + fx.Int64(mtile * HEADS + head) * (CNT_STRIDE * 4)
+                old = _atomic_add(cnt, fx.Int32(1))
+                last = old == (TARGET - 1)
+                if last:
+                    _atomic_add(cnt, fx.Int32(-TARGET))
+                smem.flag.ptr[0] = last.select(fx.Int32(1), fx.Int32(0))
+            fx.gpu.barrier()
+            if fx.Int32(smem.flag.ptr[0]) == 1:
+                _epilogue(arg_out, arg_pos, arg_slot, arg_cs, arg_qw, arg_kw, arg_kc, arg_vc, arg_ks, arg_vs,
+                          i64_blk_b, i32_tok_b, i32_nsl, f32_eps, i32_m, sr, mtile, head, wave, lane, steps, meta,
+                          arg_cnt + DUMMY_OFF)
 
-    def _meta(arg_pos, arg_slot, arg_cs, i32_nsl, i32_m, m0, head, wave, lane, steps, b0=0, b1=None):
-        """Per step of the epilogue: (row, live, cos / sin, insert, slot) of this lane's row."""
+    def _meta(arg_pos, arg_slot, i32_nsl, i32_m, m0, nr, head, wave, lane, b0, b1):
+        """Per step of the epilogue: [row, live, pos, insert, slot] of this lane's row of rows m0 .. m0 + nr - 1."""
         posr = buffer_ops.create_buffer_resource_from_addr(arg_pos, num_records_bytes=i32_m * 8)
         slr = buffer_ops.create_buffer_resource_from_addr(arg_slot, num_records_bytes=i32_nsl * 8)
         half = lane // 32
-        c4 = lane % 32
         is_kv = head >= NQ
         out = []
-        b1 = steps if b1 is None else b1
-        pos = []
         for b in range_constexpr(b0, b1):
             rl = (b * nw + wave) * 2 + half
             row = m0 + rl
-            live = (rl < RT) & (row < i32_m)
+            live = (rl < nr) & (row < i32_m)
             rowc = live.select(row, fx.Int32(0))
             ins = live & is_kv & (row < i32_nsl)
             slot = fx.Int32(buffer_ops.buffer_load(slr, rowc * 2, vec_width=1, dtype=fx.Int32, mask=ins))
             p = fx.Int32(buffer_ops.buffer_load(posr, rowc * 2, vec_width=1, dtype=fx.Int32)) if sliding else None
-            pos.append(p)
-            out.append([row, live, None, ins, slot])
-        if const_expr(sliding):
-            for i, b in enumerate(range(b0, b1)):
-                a = arg_cs + fx.Int64(pos[i]) * (D * 4) + fx.Int64(c4 * 8)
-                out[i][2] = (Vec(_llvm.load(T.vec(2, T.f32), _gptr(a), alignment=8)),
-                             Vec(_llvm.load(T.vec(2, T.f32), _gptr(a + D * 2), alignment=8)))
+            out.append([row, live, p, ins, slot])
         return out
 
-    def _epilogue(arg_out, arg_pos, arg_slot, arg_cs, arg_qw, arg_kw, arg_kc, arg_vc, arg_ks, arg_vs, i64_blk_b,
-                  i32_tok_b, i32_nsl, f32_eps, i32_m, sr, mtile, head, wave, lane, steps, meta, arg_dummy):
-        """The head's rows: two rows a wave per step (lane l: row l // 32, columns 4 (l % 32) .. + 3)."""
-        m0 = mtile * RT
-        outr = buffer_ops.create_buffer_resource_from_addr(arg_out, num_records_bytes=i32_m * (N * 2))
+    def _cos_sin(arg_cs, meta, lane):
+        """Replaces each step's pos by the (cos, sin) of the lane's two RoPE pairs (sliding layers)."""
+        if const_expr(sliding):
+            c4 = lane % 32
+            for mr in meta:
+                a = arg_cs + fx.Int64(mr[2]) * (D * 4) + fx.Int64(c4 * 8)
+                mr[2] = (Vec(_llvm.load(T.vec(2, T.f32), _gptr(a), alignment=8)),
+                         Vec(_llvm.load(T.vec(2, T.f32), _gptr(a + D * 2), alignment=8)))
+        return meta
+
+    def _weights(arg_qw, arg_kw, arg_ks, arg_vs, head, lane):
+        """The head's norm weights of the lane's columns and, on global layers, its cache scale."""
         is_q = head < NQ
         is_v = head == NQ + 1
         c4 = lane % 32
         wrs = buffer_ops.create_buffer_resource_from_addr(is_q.select(arg_qw, arg_kw), num_records_bytes=D * 4)
         nwv = Vec(buffer_ops.buffer_load(wrs, c4 * 4, vec_width=4, dtype=fx.Float32))
+        sc = None
         if const_expr(not sliding):
             sck = _f32_at(arg_ks)
             scv = _f32_at(arg_vs)
             sc = is_v.select(scv, sck)
+        return nwv, sc
+
+    def _epilogue(arg_out, arg_pos, arg_slot, arg_cs, arg_qw, arg_kw, arg_kc, arg_vc, arg_ks, arg_vs, i64_blk_b,
+                  i32_tok_b, i32_nsl, f32_eps, i32_m, sr, mtile, head, wave, lane, steps, meta, arg_dummy,
+                  count=None):
+        """Two rows a wave per step (lane l: row l // 32, columns 4 (l % 32) .. + 3). With ``count`` (a counter's
+        address) the workgroup counts itself there once the first partial loads are issued, the norm weights load
+        after those loads, and the count's old value is returned."""
+        m0 = mtile * RT
+        outr = buffer_ops.create_buffer_resource_from_addr(arg_out, num_records_bytes=i32_m * (N * 2))
+        is_v = head == NQ + 1
+        c4 = lane % 32
+        nwv, sc = _weights(arg_qw, arg_kw, arg_ks, arg_vs, head, lane) if count is None else (None, None)
+        dep = None
         ch = steps if meta is not None else max(1, min(steps, 64 // s))
         for b0 in range_constexpr(0, steps, ch):
             b1 = min(steps, b0 + ch)
             mrows = meta[b0:b1] if meta is not None else \
-                _meta(arg_pos, arg_slot, arg_cs, i32_nsl, i32_m, m0, head, wave, lane, steps, b0, b1)
+                _cos_sin(arg_cs, _meta(arg_pos, arg_slot, i32_nsl, i32_m, m0, RT, head, wave, lane, b0, b1), lane)
             rows = []
             for b in range_constexpr(b0, b1):
                 row, live, cs, ins, slot = mrows[b - b0]
@@ -351,6 +437,9 @@ def compile_qkv_norm_rope_insert(mt: int, nwn: int, nwk: int, ng: int, s: int, d
                                                     vec_width=4, dtype=fx.Float32, mask=live, cache_modifier=SC1))
                          for q in range_constexpr(s)]
                 rows.append((row, live, parts, cs, ins, slot))
+            if count is not None and b0 == 0:
+                dep = _count(count, 1)
+                nwv, sc = _weights(arg_qw, arg_kw, arg_ks, arg_vs, head, lane)
             for row, live, parts, cs, ins, slot in rows:
                 x = []
                 for e in range_constexpr(4):
@@ -390,6 +479,7 @@ def compile_qkv_norm_rope_insert(mt: int, nwn: int, nwk: int, ng: int, s: int, d
                     hi = _e4m3x2(v2, v3) << 16
                     a = ok.select(base + fx.Int64(c4 * 4), arg_dummy + fx.Int64(c4 * 4))
                     _llvm.store(fx.as_ir_value(lo | hi), _gptr(a), alignment=4)
+        return dep
 
     @flyc.jit
     def launch(arg_x: fx.Int64, arg_w: fx.Int64, arg_out: fx.Int64, arg_slab: fx.Int64, arg_cnt: fx.Int64,

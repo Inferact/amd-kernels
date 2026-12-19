@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Sweep of the tile (``host.CONFIGS``: mt, wn, wk, ng, s, depth, ring) per row count: graph replay over cold weight
-copies (``benchmark_qkv_norm_rope_insert.timing``), min us per call. The grid is every tier's tile plus the search
-around the tiles above 192 rows; a tile whose output differs from the shipped one by more than 4e-3 relative L2 is
-skipped. Prints the shipped tile, the five fastest and every tier's tile.
+"""Sweep of the tile (``host.CONFIGS``: mt, wn, wk, ng, s, depth, ring[, dist]) per row count: graph replay over cold
+weight copies (``benchmark_qkv_norm_rope_insert.timing``), min us per call. The grid is every tier's tile plus the
+search above 192 rows (half-head split-K tiles, and head-wide 8-way split tiles with the distributed reduction); a tile
+whose output differs from the shipped one by more than 4e-3 relative L2 is skipped. Prints the shipped tile, the five
+fastest and every tier's tile.
 Run: python3 benchmarks/attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128/sweep_tiles.py [--global] [M ...]"""
 import argparse
 import itertools
@@ -19,12 +20,13 @@ from benchmark_qkv_norm_rope_insert import timing  # noqa: E402
 from amd_kernels.attention.bf16_qkv_norm_rope_insert_n1280_k8192_d128 import host  # noqa: E402
 
 D, K = 128, 8192
-SEARCH = itertools.product(range(4, 9), (4,), (1, 2, 4), (1,), (2, 4, 8), (4, 8), (3,))  # tiles above 192 rows
+SEARCH = (list(itertools.product(range(4, 9), (4,), (1, 2, 4), (1,), (2, 4, 8), (4, 8), (3,)))
+          + [c + (True,) for c in itertools.product(range(5, 11), (8,), (1,), (1,), (8,), (4, 8), (3, 4))])
 GRID = sorted({c for _, c in host.CONFIGS} | set(SEARCH))
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("rows", type=int, nargs="*", default=[224, 288, 336, 384, 448, 512])
+    p.add_argument("rows", type=int, nargs="*", default=[224, 240, 288, 336, 384, 432, 448, 480, 512])
     p.add_argument("--global", dest="glob", action="store_true")
     a = p.parse_args()
     sliding = not a.glob

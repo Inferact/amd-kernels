@@ -26,8 +26,9 @@ copies of the previous rank's experts, which the sort launch places min-max per 
   sorted GEMMs with the decode RMSNorm reduction order. The host dispatches and warms each mode separately.
 - `kernel.compile_experts` / `host.DISPATCH`: GEMM1, GEMM2 and the normalizing combine in one launch after the sort
   launch; the token count -> tile table. One call at a time per device (`host.ready_counters`).
-- `prefill` / `host.PREFILL_CONFIG`: routing sort over many workgroups with the bf16 -> MXFP8 quant, GEMM1 + GEMM2
-  into sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
+- `prefill` / `host.PREFILL_CONFIG` (`host.SORTED_DECODE_CONFIG` at decode sizes): routing sort over many workgroups
+  with the bf16 -> MXFP8 quant, GEMM1 + GEMM2 into sorted rows with per-tile square sums in one launch, a combine that
+  reads each routed row once. One call at a time per device and block size (`host.prefill_ready_counters`).
 
 ## Performance
 
@@ -37,8 +38,8 @@ replay of one layer (1.14 GB of weights, past the MALL; `benchmark_experts.py`),
 
 | T tokens | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 |
 |---|---|---|---|---|---|---|---|---|---|
-| uniform | 56.0 | 76.1 | 114.1 | 170.7 | 165.1 | 190.3 | 194.1 | 213.5 | 229.4 |
-| skewed | 33.1 | 53.7 | 97.0 | 110.8 | 125.0 | 167.7 | 181.1 | 208.6 | 225.3 |
+| uniform | 56.0 | 76.1 | 114.1 | 170.7 | 165.1 | 190.3 | 194.1 | 213.5 | 197.2 |
+| skewed | 33.1 | 53.7 | 97.0 | 110.8 | 125.0 | 167.7 | 181.1 | 208.6 | 199.5 |
 
 | T tokens (prefill launches; one call, graph replay, median us) | 576 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 |
 |---|---|---|---|---|---|---|---|
@@ -57,4 +58,5 @@ workgroup per CU).
 python3 -m pytest tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8 -q
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_experts.py   # sweep_dispatch.py: the tile table
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py   # sweep_prefill.py: PREFILL_CONFIG
+python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_sorted_decode.py   # SORTED_DECODE_CONFIG
 ```

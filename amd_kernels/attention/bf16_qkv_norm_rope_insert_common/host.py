@@ -30,7 +30,8 @@ def bf16_qkv_norm_rope_insert(x, w_packed, out, positions, slot_mapping, cos_sin
                               eps, k_cache, v_cache, k_scale, v_scale, *, sliding: bool):
     """out [M, N] bf16 = q / k / v after norm (q, k) and RoPE (``sliding``) of x @ W^T; K / V of the rows with a slot
     (slot >= 0, row < len(slot_mapping)) inserted into ``k_cache`` / ``v_cache`` (the routed package's
-    ``qkv_norm_rope_insert``)."""
+    ``qkv_norm_rope_insert``). Calls that share the package's workspace (one per device and stream; a graph uses its
+    capture stream's) must not overlap."""
     return _ROUTES.package(tuple(w_packed.shape)).qkv_norm_rope_insert(
         x, w_packed, out, positions, slot_mapping, cos_sin_cache, q_norm_weight, k_norm_weight, eps, k_cache,
         v_cache, k_scale, v_scale, sliding=sliding)

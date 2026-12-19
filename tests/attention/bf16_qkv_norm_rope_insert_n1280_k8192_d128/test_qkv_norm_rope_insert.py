@@ -2,23 +2,44 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """``qkv_norm_rope_insert`` against its contract (``reference.py``) and the served chain (vLLM's bf16 GEMM,
 ``fused_qk_norm_rope`` and ``reshape_and_cache_flash``) at the decode row counts (k = 6 / 8 speculative steps, CUDA
-graph padding rows), sliding (RoPE, bf16 cache) and global (no RoPE, e4m3 cache) layers; padded slot mappings and
-skipped slots; cache bytes outside the written slots; graph replay with poisoned outputs; determinism; nothing
-compiles after the warm-up."""
+graph padding rows, tier boundaries), sliding (RoPE, bf16 cache) and global (no RoPE, e4m3 cache) layers; padded slot
+mappings and skipped slots; cache bytes outside the written slots; graph replay with poisoned outputs; determinism;
+nothing compiles after the warm-up. One graph switches between the distributed and last-arriver tiers on one workspace
+without a sync, and every counter is zero afterwards; every wait for the GPU fails after a timeout instead of hanging (a
+cross-workgroup wait that never releases)."""
 
+import time
 
 import pytest
 import torch
 from amd_kernels.attention.bf16_qkv_norm_rope_insert_n1280_k8192_d128 import (
+    host,
     pack_weight,
     qkv_norm_rope_insert,
     qkv_norm_rope_insert_reference,
 )
+from amd_kernels.attention.bf16_qkv_norm_rope_insert_n1280_k8192_d128.kernel import DUMMY_OFF
 
 D = 128
-ROWS = (1, 7, 9, 14, 16, 21, 28, 35, 56, 63, 72, 81, 96, 112, 128, 144, 160, 192, 224, 256, 288, 320, 384, 448, 480,
-        512)
+ROWS = (1, 7, 9, 14, 16, 21, 28, 35, 56, 63, 72, 81, 96, 112, 128, 144, 160, 192, 193, 207, 224, 256, 288, 297, 320,
+        336, 369, 384, 432, 441, 448, 449, 480, 512)
 BS, NB = 32, 1024
+
+
+def sync(timeout=60.0):
+    """``torch.cuda.synchronize`` that fails after ``timeout`` seconds instead of hanging."""
+    done = torch.cuda.Event()
+    done.record()
+    t0 = time.monotonic()
+    while not done.query():
+        assert time.monotonic() - t0 < timeout, "the GPU did not finish (a cross-workgroup wait never released?)"
+        time.sleep(1e-3)
+
+
+def counters(x, stream=None):
+    """The (M tile, head) counters of the workspace of ``stream`` (default: the current stream)."""
+    stream = torch.cuda.current_stream() if stream is None else stream
+    return host._WORKSPACE[(x.device, stream.cuda_stream)][1][:DUMMY_OFF // 4]
 
 
 def require_gfx950():
@@ -80,13 +101,19 @@ def check_close(out, ref):
     assert cos.min().item() >= 0.99999
 
 
+def e4m3_line(codes):
+    """e4m3 codes on a monotone integer line: adjacent values are one apart, and +0 and -0 coincide."""
+    c = codes.view(torch.uint8).int()
+    return torch.where(c >= 128, 128 - c, c)
+
+
 def check_cache(a, b, sliding):
     if sliding:
         x, y = a.float(), b.float()
         assert ((x - y).abs() > y.abs() * 2.0**-7).float().mean().item() <= 1e-3
     else:
-        # one e4m3 step: the codes of equal-sign values differ by at most one
-        x, y = a.view(torch.int8).int(), b.view(torch.int8).int()
+        # at most one e4m3 step apart
+        x, y = e4m3_line(a), e4m3_line(b)
         assert ((x - y).abs() > 1).sum().item() == 0
         assert (a != b).float().mean().item() <= 1e-3
 
@@ -103,21 +130,24 @@ def test_contract(layer, m):
     kv = layer.cache()
     kv_ref = kv.clone()
     out = layer.run(x, pos, slots, kv)
-    torch.cuda.synchronize()
+    sync()
+    assert not counters(x).any()
     ref = layer.ref(x, pos, slots, kv_ref)
     check_close(out, ref)
     check_cache(kv, kv_ref, layer.sliding)
     kv2 = kv.clone()
     out2 = layer.run(x, pos, slots, kv2)
+    sync()
     assert torch.equal(out, out2) and torch.equal(kv, kv2)
 
 
-@pytest.mark.parametrize("m,nslots", [(16, 9), (72, 70), (288, 283), (7, 0)])
+@pytest.mark.parametrize("m,nslots", [(16, 9), (72, 70), (288, 283), (7, 0), (207, 0), (432, 431), (480, 300)])
 def test_padded_slots(layer, m, nslots):
     x, pos, slots = layer.inputs(m, m + 3, nslots)
     kv = layer.cache()
     kv_ref = kv.clone()
     out = layer.run(x, pos, slots, kv)
+    sync()
     ref = layer.ref(x, pos, slots, kv_ref)
     check_close(out, ref)
     check_cache(kv, kv_ref, layer.sliding)
@@ -138,6 +168,7 @@ def test_served_chain(layer, m):
     kv_chain = kv.clone()
     kv_ref = kv.clone()
     out = layer.run(x, pos, slots, kv)
+    sync()
     ref = layer.ref(x, pos, slots, kv_ref)
     qkv = rocm_unquantized_gemm_impl(x, layer.w, None)
     torch.ops._C.fused_qk_norm_rope(qkv, 8, 1, 1, D, 1e-12, layer.qw, layer.kw,
@@ -185,7 +216,7 @@ def test_graph_replay(layer):
             ref = layer.ref(x, pos, slots, kv_ref)
             out.fill_(float("nan"))
             graphs[m].replay()
-            torch.cuda.synchronize()
+            sync()
             check_close(out, ref)
             check_cache(kv, kv_ref, layer.sliding)
 
@@ -211,8 +242,40 @@ def test_warmup_no_compile_after():
             for m in ROWS:
                 x, pos, slots = lay.inputs(m, m)
                 lay.run(x, pos, slots, kv)
-            torch.cuda.synchronize()
+            sync()
         finally:
             MlirCompiler.compile = orig
     finally:
         warm_up.set_auto(False)
+
+
+
+def test_graph_tier_switching(layer):
+    """One graph on a side stream cycles the row count over distributed and last-arriver tiers on one workspace (two
+    input sets alternating, separate outputs, each (rows, set) call twice), replayed twice before one sync: every output
+    matches its reference and the first output of its (rows, set) bit for bit, and the counters are zero."""
+    sizes = (207, 449, 441, 480, 512, 288, 193, 241)
+    sets = {m: [layer.inputs(m, 900 + m), layer.inputs(m, 1900 + m)] for m in sizes}
+    kv = layer.cache()
+    refs = {m: [layer.ref(*sets[m][k], kv.clone()) for k in range(2)] for m in sizes}
+    calls = [(m, (i + r) % 2) for r in range(4) for i, m in enumerate(sizes)]
+    outs = [torch.full((m, 1280), float("nan"), device="cuda", dtype=torch.bfloat16) for m, _ in calls]
+    st = torch.cuda.Stream()
+    st.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(st):
+        for m in sizes:
+            layer.run(*sets[m][0], kv)
+    torch.cuda.current_stream().wait_stream(st)
+    sync()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=st):
+        for (m, k), out in zip(calls, outs):
+            layer.run(*sets[m][k], kv, out)
+    g.replay()
+    g.replay()
+    sync()
+    assert not counters(sets[sizes[0]][0][0], st).any()
+    first = {}
+    for (m, k), out in zip(calls, outs):
+        check_close(out, refs[m][k])
+        assert torch.equal(out, first.setdefault((m, k), out)), (m, k)
