@@ -34,7 +34,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
-from flydsl.expr import arith, range_constexpr
+from flydsl.expr import arith, const_expr, range_constexpr
 from flydsl.expr import math as fmath
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
@@ -42,7 +42,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from amd_kernels.common import buffer_ops
 
-from . import CH, MAX_QL
+from . import CH, MAX_QL, MAX_REQS
 
 D = 128
 HD2 = D // 2
@@ -131,6 +131,15 @@ def _scan(x, lane):
     return x
 
 
+def _request_group(reqs, seq, part, part_bytes):
+    """One wave-sized work map per z slice. Main and combine share the same request and partial offsets."""
+    z = fx.Int32(fx.block_idx.z)
+    groups = fx.Int32(fx.grid_dim.z)
+    first = (z * reqs) // groups
+    last = ((z + 1) * reqs) // groups
+    return first, last - first, seq + fx.Int64(first) * 4, part + fx.Int64(z) * fx.Int64(part_bytes)
+
+
 def _balance(arg_seq, i32_reqs, lane, ql, i32_g):
     """One request per workgroup: per lane l (request l) its sequence length, chunk count, chunk-pair units, workgroup
     count w (in proportion to the units, at least one each, at most one per unit, ``i32_g`` at most in all) and first
@@ -209,7 +218,7 @@ def _max4(vec):
     return arith.maximumf(arith.maximumf(_raw(vec[0]), _raw(vec[1])), arith.maximumf(_raw(vec[2]), _raw(vec[3])))
 
 
-def compile_verify(ql: int, block_size: int, waves: int = NW):
+def compile_verify(ql: int, block_size: int, waves: int = NW, grouped: bool = False):
     """``ql``: query positions per request (1..10). ``block_size``: tokens per page (a multiple of 32). ``waves``: waves
     per workgroup (4 or 1)."""
     assert 1 <= ql <= MAX_QL and block_size % CH == 0 and waves in (1, NW)
@@ -238,6 +247,8 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
     assert LDS_B <= LDS_MAX
     QITEMS = QL * HG * (D * 2 // 16)  # 16-byte Q pieces per workgroup
     name = f"verify_fp8kv_bf16mfma_gqa8_d128_q{QL}_p{BS}" + ("" if waves == NW else f"_w{waves}")
+    if grouped:
+        name += "_grouped"
 
     @fx.struct
     class Shared:
@@ -265,6 +276,10 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         vptr = smem.v.ptr
         tx = fx.thread_idx.x
+        if const_expr(grouped):
+            first, i32_reqs, arg_seq, arg_part = _request_group(i32_reqs, arg_seq, arg_part, i32_part_bytes)
+            arg_q = arg_q + fx.Int64(first) * QL * fx.Int64(i32_q_s) * 2
+            arg_bt = arg_bt + fx.Int64(first) * fx.Int64(i32_bt_s) * 4
         wg = fx.block_idx.x
         kvh = fx.block_idx.y
         lane = tx % 64
@@ -705,10 +720,11 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
         f32_c: fx.Float32,
         stream: fx.Stream,
     ):
+        groups = (i32_reqs + MAX_REQS - 1) // MAX_REQS if const_expr(grouped) else 1
         kernel(
             i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_q_s, i32_head_b, arg_seq, arg_bt, arg_q, arg_cache, i32_hkv,
             f32_c, arg_ks, arg_part, i32_part_bytes,
-        ).launch(grid=(i32_g, i32_hkv, 1), block=(64 * waves, 1, 1), stream=stream)
+        ).launch(grid=(i32_g, i32_hkv, groups), block=(64 * waves, 1, 1), stream=stream)
 
     launch.kernel_name = name
     launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1}
