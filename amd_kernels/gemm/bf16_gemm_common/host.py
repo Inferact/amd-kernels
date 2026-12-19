@@ -38,8 +38,16 @@ def bf16_gemm_shapes() -> frozenset:
     return _ROUTES.shapes()
 
 
-def bf16_gemm_weight_blocker(weight, bias=None) -> str | None:
-    """None when a package takes this weight (contiguous bf16 [N, K], no bias) and its shuffle: a load-time check."""
+def _out_dtype_blocker(key, out_dtype) -> str | None:
+    dtypes = getattr(_package(key), "OUT_DTYPES", (torch.bfloat16,))
+    if out_dtype not in dtypes:
+        return f"{_OP}: {out_dtype} output ({key[0]} x {key[1]} writes {', '.join(map(str, dtypes))})"
+    return None
+
+
+def bf16_gemm_weight_blocker(weight, bias=None, *, out_dtype: torch.dtype = torch.bfloat16) -> str | None:
+    """None when a package takes this weight (contiguous bf16 [N, K], no bias) and its shuffle and writes
+    ``out_dtype``: a load-time check."""
     if not routes.available():
         return f"{_OP}: needs gfx950 with FlyDSL"
     if weight.dim() != 2:
@@ -50,11 +58,11 @@ def bf16_gemm_weight_blocker(weight, bias=None) -> str | None:
         return reason
     if not _package(key).supports(weight, bias):
         return f"{_OP}: weight {weight.dtype}, bias {bias is not None} (contiguous bf16, no bias)"
-    return None
+    return _out_dtype_blocker(key, out_dtype)
 
 
 def _call(x, weight, out) -> str | None:
-    reason = bf16_gemm_weight_blocker(weight)
+    reason = bf16_gemm_weight_blocker(weight, out_dtype=torch.bfloat16 if out is None else out.dtype)
     if reason is not None:
         return reason
     n, k = weight.shape
@@ -62,9 +70,8 @@ def _call(x, weight, out) -> str | None:
         return f"{_OP}: x {tuple(x.shape)} {x.dtype} (contiguous bf16 [M, {k}])"
     if x.device != weight.device:
         return f"{_OP}: x on {x.device}, weight on {weight.device}"
-    if out is not None and (tuple(out.shape) != (x.shape[0], n) or out.dtype != torch.bfloat16
-                            or not out.is_contiguous() or out.device != x.device):
-        return f"{_OP}: out {tuple(out.shape)} {out.dtype} (contiguous bf16 [{x.shape[0]}, {n}])"
+    if out is not None and (tuple(out.shape) != (x.shape[0], n) or not out.is_contiguous() or out.device != x.device):
+        return f"{_OP}: out {tuple(out.shape)} (contiguous [{x.shape[0]}, {n}])"
     return None
 
 
@@ -75,8 +82,8 @@ def bf16_gemm_blocker(x, weight, out=None, *, shuffled: bool = False) -> str | N
 
 
 def bf16_gemm(x, weight, out=None, *, shuffled: bool = False):
-    """out [M, N] bf16 = x [M, K] bf16 @ W^T, fp32 accumulate; ``shuffled``: ``weight`` is in the load-time layout
-    (``bf16_gemm_shuffle_weight``)."""
+    """out [M, N] = x [M, K] bf16 @ W^T, fp32 accumulate, bf16 (or fp32 into an fp32 ``out`` where the package's
+    ``OUT_DTYPES`` has it); ``shuffled``: ``weight`` is in the load-time layout (``bf16_gemm_shuffle_weight``)."""
     key = tuple(weight.shape) if weight.dim() == 2 else None
     check(_ROUTES.blocker(key))
     return _gemm(key)(x, weight, out, shuffled=shuffled)
@@ -91,9 +98,14 @@ def bf16_gemm_shuffle_weight_(weight):
     return _package(tuple(weight.shape)).shuffle_weight_(weight)
 
 
-def warmup_bf16_gemm(device, n: int, k: int, shuffled: bool) -> None:
-    """Compile every row-count variant of this layout (before graph capture)."""
-    getattr(_package((n, k)), f"warmup_bf16_gemm_n{n}_k{k}")(device, shuffled)
+def warmup_bf16_gemm(device, n: int, k: int, shuffled: bool, out_dtype: torch.dtype = torch.bfloat16) -> None:
+    """Compile every row-count variant of this layout and output dtype (before graph capture)."""
+    warm = getattr(_package((n, k)), f"warmup_bf16_gemm_n{n}_k{k}")
+    if out_dtype == torch.bfloat16:
+        warm(device, shuffled)
+    else:
+        check(_out_dtype_blocker((n, k), out_dtype))
+        warm(device, shuffled, out_dtype)
 
 
 class Bf16Gemm(Prepared):
@@ -111,16 +123,17 @@ class Bf16Gemm(Prepared):
         return bf16_gemm(x, self.weight, out, shuffled=self.shuffled)
 
 
-def prepare_bf16_gemm(weight, *, shuffle: bool = True, warm_up: bool = True) -> Bf16Gemm | str:
-    """The bound GEMM, compiled, or the reason no package serves ``weight``. ``shuffle``: permute the weight into the
-    load-time layout in place (no second copy; the tensor then serves this GEMM only)."""
-    reason = bf16_gemm_weight_blocker(weight)
+def prepare_bf16_gemm(weight, *, shuffle: bool = True, warm_up: bool = True,
+                      out_dtype: torch.dtype = torch.bfloat16) -> Bf16Gemm | str:
+    """The bound GEMM, compiled for ``out_dtype`` output, or the reason no package serves ``weight``. ``shuffle``:
+    permute the weight into the load-time layout in place (no second copy; the tensor then serves this GEMM only)."""
+    reason = bf16_gemm_weight_blocker(weight, out_dtype=out_dtype)
     if reason is not None:
         return reason
     if shuffle:
         bf16_gemm_shuffle_weight_(weight)
     if warm_up:
-        warmup_bf16_gemm(weight.device, *weight.shape, shuffle)
+        warmup_bf16_gemm(weight.device, *weight.shape, shuffle, out_dtype)
     return Bf16Gemm(weight, shuffle)
 
 
