@@ -15,6 +15,7 @@ from .reference import E, H, NE, TOPK, max_blocks, shuffle_weight, unshuffle_wei
 
 DECODE_MAX = decode.MAX_M
 MAX_TOKENS = 32768
+NO_SORT_BLOCK_M = 16  # the launch without the sort ignores the row block: one compile key for every row count
 EXPERTS_FUSED_MAX = 448  # the experts' fused launch (``PREFILL_ABOVE``; above it: prefill launches on 64-row blocks)
 
 
@@ -115,7 +116,7 @@ def _route(x, w, bias, routed_scaling_factor=1.0, *, expert_offset: int = 0, out
     if out is None:
         out = make_routing(n, x.device, sort=sort)
     assert out.topk_ids.shape == (n, TOPK) and out.codes.shape == (n, H) and (out.ids is not None) == sort
-    bm = out.block_m or 16
+    bm = out.block_m or NO_SORT_BLOCK_M
     rows = out.ids.numel() if sort else 0
     assert not sort or rows == max_blocks(n, bm) * bm
     sorted_out = (out.ids, out.weights, out.block_experts, out.num_valid) if sort else (out.topk_ids,) * 4

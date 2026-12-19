@@ -1,7 +1,7 @@
 # bf16 skinny linear: the dense decode GEMMs on one tile table
 
 ## What it does
-`y [M, N] = x [M, K] @ W^T`, bf16 operands, fp32 sums, one bf16 rounding, M = 1..192 rows (more rows: more M tiles), for
+`y [M, N] = x [M, K] @ W^T`, bf16 operands, fp32 sums, one bf16 rounding, M = 1..192 rows (more rows: more M tiles; Ergo's `wo` up to 768), for
 the 15 dense weight shapes of a Kimi-K3.1 TP8 decode step (`SHAPES`: KDA in_proj 6288x7168, o_proj 7168x1536, DSA
 qkv_a / q_b / g_proj / wq_index / wk_index / wv_index, latent down_proj 3584x7168, shared gate_up / down, layer-0 MLP,
 lm_head shard 20480x7168, drafter context_proj 7168x35840 and context_kv 2880x7168), plus Ergo's TP8 attention `wo` 8192x1024 (tiers up to M 768; a
