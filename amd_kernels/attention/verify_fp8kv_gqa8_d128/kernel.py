@@ -226,7 +226,7 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
     LOADS = 8  # 16-byte loads per chunk and lane: 4 K, 4 V
     WAVE_B = 2 * CH * D  # V of two chunks in LDS per wave
     TILE_B = waves * NDT * 64 * 16  # one query tile's merge: every wave's O
-    ML_B = NT * waves * 2 * 64 * 4  # every tile's (m, l) of every wave, outside the V staging
+    ML_B = NT * waves * 2 * 64 * 4 if waves > 1 else 0  # every tile's (m, l) of every wave, outside the V staging
     QROW_B = D * 2 + 16  # LDS bytes per (position, head) Q row, padded against bank conflicts
     # query tiles merged per round: as many as fit next to the Q rows with 4 waves (one workgroup per CU); one with
     # a single wave (four workgroups per CU share the LDS)
@@ -577,55 +577,34 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                     c0 = mid + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
                     fin2 = yield group_step(c0, st, True)
 
-                # merge through LDS, MR query tiles a round: every wave writes its NDT d-tiles of each, then wave w
-                # reduces and stores d-tiles w NDT / waves .. (w + 1) NDT / waves of each. With several waves, every
-                # wave first writes its (m, l) of every tile and wave w computes the weights, 1 / l and the LSE of tiles
-                # w, w + waves, ... once for all
+                # merge: a single wave scales its own O in registers. Several waves merge through LDS, MR query tiles a
+                # round: every wave writes its (m, l) of every tile, wave w computes the weights, 1 / l and the LSE of
+                # tiles w, w + waves, ... once for all, every wave writes its NDT d-tiles of each tile of the round,
+                # then wave w reduces and stores d-tiles w NDT / waves .. (w + 1) NDT / waves of each
                 pbase = (wg * i32_hkv + kvh) * PF
                 if fx.const_expr(waves == 1):
-                    for r0 in range_constexpr(0, NT, MR):
-                        rt = list(range(r0, min(NT, r0 + MR)))
-                        fx.gpu.barrier()  # the merge area overlaps the V staging and the previous round's reads
-                        for j in rt:
-                            jw = (j - r0) * waves + w
-                            m_v = fx.Vector(fin2[O_END + j], shape=2, dtype=fx.Float32)
-                            m_w = fx.Float32(m_v[0]) * fx.Float32(-1.0)
-                            l2 = fx.Vector(fin2[T_END + j], shape=2, dtype=fx.Float32)
-                            ml[ml_base + (jw * 2) * 64 + lane] = _bits(m_w)
-                            ml[ml_base + (jw * 2 + 1) * 64 + lane] = _bits(l2[0] + l2[1])
-                            for dt in range_constexpr(NDT):
-                                r_w = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                                r_w.store(fx.Vector(fin2[dt * NT + j], shape=4, dtype=fx.Float32).bitcast(fx.Int32))
-                                fx.copy(lds_atom, r_w, fx.slice(o_lds, (None, (jw * NDT + dt) * 64 + lane)))
-                        fx.gpu.barrier()
-                        for j in rt:
-                            t_j = 2 * j + li // HG
-                            row_j = t_j * HG + li % HG
-                            j0 = (j - r0) * waves
-                            ms = [_as_f32(ml[ml_base + ((j0 + ww) * 2) * 64 + lane]) for ww in range_constexpr(waves)]
-                            big = ms[0]
-                            for ww in range_constexpr(1, waves):
-                                big = _maxf_nn(big, ms[ww])
-                            wt = [_exp2(ms[ww] - big) for ww in range_constexpr(waves)]
-                            l_tot = fx.Float32(0.0)
-                            for ww in range_constexpr(waves):
-                                l_tot = l_tot + _as_f32(ml[ml_base + ((j0 + ww) * 2 + 1) * 64 + lane]) * wt[ww]
-                            l_tot = _xlane4(l_tot, lambda x_, y_: x_ + y_)
-                            inv = (l_tot > fx.Float32(0.0)).select(fx.Float32(1.0) / l_tot, fx.Float32(0.0))
-                            for h2 in range_constexpr(NDT // waves):
-                                dt = (NDT // waves) * w + h2
-                                acc = Vec.filled(4, 0.0, fx.Float32)
-                                for ww in range_constexpr(waves):
-                                    r_c = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                                    fx.copy(lds_atom, fx.slice(o_lds, (None, ((j0 + ww) * NDT + dt) * 64 + lane)), r_c)
-                                    acc = acc + Vec(r_c.load()).bitcast(fx.Float32) * Vec.filled(4, wt[ww], fx.Float32)
-                                acc = acc * Vec.filled(4, inv, fx.Float32)
-                                o_off = pbase + (row_j * D + 16 * dt + 4 * g) // 2
-                                buffer_ops.buffer_store(acc.to(fx.Float16).bitcast(fx.Int32), pr, o_off, mask=t_j < QL)
-                            lse = (l_tot > fx.Float32(0.0)).select(big + fx.math.log2(l_tot), neg_inf)
-                            buffer_ops.buffer_store(
-                                _bits(lse), pr, pbase + LSE0 + row_j, mask=(w == 0) & (g == 0) & (t_j < QL)
+                    # one wave holds every chunk: its own O and (m, l), scaled with the same operations as the LDS
+                    # merge of one wave
+                    for j in range_constexpr(NT):
+                        t_j = 2 * j + li // HG
+                        row_j = t_j * HG + li % HG
+                        m0 = fx.Float32(fx.Vector(fin2[O_END + j], shape=2, dtype=fx.Float32)[0]) * fx.Float32(-1.0)
+                        l2 = fx.Vector(fin2[T_END + j], shape=2, dtype=fx.Float32)
+                        wt0 = _exp2(m0 - m0)
+                        l_tot = fx.Float32(0.0) + (l2[0] + l2[1]) * wt0
+                        l_tot = _xlane4(l_tot, lambda x_, y_: x_ + y_)
+                        inv = (l_tot > fx.Float32(0.0)).select(fx.Float32(1.0) / l_tot, fx.Float32(0.0))
+                        for dt in range_constexpr(NDT):
+                            o = fx.Vector(fin2[dt * NT + j], shape=4, dtype=fx.Float32)
+                            acc = (Vec.filled(4, 0.0, fx.Float32) + o * Vec.filled(4, wt0, fx.Float32)) * Vec.filled(
+                                4, inv, fx.Float32
                             )
+                            buffer_ops.buffer_store(
+                                acc.to(fx.Float16).bitcast(fx.Int32), pr, pbase + (row_j * D + 16 * dt + 4 * g) // 2,
+                                mask=t_j < QL,
+                            )
+                        lse = (l_tot > fx.Float32(0.0)).select(m0 + fx.math.log2(l_tot), neg_inf)
+                        buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + row_j, mask=(g == 0) & (t_j < QL))
                 else:
                     for j in range_constexpr(NT):
                         jw = j * waves + w
