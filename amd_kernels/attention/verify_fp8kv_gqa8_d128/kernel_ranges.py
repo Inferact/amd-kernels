@@ -231,7 +231,7 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
         i32_g: fx.Int32,  # workgroups
         i32_bt_s: fx.Int32,
         i32_page_b: fx.Int32,
-        i32_H: fx.Int32,
+        i32_q_s: fx.Int32,  # q row stride (elements)
         i32_hkv: fx.Int32,
         i32_head_b: fx.Int32,
         f32_c: fx.Float32,  # sm_scale * log2(e)
@@ -277,7 +277,7 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
         ml_base = NW * NDT * 64 * 4  # dwords into stg
         ml = smem.stg.ptr
         qr = buffer_ops.create_buffer_resource_from_addr(
-            arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * fx.Int64(i32_H) * (D * 2)
+            arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * fx.Int64(i32_q_s) * 2
         )
         pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
         t_col = [fx.Int32(min(2 * j, QL - 1)) + (n // 8) for j in range_constexpr(NT)]
@@ -351,7 +351,7 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
                     row = req * QL + t_i
                     qv = fx.Vector(
                         buffer_ops.buffer_load(
-                            qr, ((row * i32_H + kvh * HG + col % 8) * D + 8 * p) // 2, vec_width=4, dtype=fx.Int32
+                            qr, (row * i32_q_s + (kvh * HG + col % 8) * D + 8 * p) // 2, vec_width=4, dtype=fx.Int32
                         )
                     )
                     q_items.append((item, j_i, col, p, qv))
@@ -555,7 +555,7 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
         i64_part_bytes: fx.Int64,
         i32_reqs: fx.Int32,
         i32_g: fx.Int32,
-        i32_H: fx.Int32,
+        i32_q_s: fx.Int32,
         i32_hkv: fx.Int32,
         i32_bt_s: fx.Int32,
         i32_page_b: fx.Int32,
@@ -564,7 +564,7 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
         stream: fx.Stream,
     ):
         kernel(
-            i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_H, i32_hkv, i32_head_b, f32_c, arg_seq, arg_bt, arg_q,
+            i32_reqs, i32_g, i32_bt_s, i32_page_b, i32_q_s, i32_hkv, i32_head_b, f32_c, arg_seq, arg_bt, arg_q,
             arg_cache, arg_ks, arg_part, i64_part_bytes,
         ).launch(grid=(i32_g, i32_hkv, 1), block=(64 * NW, 1, 1), stream=stream)
 
