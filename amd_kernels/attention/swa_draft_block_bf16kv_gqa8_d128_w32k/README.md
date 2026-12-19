@@ -21,21 +21,21 @@ softmax, bf16 P, fp32 accumulation, partials merged in a fixed order, bf16 outpu
 
 One MI355X, graph replay, 5 layers on 5 distinct caches, full 32K windows (~150K contexts), 32-token pages, K/V
 cold (1 GiB read between replays), us per layer incl. ~2 us of replay overhead. Baseline: vLLM `unified_attention` as
-TRITON_ATTN launches it on gfx950 (split-KV scratch, 64/16 segments).
+TRITON_ATTN launches it on gfx950 (split-KV scratch, 16 segments).
 
 | k=6, requests | 1 | 2 | 3 | 4 | 8 | 12 | 16 | 32 |
 |---|---|---|---|---|---|---|---|---|
-| Triton | 37.7 | 49.7 | 50.3 | 54.9 | 95.3 | 159.0 | 178.5 | 318.9 |
-| this | 21.8 | 22.0 | 25.3 | 26.8 | 36.9 | 46.3 | 58.9 | 103.6 |
+| Triton | 490.0 | 496.6 | 499.3 | 498.5 | 498.1 | 505.2 | 511.2 | 642.6 |
+| this | 19.1 | 19.9 | 22.8 | 24.6 | 35.0 | 46.3 | 58.9 | 104.0 |
 
 | k=8, requests | 1 | 2 | 3 | 4 | 8 | 12 | 16 | 32 |
 |---|---|---|---|---|---|---|---|---|
-| Triton | 38.4 | 44.9 | 52.4 | 57.2 | 96.9 | 167.1 | 182.5 | 338.6 |
-| this | 23.8 | 24.0 | 26.8 | 28.8 | 39.1 | 48.6 | 61.0 | 106.8 |
+| Triton | 488.5 | 493.9 | 498.5 | 497.1 | 498.5 | 505.9 | 511.3 | 694.8 |
+| this | 21.0 | 21.4 | 23.8 | 26.1 | 36.6 | 49.0 | 60.9 | 107.2 |
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/attention/swa_draft_block_bf16kv_gqa8_d128_w32k -q
-python3 benchmarks/attention/swa_draft_block_bf16kv_gqa8_d128_w32k/benchmark_draft_block.py --k 6 [--sweep] [n ...]
+python3 benchmarks/attention/swa_draft_block_bf16kv_gqa8_d128_w32k/benchmark_draft_block.py --page 32 --k 6 [--sweep] [n ...]
 ```

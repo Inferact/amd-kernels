@@ -291,6 +291,7 @@ def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, b
         seq_len = fx.Int32(fx.rocdl.readlane(T.i32, meta, 0))
         q0 = fx.Int32(fx.rocdl.readlane(T.i32, meta, 1))
         q1 = fx.Int32(fx.rocdl.readlane(T.i32, meta, 2))
+        fx.rocdl.sched_barrier(0)  # the page-id load right after the lengths, ahead of the kernarg tail's wait
         qlen = req_ok.select(q1 - q0, fx.Int32(0))
         qlen = (qlen > QL).select(fx.Int32(QL), qlen)
         qlen = (seq_len < qlen).select(fx.Int32(0), qlen)  # graph padding: no keys, nothing written
@@ -361,12 +362,10 @@ def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, b
         t_lane = [(cgi * CG + j) * 2 + n // 8 for j in range_constexpr(CG)]
 
         def q_load(j, ks, ln):
+            """Rows past the query length are masked in the load (zeros): no select waits for the data."""
             t = (cgi * CG + j) * 2 + (ln % 16) // 8
-            t_ok = t < qlen
-            row = q0 + t_ok.select(t, fx.Int32(0))
-            off = (row * i32_q_s + (kvh * HG + ln % 8) * D + 8 * (ln // 16)) // 2 + 16 * ks
-            qv = Vec(buffer_ops.buffer_load(qr, off, vec_width=4, dtype=fx.Int32))
-            return t_ok.select(qv, Vec.filled(4, 0, fx.Int32))
+            off = ((q0 + t) * i32_q_s + (kvh * HG + ln % 8) * D + 8 * (ln // 16)) // 2 + 16 * ks
+            return Vec(buffer_ops.buffer_load(qr, off, vec_width=4, dtype=fx.Int32, mask=t < qlen))
 
         q_base = lds_base + Q_OFF
         qf = []
@@ -446,7 +445,9 @@ def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, b
         m_t = [neg_inf for _ in range_constexpr(CG)]
         l_t = [fx.Float32(0.0) for _ in range_constexpr(CG)]
         o_t = [[zero4 for _ in range_constexpr(NDT)] for _ in range_constexpr(CG)]
+        fx.rocdl.sched_barrier(0x78F)  # the Q loads before the KV: the Q's waits leave the KV in flight
         chunks = [issue_chunk(it) for it in range_constexpr(MAXC)]
+        fx.rocdl.sched_barrier(0x78F)
         if const_expr(QLDS):
             fx.gpu.barrier()
         if const_expr(TS):

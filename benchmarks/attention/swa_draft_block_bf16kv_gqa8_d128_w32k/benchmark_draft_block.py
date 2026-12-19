@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Graph-replay time of swa_draft_block_bf16kv against vLLM's Triton unified attention (the served TRITON_ATTN path, with
-its gfx950 split-KV scratch) per request count: one graph = 5 draft layers on 5 distinct KV caches (full 32K windows,
-~150K contexts, 64-token pages), a 1 GiB read between replays so K / V start cold; us per layer = replay / 5.
+its gfx950 split-KV scratch: 16 segments) per request count: one graph = 5 draft layers on 5 distinct KV caches (full
+32K windows, ~150K contexts, 64-token pages by default, --page for others), a 1 GiB read between replays so K / V
+start cold; us per layer = replay / 5.
 Run: python3 benchmarks/attention/swa_draft_block_bf16kv_gqa8_d128_w32k/benchmark_draft_block.py [--k 6] [--sweep] [n ...]
 """
 
@@ -77,8 +78,8 @@ def main():
         out_t, out_n = torch.empty_like(q), torch.empty_like(q)
         one = torch.ones(1, dtype=torch.float32, device=dev).expand(n, 1)
         cu = torch.arange(n + 1, dtype=torch.int32, device=dev) * k
-        seg = 64 if n <= 8 else 16
-        rows = max(8 * min(k, 8), (128 * min(k, 8) + 3) // 4) * (64 // seg)
+        seg = 16  # TRITON_ATTN's split-KV segments on gfx950 (64 only on CDNA3)
+        rows = 128 * min(k, 8)  # TRITON_ATTN's scratch: min(seq_threshold_3D, max_num_seqs) x query tokens
         so = torch.empty(rows, 8, seg, 128, device=dev)
         sm = torch.empty(rows, 8, seg, device=dev)
         ss = torch.empty_like(sm)

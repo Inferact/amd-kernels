@@ -219,7 +219,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         arg_q: fx.Int64,
         arg_cache: fx.Int64,
         arg_part: fx.Int64,
-        i64_part_bytes: fx.Int64,
+        i32_part_bytes: fx.Int32,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         vptr = smem.v.ptr
@@ -233,14 +233,27 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         inv_c = arith.divf(_f32(1.0), c_scale)
         neg_inf = fx.Float32(float("-inf"))
 
-        s_lane, fc_lane, nch_lane, u_lane, w_lane, st_lane = _balance(arg_seq, i32_reqs, lane, QL, W, i32_g)
-        # requests (padding ones included, w = 0) that end at or before this workgroup
-        req = fx.Int32(fx.rocdl.readfirstlane(T.i32, _popcount_ballot((lane < i32_reqs) & (st_lane + w_lane <= wg))))
+        s_lane = fc_lane = nch_lane = u_lane = w_lane = st_lane = req = fx.Int32(0)
+        if i32_reqs == 1:
+            # one request: _balance in closed form, min(G, units) workgroups from workgroup 0
+            s_lane = fx.Int32(_global_i32_ptr(arg_seq)[0])
+            w0_tok = s_lane - (QL + W - 1)
+            fc_lane = (w0_tok > 0).select(w0_tok, fx.Int32(0)) // CH
+            nch_lane = (s_lane >= QL).select((s_lane + (CH - 1)) // CH - fc_lane, fx.Int32(0))
+            u_lane = (nch_lane + NS - 1) // NS
+            w_lane = (u_lane < i32_g).select(u_lane, i32_g)
+            st_lane = fx.Int32(0)
+            req = (w_lane <= wg).select(fx.Int32(1), fx.Int32(0))
+        else:
+            s_lane, fc_lane, nch_lane, u_lane, w_lane, st_lane = _balance(arg_seq, i32_reqs, lane, QL, W, i32_g)
+            # requests (padding ones included, w = 0) that end at or before this workgroup
+            req = fx.Int32(
+                fx.rocdl.readfirstlane(T.i32, _popcount_ballot((lane < i32_reqs) & (st_lane + w_lane <= wg)))
+            )
 
         qr = buffer_ops.create_buffer_resource_from_addr(
             arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * (HG * D * 2)
         )
-        pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
         btr = buffer_ops.create_buffer_resource_from_addr(arg_bt, num_records_bytes=fx.Int64(0x7FFFFFF0))
         page_b = fx.Int64(i32_page_b)
         # K / V: lane (li, g) loads key li of the chunk, dims 32 ks + 8 g .. + 8
@@ -271,10 +284,6 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
             wr = fx.Int32(fx.rocdl.readlane(T.i32, w_lane, req))
             st_r = fx.Int32(fx.rocdl.readlane(T.i32, st_lane, req))
             idx = wg - st_r
-            # the request's slot range for the combine, after the slots
-            buffer_ops.buffer_store(
-                (lane == 0).select(st_r, wr), pr, i32_g * PF + req * 2 + lane, mask=(idx == 0) & (w == 0) & (lane < 2)
-            )
             per_u = units // wr
             rem = units % wr
             a = (idx * per_u + (idx < rem).select(idx, rem)) * NS
@@ -364,8 +373,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                         s.append(sv)
                     return s
 
-                def finish(chunk, kraw, vbase, o_acc, negm, thr, l_run, masked):
-                    s = scores(chunk, kraw, masked)
+                def finish(s, vbase, o_acc, negm, thr, l_run):
                     lmax = []
                     need = None
                     for nt in range_constexpr(NT):
@@ -427,9 +435,12 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     refill = []
                     for j in range_constexpr(NS):
                         kraw, vb = prepare(c0 + j, list(st[L_END + LOADS * j : L_END + LOADS * (j + 1)]), j % 2, masked)
+                        s = scores(c0 + j, kraw, masked)
+                        # the refill goes out after this slot's K is last read, so it can land in the slot's registers
+                        fx.rocdl.sched_barrier(0)
                         refill.extend(issue(clamp(c0 + NS + j), pids[j]))
                         _fence()
-                        o_a, n_a, t_a, l_a = finish(c0 + j, kraw, vb, o_a, n_a, t_a, l_a, masked)
+                        o_a, n_a, t_a, l_a = finish(s, vb, o_a, n_a, t_a, l_a)
                         _fence()
                     return o_a + n_a + t_a + l_a + refill + nxt
 
@@ -444,11 +455,10 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                 ngroups = (rs2 - lead_done) // NS
                 mid = lead_done + ngroups * NS
                 tail_groups = (end - mid + NS - 1) // NS
-                slots0 = []
-                for j in range_constexpr(NS):
-                    cj = clamp(begin + j)
-                    slots0.extend(issue(cj, page_id(cj)))
-                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
+                pid0 = [page_id(clamp(begin + j)) for j in range_constexpr(NS)]
+                _fence()
+                # Q before the KV: vmcnt retires in issue order, so the first chunk's wait then leaves the second
+                # chunk's loads in flight
                 qf = []
                 for nt in range_constexpr(NT):
                     n = li + 16 * nt
@@ -456,6 +466,19 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     for ks in range_constexpr(4):
                         raw4 = buffer_ops.buffer_load(qr, (qbase + ks * 32 + g * 8) // 2, vec_width=4, dtype=fx.Int32)
                         qf.append(_raw(Vec(raw4).bitcast(fx.BFloat16)))
+                _fence()
+                slots0 = []
+                for j in range_constexpr(NS):
+                    slots0.extend(issue(clamp(begin + j), pid0[j]))
+                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
+                _fence()
+                # the partials' arguments are needed from here on (not preloaded)
+                pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
+                # the request's slot range for the combine, after the slots (workgroup idx 0 always has chunks)
+                buffer_ops.buffer_store(
+                    (lane == 0).select(st_r, wr), pr, i32_g * PF + req * 2 + lane,
+                    mask=(idx == 0) & (w == 0) & (lane < 2),
+                )
 
                 init = o0 + n0 + t0 + l0 + slots0 + ids0
 
@@ -509,6 +532,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + row_j, mask=(w == 0) & (g == 0) & (t_j < QL))
             else:
                 # a request with fewer chunk pairs than workgroups: an empty partial
+                pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
                 for j in range_constexpr(NT):
                     t_j = 2 * j + li // HG
                     buffer_ops.buffer_store(
@@ -522,7 +546,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         arg_bt: fx.Int64,
         arg_seq: fx.Int64,
         arg_part: fx.Int64,
-        i64_part_bytes: fx.Int64,
+        i32_part_bytes: fx.Int32,
         i32_reqs: fx.Int32,
         i32_g: fx.Int32,
         i32_bt_s: fx.Int32,
@@ -531,7 +555,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         stream: fx.Stream,
     ):
         kernel(i32_reqs, i32_g, i32_bt_s, i32_page_b, f32_c, arg_seq, arg_bt, arg_q, arg_cache, arg_part,
-               i64_part_bytes).launch(grid=(i32_g, 1, 1), block=(64 * NW, 1, 1), stream=stream)
+               i32_part_bytes).launch(grid=(i32_g, 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name
     launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1}
@@ -555,7 +579,7 @@ def compile_combine(ql: int, heads: int, loads: int):
         acc: fx.Array[fx.Float32, THREADS * 6, 16]
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
-    def kernel(i32_reqs: fx.Int32, i32_g: fx.Int32, arg_seq: fx.Int64, arg_part: fx.Int64, i64_part_bytes: fx.Int64,
+    def kernel(i32_reqs: fx.Int32, i32_g: fx.Int32, arg_seq: fx.Int64, arg_part: fx.Int64, i32_part_bytes: fx.Int32,
                arg_out: fx.Int64):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         sh = smem.acc.ptr
@@ -570,7 +594,7 @@ def compile_combine(ql: int, heads: int, loads: int):
         seq = fx.Int32(_global_i32_ptr(arg_seq)[req])
         neg_inf = fx.Float32(float("-inf"))
         zero4 = Vec.filled(4, 0.0, fx.Float32)
-        pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
+        pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
         meta = i32_g * PF + req * 2
         st = fx.Int32(buffer_ops.buffer_load(pr, meta, vec_width=1, dtype=fx.Int32))
         cnt = fx.Int32(buffer_ops.buffer_load(pr, meta + 1, vec_width=1, dtype=fx.Int32))
@@ -644,11 +668,12 @@ def compile_combine(ql: int, heads: int, loads: int):
                 buffer_ops.buffer_store(o2, outr, (orow + 4 * dq) // 2)
 
     @flyc.jit
-    def launch(arg_seq: fx.Int64, arg_part: fx.Int64, i64_part_bytes: fx.Int64, arg_out: fx.Int64, i32_reqs: fx.Int32,
+    def launch(arg_seq: fx.Int64, arg_part: fx.Int64, i32_part_bytes: fx.Int32, arg_out: fx.Int64, i32_reqs: fx.Int32,
                i32_g: fx.Int32, stream: fx.Stream):
-        kernel(i32_reqs, i32_g, arg_seq, arg_part, i64_part_bytes, arg_out).launch(
+        kernel(i32_reqs, i32_g, arg_seq, arg_part, i32_part_bytes, arg_out).launch(
             grid=(i32_reqs * (QL * (HG // HW)), 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 
     launch.kernel_name = name
+    launch.compile_hints = dict(PRELOAD_HINTS)
     return launch

@@ -44,6 +44,9 @@ def run(q, kv, bt, sl, ql, causal=True, splits=None):
 CASES = [
     # (ql, sequence lengths)
     (6, [150000]),
+    (6, [5000]),  # one request, fewer chunk pairs than workgroups in the grid
+    (6, [3]),  # one request shorter than its query block: nothing written
+    (8, [150000]),  # one request at 8 query positions
     (6, [150000, 113000, 0, 299999]),  # a padding request in the batch
     (8, [140000, 40, 32770, 32769, 65536, 7]),  # short contexts, window edges, seq < ql
     (6, [150000 + 37 * i for i in range(16)]),
@@ -88,7 +91,7 @@ def test_values_beyond_fp16(seqs):
     check_close(out, decode_reference(q, kv, bt, sl, 6, SCALE, W, True), 6)
 
 
-@pytest.mark.parametrize("n", [3, 12])
+@pytest.mark.parametrize("n", [1, 3, 12])
 @torch.inference_mode()
 def test_deterministic_and_graph_replay(n):
     require_gfx950()
