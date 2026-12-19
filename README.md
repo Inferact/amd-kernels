@@ -8,6 +8,7 @@ The kernels stay here only for day-0 model support. After upstream prs merged, v
 library serves vLLM only, and its Python API follows what vLLM's model code needs, so it may change without notice: do
 not depend on it directly. Every kernel package and its entry points: [amd_kernels/README.md](amd_kernels/README.md).
 How callers use the op entries and how to add a kernel: [docs/op_entries.md](docs/op_entries.md).
+How `main` commits are tagged and integrated into vLLM: [docs/vllm_integration.md](docs/vllm_integration.md).
 
 ## Requirements
 
@@ -83,7 +84,7 @@ amd_kernels/<category>/<name>/   kernels, reference.py, README.md
 tests/<category>/<name>/         tests against reference.py
 benchmarks/<category>/<name>/    graph-replay benchmarks
 tools/                           CI (Slurm + enroot) and profiling scripts
-docs/                            guides (op entries and adding a kernel)
+docs/                            guides (op entries, adding a kernel, vLLM integration)
 ```
 
 Writing rules for code and docs: [AGENTS.md](AGENTS.md).
