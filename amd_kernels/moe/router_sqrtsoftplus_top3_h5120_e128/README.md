@@ -13,7 +13,13 @@ log(1 + exp(logit)))`, the 3 experts with the largest `score + bias` (ties: the 
 `((score + bias) - bias) * (scale / sum)` of the picks, summed in slot order; padding rows get id -1 and weight 0. Given
 the same logits, the ids and weights equal vLLM's `topk_hash_softplus_sqrt` bit for bit (tests). The logits sum k-slices
 of the GEMM in a fixed order that depends on the row-count bucket, so a row's ids differ from the served pair's only where
-the 3rd and 4th `score + bias` are within 1e-5. Graph-capture safe, no atomics, bitwise repeatable.
+the 3rd and 4th `score + bias` are within 1e-5. Graph-capture safe, bitwise repeatable.
+
+Optional `eplb` (vLLM's EPLB tables: logical-to-physical map, replica counts, int32 per-slot load, record flag,
+unpadded token count): the top-k launch also maps each pick to its physical replica, choosing it by the token-index hash
+of vLLM's `eplb_map_and_record`, and counts it into the load with an atomic add while recording is on (rows below the
+unpadded count only). The ids are then physical slots, equal to vLLM's placement kernel on the logical ids bit for bit;
+the load counts are integer sums, so they do not depend on the atomics' order.
 
 Producer and consumer: x is the draft layer's FFN-norm output (bf16 `[M, 5120]`, the same row the routed experts'
 MXFP8 quantizer reads); `topk_ids` (int32) and `topk_weights` (fp32) `[M, 3]` are the routing inputs of
@@ -55,4 +61,6 @@ python3 benchmarks/moe/router_sqrtsoftplus_top3_h5120_e128/sweep_tiles.py --rows
 ```
 
 One GPU: 21 row counts (1-2049) against the reference and the served op pair, ties, above-switch logits, padding, row
-strides, non-finite inputs, caller buffers, graph replay with poisoned outputs, determinism, no compile after warm-up.
+strides, non-finite inputs, caller buffers, graph replay with poisoned outputs, determinism, no compile after warm-up;
+EPLB placement against vLLM's mapping (ids and load, with and without recording and an unpadded count) and its graph
+replay.
