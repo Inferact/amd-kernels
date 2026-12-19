@@ -11,10 +11,10 @@ Requests with `seq_len < ql` (graph padding) write nothing. Contract: `reference
 Q and P, fp32 softmax and sums, bf16 output; cosine >= 0.99998, rel L2 <= 4e-3 vs fp64; deterministic).
 
 Two launches. `kernel.py`: one request per workgroup (4 waves, one workgroup per CU, or 1 wave, four per CU), the
-workgroups shared out in proportion to the requests' KV; the waves of a workgroup split its range and merge through
-LDS into one fp16 partial per workgroup; `combine.py` merges a request's partials in workgroup order. With fewer CUs
-per request, `kernel_ranges.py`: the requests' 32-key chunks cut into one equal range per CU, one partial per request
-a range touches, merged by `combine_ranges.py`.
+workgroups shared out in proportion to the requests' KV; the waves of a 4-wave workgroup split its range and merge
+through LDS into one fp16 partial per workgroup (a single wave scales its own O); `combine.py` merges a request's
+partials in workgroup order. With fewer CUs per request, `kernel_ranges.py`: the requests' 32-key chunks cut into one
+equal range per CU, one partial per request a range touches, merged by `combine_ranges.py`.
 
 ## Entry points
 

@@ -25,8 +25,8 @@ Work: every workgroup serves one request. The ``G`` workgroups (one per CU with 
 shared out in proportion to the requests' chunk pairs (``_balance``, computed on device from ``seq_lens``), so a
 request's time tracks its KV bytes over its share of the CUs. A workgroup's range is split into contiguous runs of
 whole chunk pairs, one per wave; each wave keeps the next two chunks' K / V loads in flight while it computes the
-current pair. The waves merge through LDS and leave the range's normalized O (fp16 rows) and log2-sum-exp in partial
-slot ``wg``; ``combine`` merges a request's slots in workgroup order (deterministic).
+current pair. The 4 waves merge through LDS (a single wave scales its own O) and leave the range's normalized O (fp16
+rows) and log2-sum-exp in partial slot ``wg``; ``combine`` merges a request's slots in workgroup order (deterministic).
 """
 
 import flydsl.compiler as flyc
@@ -228,8 +228,7 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
     TILE_B = waves * NDT * 64 * 16  # one query tile's merge: every wave's O
     ML_B = NT * waves * 2 * 64 * 4 if waves > 1 else 0  # every tile's (m, l) of every wave, outside the V staging
     QROW_B = D * 2 + 16  # LDS bytes per (position, head) Q row, padded against bank conflicts
-    # query tiles merged per round: as many as fit next to the Q rows with 4 waves (one workgroup per CU); one with
-    # a single wave (four workgroups per CU share the LDS)
+    # query tiles merged per LDS round with 4 waves: as many as fit next to the Q rows (one workgroup per CU)
     MR = 1
     if waves == NW:
         MR = max(r for r in range(1, NT + 1) if max(waves * WAVE_B, r * TILE_B) + ML_B + QL * HG * QROW_B <= LDS_MAX)
@@ -583,8 +582,8 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
                 # then wave w reduces and stores d-tiles w NDT / waves .. (w + 1) NDT / waves of each
                 pbase = (wg * i32_hkv + kvh) * PF
                 if fx.const_expr(waves == 1):
-                    # one wave holds every chunk: its own O and (m, l), scaled with the same operations as the LDS
-                    # merge of one wave
+                    # one wave holds every chunk: its own O and (m, l), scaled with the LDS merge's operations (below)
+                    # at one wave
                     for j in range_constexpr(NT):
                         t_j = 2 * j + li // HG
                         row_j = t_j * HG + li % HG
