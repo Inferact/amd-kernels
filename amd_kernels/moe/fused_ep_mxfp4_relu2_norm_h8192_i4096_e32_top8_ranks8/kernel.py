@@ -120,6 +120,12 @@ def _hold(xs):
     return list(xs)
 
 
+def _pin(x):
+    """``x`` through an empty asm with side effects: what is computed from the result is not scheduled above this
+    point. The asm emits nothing; the copy LLVM makes for the tied operand is an ordinary (hazard-checked) move."""
+    return fx.Int32(llvm.InlineAsmOp(T.i32, [_raw(fx.Int32(x))], "", "=v,0", has_side_effects=True).result)
+
+
 def _lds_ptr(base, off):
     return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(base + off)))
 
@@ -313,6 +319,10 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
     pitch = bm * 128  # one ring stage: bm rows x one 128-K step
     sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 256 B)
+    # 8-wave tier: chunk c of the scale tile's row r sits at chunk position c ^ (r % 16), so the 16 rows of a row tile
+    # read their group g from 16 different 16-byte bank groups and one ds_read_b128 per row tile serves 4 K steps
+    # without a bank conflict
+    sxor = apipe and nwv == 8 and sag == 4
     lds = max(4 * nacc * 64 * 16 if kw > 1 else 0, nbuf * pitch + (sc_rounds * nwv * 1024 if nbuf else 0), 16)
     arena = world * TM
     st_kw = {"cache_modifier": SC1}
@@ -362,9 +372,12 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                 for q in range_constexpr(sc_rounds):
                     n = (wave + nwv * q) * 64 + lane
                     r = n // (H // 32 // 16)
+                    c = n % (H // 32 // 16)
+                    if const_expr(sxor):
+                        c = c ^ (r % 16)  # the chunk that lands at position n % 16 of row r
                     r = (r < bm).select(r, fx.Int32(bm - 1))
                     t_r = row_arena(r)
-                    sc_src.append(t_r * (H // 32) + (n % (H // 32 // 16)) * 16)
+                    sc_src.append(t_r * (H // 32) + c * 16)
 
                 def issue(t):
                     for j in range_constexpr(2 * mr // nwv):
@@ -400,6 +413,13 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                 return [(fx.Int32(llvm.load(T.i32, _lds_ptr(base, nbuf * pitch + (mi * 16 + l16) * (H // 32) + k * 4),
                                             alignment=4)) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
 
+            def lds_sa_group(g):
+                """The scale words of K steps 4 g .. 4 g + 3: one 16-byte read per row tile at chunk position g ^ l16 of
+                its row, from this call's copy of the lane's offset (the row tile goes in the DS offset)."""
+                b0 = base + nbuf * pitch + l16 * (H // 32) + (_pin(l16 * 16) ^ (g * 16))
+                return [Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(b0, mi * 16 * (H // 32)), alignment=16))
+                        for mi in range_constexpr(mr)]
+
             def load_pieces(k):
                 """The loads of ``load_vec(k)`` as callables, issued one by one between the MFMAs of a step."""
                 bb = [None] * ni
@@ -434,9 +454,16 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                 fx.gpu.barrier()
                 nxt = lds_frag(0, 0)
                 issue(nbuf - 1)
+                sgrp = lds_sa_group(0) if sxor else None
                 for k in range_constexpr(kt):
                     _, _, bb, sb = ring.pop(0)
-                    sa = lds_sa(k)
+                    if const_expr(sxor):
+                        sh = _pin(q16 * 8)  # this step's shift: the byte extraction stays in its step
+                        sa = [(fx.Int32(sgrp[mi][k % 4]) >> sh) & 255 for mi in range_constexpr(mr)]
+                        if const_expr(k % 4 == 3 and k + 1 < kt):
+                            sgrp = lds_sa_group((k + 1) // 4)  # the next group's words, one step ahead of use
+                    else:
+                        sa = lds_sa(k)
                     pcs, finish = load_pieces(k + pf) if k + pf < kt else ([], None)
                     gap = max(1, (mr * ni) // max(len(pcs), 1))  # MFMAs between two of the next step's loads
                     n_mfma = 0
