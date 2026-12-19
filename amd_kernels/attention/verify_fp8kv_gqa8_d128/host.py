@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Compile cache + launch of the verify attention (partials + combine): by CUs per request, the one-request kernel
-(``kernel.py``) with one 4-wave workgroup per CU or four single-wave workgroups per CU, else the equal-range kernel
-(``kernel_ranges.py``)."""
+"""Compile cache + launch of the verify attention (partials + combine): by CUs per request and KV heads per GPU, the
+one-request kernel (``kernel.py``) with one 4-wave workgroup per CU or four single-wave workgroups per CU, else the
+equal-range kernel (``kernel_ranges.py``)."""
 
 import functools
 
@@ -26,6 +26,9 @@ SINGLE_WAVE_MIN_CUS = 4
 SINGLE_WAVE_MAX_TILES = 4
 # The combine takes 4 heads per workgroup while each request has at most this many CUs.
 WIDE_COMBINE_MAX_CUS = 8
+# From this many KV heads per GPU, one 4-wave workgroup per CU and KV head at every request count (sweep: add
+# --kv-heads 2 or 4).
+FOUR_WAVE_MIN_KV_HEADS = 2
 
 
 def _run_compiled(exe, *args):
@@ -106,7 +109,8 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
     assert kv_cache.shape[3] == 2 * _kernel.D and kv_cache.stride(2) == 2 * _kernel.D and kv_cache.stride(3) == 1
     cus = _cu_count(q.device)
     long_block = _kernel.tiles(ql) > SINGLE_WAVE_MAX_TILES
-    if num_reqs * (LONG_BLOCK_FOUR_WAVE_MIN_CUS if long_block else FOUR_WAVE_MIN_CUS) <= cus:
+    min_cus = LONG_BLOCK_FOUR_WAVE_MIN_CUS if long_block else FOUR_WAVE_MIN_CUS
+    if num_kv_heads >= FOUR_WAVE_MIN_KV_HEADS or num_reqs * min_cus <= cus:
         waves = _kernel.NW
     elif not long_block and num_reqs * SINGLE_WAVE_MIN_CUS <= cus:
         waves = 1
@@ -119,6 +123,7 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
     assert G >= num_reqs
     pf = _kernel.part_floats(ql)
     part = _part_buffer(q.device, G * pf * num_kv_heads + 2 * MAX_REQS)
+    assert part.numel() * 4 < 1 << 31  # the kernels take its byte count as an i32
     c = float(np.float32(sm_scale) * np.float32(_kernel.LOG2E))
     stream = torch.cuda.current_stream(q.device)
     _run_compiled(

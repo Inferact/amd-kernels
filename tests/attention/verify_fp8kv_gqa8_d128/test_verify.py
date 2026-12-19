@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """``verify_fp8kv`` against the contract in ``verify_fp8kv_gqa8_d128/reference.py``.
 
-Served shapes: Ergo's global layers at TP8 (8 query heads, 1 KV head, head dim 128), speculative verify with 7 or 9
-query positions per request (k = 6 or 8), 32-token kernel pages (vLLM's 128-token pages viewed as 4 kernel blocks),
-1 to 64 requests (every kernel mode and combine variant), ragged contexts, CUDA-graph padding requests (seq_len 0).
+Served shapes: Ergo's global layers at TP8 (8 query heads, 1 KV head, head dim 128) and TEP4 (2 KV heads),
+speculative verify with 7 or 9 query positions per request (k = 6 or 8), 32-token kernel pages (vLLM's 128-token pages
+viewed as 4 kernel blocks), 1 to 64 requests (every kernel mode and combine variant), ragged contexts, CUDA-graph
+padding requests (seq_len 0).
 The batches carry e4m3 NaN bytes in every slot past a sequence end and garbage block-table entries past a request's
 last page. Every case: each request against the fp64 reference, three launches bit for bit equal, a CUDA graph
 replayed into NaN-filled outputs; small grids exercise the page-table refills (more than 64 chunks per wave), large
@@ -23,8 +24,12 @@ from amd_kernels.attention.verify_fp8kv_gqa8_d128.reference import HG, D, check_
 
 K_SCALE, V_SCALE = 0.75, 1.25
 SM_SCALE = D**-0.5
+# host constants that, raised out of reach, send every call to the equal-range kernel
+ONE_REQUEST_THRESHOLDS = (
+    "FOUR_WAVE_MIN_CUS", "LONG_BLOCK_FOUR_WAVE_MIN_CUS", "SINGLE_WAVE_MIN_CUS", "FOUR_WAVE_MIN_KV_HEADS",
+)
 
-# (id, requests, query positions, page, padding requests, context upper bound, grid (None: the host's))
+# (id, requests, query positions, page, padding requests, context upper bound, grid (None: the host's), KV heads)
 CASES = [
     (f"q{ql}_r{r}", r, ql, 32, 0, 9000, None) for ql in (7, 9) for r in (1, 2, 5, 8, 16, 17, 32)
 ] + [
@@ -40,6 +45,14 @@ CASES = [
     ("q4_r8", 8, 4, 32, 1, 9000, None),
     ("q7_r62_pad2", 62, 7, 32, 2, 3000, None),
     ("q8_r24", 24, 8, 32, 1, 9000, None),
+    ("q2_r40", 40, 2, 32, 0, 3000, None),
+    ("q5_r24_pad1", 24, 5, 32, 1, 9000, None),
+    ("q6_r4", 4, 6, 32, 0, 9000, None),
+    ("q10_r2", 2, 10, 32, 0, 9000, None),
+]
+CASES = [c + (1,) for c in CASES] + [
+    (f"q{ql}_r{r}_hkv2", r, ql, 32, pad, ctx_hi, None, 2)
+    for ql, r, pad, ctx_hi in ((7, 2, 1, 9000), (7, 12, 0, 9000), (7, 24, 0, 3000), (7, 48, 0, 2000), (9, 12, 0, 9000))
 ]
 
 
@@ -48,14 +61,14 @@ def require_gfx950():
         pytest.skip("requires gfx950")
 
 
-def make_batch(reqs, ql, page, pad, ctx_hi, gen):
+def make_batch(reqs, ql, page, pad, ctx_hi, gen, hkv=1):
     """Distinct pages per request; ``pad`` padding requests (seq 0) appended; NaN bytes past every sequence end."""
     ctx = torch.randint(0, ctx_hi, (reqs,), generator=gen)
     ctx[0] = ctx_hi + 1000
     seq = ctx + ql
     nblk = int((seq.max() + page - 1) // page) + 2
     n_pages = int(sum((s + page - 1) // page for s in seq)) + 8
-    pool = (torch.randn((n_pages, 1, page, 2 * D), generator=gen) * 1.2).to(torch.float8_e4m3fn).view(torch.uint8)
+    pool = (torch.randn((n_pages, hkv, page, 2 * D), generator=gen) * 1.2).to(torch.float8_e4m3fn).view(torch.uint8)
     perm = torch.randperm(n_pages, generator=gen)
     bt = torch.randint(-(2**20), 2**20, (reqs + pad, nblk), generator=gen, dtype=torch.int32)
     used = 0
@@ -65,7 +78,7 @@ def make_batch(reqs, ql, page, pad, ctx_hi, gen):
         used += nb
         pool[int(bt[r, nb - 1]), :, int(seq[r]) - (nb - 1) * page :] = 0x7F  # e4m3 NaN
     seq_lens = torch.cat([seq, torch.zeros(pad, dtype=seq.dtype)]).int()
-    q = (torch.randn(((reqs + pad) * ql, HG, D), generator=gen) * 1.5).bfloat16()
+    q = (torch.randn(((reqs + pad) * ql, HG * hkv, D), generator=gen) * 1.5).bfloat16()
     return [t.cuda() for t in (pool, bt, seq_lens, q)]
 
 
@@ -87,27 +100,27 @@ def same_bits(a, b):
     return torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16))
 
 
-@pytest.mark.parametrize("name,reqs,ql,page,pad,ctx_hi,grid", CASES, ids=[c[0] for c in CASES])
+@pytest.mark.parametrize("name,reqs,ql,page,pad,ctx_hi,grid,hkv", CASES, ids=[c[0] for c in CASES])
 @torch.inference_mode()
-def test_verify(name, reqs, ql, page, pad, ctx_hi, grid):
+def test_verify(name, reqs, ql, page, pad, ctx_hi, grid, hkv):
     require_gfx950()
-    check_case(name, reqs, ql, page, pad, ctx_hi, grid)
+    check_case(name, reqs, ql, page, pad, ctx_hi, grid, hkv)
 
 
-@pytest.mark.parametrize("reqs,ql", [(4, 7), (8, 9), (16, 7), (8, 1), (8, 4), (17, 7), (32, 7), (40, 1)])
+@pytest.mark.parametrize("reqs,ql", [(4, 7), (8, 9), (15, 7), (16, 7), (8, 1), (8, 4), (40, 1)])
 @torch.inference_mode()
 def test_equal_range_kernel_forced(reqs, ql, monkeypatch):
     """The equal-range kernel and both its combines at request counts the one-request kernel serves on this GPU
     (GPUs with fewer CUs per request run them)."""
     require_gfx950()
-    for name in ("FOUR_WAVE_MIN_CUS", "LONG_BLOCK_FOUR_WAVE_MIN_CUS", "SINGLE_WAVE_MIN_CUS"):
+    for name in ONE_REQUEST_THRESHOLDS:
         monkeypatch.setattr(host, name, 1 << 20)
     check_case(f"ranges_q{ql}_r{reqs}", reqs, ql, 32, 1, 9000, None)
 
 
-def check_case(name, reqs, ql, page, pad, ctx_hi, grid):
+def check_case(name, reqs, ql, page, pad, ctx_hi, grid, hkv=1):
     gen = torch.Generator().manual_seed(reqs * 31 + ql)
-    batch = make_batch(reqs, ql, page, pad, ctx_hi, gen)
+    batch = make_batch(reqs, ql, page, pad, ctx_hi, gen, hkv)
     pool, bt, seq_lens, q = batch
     ks, vs = scales()
     out = torch.full_like(q, float("nan"))
@@ -137,38 +150,48 @@ def check_case(name, reqs, ql, page, pad, ctx_hi, grid):
     assert same_bits(graph_out, out), f"{name}: graph replay differs"
 
 
+@pytest.mark.parametrize("order", [[0, 3, 1, 2], [3]], ids=["inside_batch", "alone"])
 @torch.inference_mode()
-def test_padding_request_inside_batch():
-    """A padding request (seq_len 0) between live ones: the live requests stay correct, its rows untouched."""
+def test_padding_request(order):
+    """A padding request (seq_len 0) between live ones, or as the only request: the live requests stay correct, its
+    rows untouched."""
     require_gfx950()
     ql = 7
     pool, bt, seq_lens, q = make_batch(3, ql, 32, 1, 9000, torch.Generator().manual_seed(5))
-    order = torch.tensor([0, 3, 1, 2], device=seq_lens.device)
+    n = len(order)
+    order = torch.tensor(order, device=seq_lens.device)
     bt, seq_lens = bt[order].contiguous(), seq_lens[order].contiguous()
-    q = q.view(4, ql, HG, D)[order].reshape(4 * ql, HG, D).contiguous()
+    q = q.view(4, ql, HG, D)[order].reshape(n * ql, HG, D).contiguous()
     ks, vs = scales()
     out = torch.full_like(q, float("nan"))
     verify_fp8kv(q, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, out)
     torch.cuda.synchronize()
     ref = verify_reference(q, pool, bt, seq_lens, ql, SM_SCALE, K_SCALE, V_SCALE)
-    for r in (0, 2, 3):
-        check_close(out[r * ql:(r + 1) * ql], ref[r * ql:(r + 1) * ql], f"request {r}")
-    assert torch.isnan(out[ql:2 * ql].float()).all(), "padding rows must stay untouched"
+    for r, src in enumerate(order.tolist()):
+        rows = slice(r * ql, (r + 1) * ql)
+        if src == 3:
+            assert torch.isnan(out[rows].float()).all(), "padding rows must stay untouched"
+        else:
+            check_close(out[rows], ref[rows], f"request {r}")
 
 
 @pytest.mark.parametrize(
-    "reqs,ql,ranges",
-    [(2, 7, False), (8, 9, False), (8, 9, True), (40, 7, False)],
-    ids=["one_request_r2", "one_request_r8", "ranges_r8_forced", "single_wave_r40"],
+    "reqs,ql,kernel",
+    [(2, 7, 4), (7, 9, 4), (8, 9, "ranges"), (40, 7, 1)],
+    ids=["one_request_r2", "one_request_r7", "ranges_r8_forced", "single_wave_r40"],
 )
 @torch.inference_mode()
-def test_strided_q(reqs, ql, ranges, monkeypatch):
+def test_strided_q(reqs, ql, kernel, monkeypatch):
     """q as a view into a fused qkv output (row stride 1280 = q 1024 + k 128 + v 128): the same bits as contiguous q,
-    on both kernels and both one-request modes."""
+    on both kernels and both one-request modes (each case checks which one it ran)."""
     require_gfx950()
-    if ranges:
-        for name in ("FOUR_WAVE_MIN_CUS", "LONG_BLOCK_FOUR_WAVE_MIN_CUS", "SINGLE_WAVE_MIN_CUS"):
+    if kernel == "ranges":
+        for name in ONE_REQUEST_THRESHOLDS:
             monkeypatch.setattr(host, name, 1 << 20)
+    ran = []
+    get_kernel, verify_ranges = host._get_kernel, host._verify_ranges
+    monkeypatch.setattr(host, "_get_kernel", lambda *a: ran.append(a[2]) or get_kernel(*a))
+    monkeypatch.setattr(host, "_verify_ranges", lambda *a: ran.append("ranges") or verify_ranges(*a))
     pool, bt, seq_lens, q = make_batch(reqs, ql, 32, 1, 9000, torch.Generator().manual_seed(11 + reqs))
     rows = q.shape[0]
     qkv = torch.randn((rows, HG * D + 2 * D), device=q.device).bfloat16()
@@ -183,6 +206,7 @@ def test_strided_q(reqs, ql, ranges, monkeypatch):
     torch.cuda.synchronize()
     assert not torch.isnan(ref[: reqs * ql].float()).any(), "the contiguous call wrote nothing"
     assert same_bits(out, ref), "strided q changed the output"
+    assert set(ran) == {kernel}, f"expected the {kernel} kernel, ran {ran}"
 
 
 @torch.inference_mode()

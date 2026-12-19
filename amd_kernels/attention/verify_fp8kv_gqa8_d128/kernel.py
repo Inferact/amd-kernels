@@ -363,7 +363,8 @@ def compile_verify(ql: int, block_size: int, waves: int = NW):
 
                 def issue(chunk, pid):
                     # one descriptor per chunk, sized to the chunk's keys below seq_len and empty past the wave's
-                    # range: keys out of range read zero and chunks past the range make no memory request
+                    # range, so chunks past the range make no memory request. Past seq_len, V reads zero but K keys
+                    # 16..31 do not (soffset is outside the bounds check): the score mask covers them.
                     chunk_c = clamp(chunk)
                     pid_s = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(pid)))
                     base = head + fx.Int64(pid_s) * page_b + fx.Int64(((chunk_c % (BS // CH)) * CH) * TOK_B)

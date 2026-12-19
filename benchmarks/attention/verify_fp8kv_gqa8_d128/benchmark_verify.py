@@ -8,7 +8,7 @@ per token), random pages, and enough distinct batches per graph (each its own pa
 >= 1.5 GiB per replay, past the 256 MB Infinity Cache. Contexts: ``u128k`` / ``u32k`` / ``u300k`` every request,
 ``ragged`` uniform in 30K..300K (seeded). ``--isolated``: a 1 GiB read before every call, as when the call sits between
 other kernels in a step; the read's own time is subtracted. ``--tier``: force one kernel mode, to sweep the
-crossovers in ``host.py``."""
+crossovers in ``host.py``. ``--kv-heads``: KV heads per GPU (8 query heads each)."""
 
 import argparse
 import math
@@ -22,13 +22,13 @@ from amd_kernels.attention.verify_fp8kv_gqa8_d128 import host
 D, HQ, BS, PAGE = 128, 8, 32, 128
 
 
-def pool(gb):
-    nblk = int(gb * 2**30) // (BS * 256) // 4 * 4
-    kv = torch.empty((nblk, 1, BS, 256), dtype=torch.uint8, device="cuda")
+def pool(gb, kv_heads=1):
+    nblk = int(gb * 2**30) // (kv_heads * BS * 256) // 4 * 4
+    kv = torch.empty((nblk, kv_heads, BS, 256), dtype=torch.uint8, device="cuda")
     g = torch.Generator(device="cuda").manual_seed(1)
     for i in range(0, nblk, 1 << 16):
         j = min(nblk, i + (1 << 16))
-        x = torch.randn((j - i, 1, BS, 256), device="cuda", generator=g) * 1.5
+        x = torch.randn((j - i, kv_heads, BS, 256), device="cuda", generator=g) * 1.5
         kv[i:j] = x.to(torch.float8_e4m3fn).view(torch.uint8)
     return kv
 
@@ -55,10 +55,10 @@ def make_batch(kv, ctxs, ql, seed):
         bt[i, : blocks.numel()] = blocks.int()
     n = len(seq)
     return dict(
-        q=torch.randn((n * ql, HQ, D), generator=g).bfloat16().cuda(), bt=bt.cuda(),
+        q=torch.randn((n * ql, HQ * kv.shape[1], D), generator=g).bfloat16().cuda(), bt=bt.cuda(),
         seq=torch.tensor(seq, dtype=torch.int32, device="cuda"),
         qsl=torch.arange(0, n * ql + 1, ql, dtype=torch.int32, device="cuda"), max_seq=max(seq),
-        out=torch.empty((n * ql, HQ, D), dtype=torch.bfloat16, device="cuda"),
+        out=torch.empty((n * ql, HQ * kv.shape[1], D), dtype=torch.bfloat16, device="cuda"),
     )
 
 
@@ -102,13 +102,15 @@ def main():
     ap.add_argument("--isolated", action="store_true", help="a 1 GiB read before every call (its time subtracted)")
     ap.add_argument("--tier", choices=("auto", "four", "single", "ranges"), default="auto",
                     help="force 4-wave or single-wave one-request workgroups, or the equal-range kernel")
+    ap.add_argument("--kv-heads", type=int, default=1)
     a = ap.parse_args()
     if a.tier != "auto":
         host.FOUR_WAVE_MIN_CUS = host.LONG_BLOCK_FOUR_WAVE_MIN_CUS = 1 if a.tier == "four" else 1 << 20
+        host.FOUR_WAVE_MIN_KV_HEADS = 1 if a.tier == "four" else 1 << 20
         host.SINGLE_WAVE_MIN_CUS = 1 if a.tier == "single" else 1 << 20
         host.SINGLE_WAVE_MAX_TILES = 1 << 20
     globals()["PAGE"] = a.page
-    kv = pool(6.0)
+    kv = pool(6.0, a.kv_heads)
     f8 = kv.view(torch.float8_e4m3fn)
     kc, vc = f8[..., :D].transpose(1, 2), f8[..., D:].transpose(1, 2)
     ks = torch.tensor(1.0, device="cuda")
@@ -127,7 +129,7 @@ def main():
         for ql in map(int, a.qls.split(",")):
             for n in map(int, a.reqs.split(",")):
                 ctxs = contexts(n, kind)
-                mb = sum(c + ql for c in ctxs) * 256 / 1e6
+                mb = sum(c + ql for c in ctxs) * 256 * a.kv_heads / 1e6
                 copies = max(2, min(64, math.ceil(1.5 * 2**30 / (mb * 1e6))))
                 bs = [make_batch(kv, ctxs, ql, 17 * i + n) for i in range(copies)]
                 new = graph_us(
@@ -143,7 +145,7 @@ def main():
                             q=b["q"], k=kc, v=vc, out=b["out"], cu_seqlens_q=b["qsl"], max_seqlen_q=ql,
                             seqused_k=b["seq"], max_seqlen_k=b["max_seq"], softmax_scale=scale, causal=True,
                             alibi_slopes=None, window_size=(-1, -1), block_table=b["bt"], softcap=0.0, q_descale=None,
-                            k_descale=ks.expand((n, 1)), v_descale=vs.expand((n, 1)), sinks=None)
+                            k_descale=ks.expand((n, a.kv_heads)), v_descale=vs.expand((n, a.kv_heads)), sinks=None)
 
                     base = graph_us([lambda b=b: ua(b) for b in bs], a.iters, flush) - (read_us or 0.0)
                 print(f"{kind:7s} {ql:2d} {n:4d} {n * ql:4d} {mb:7.1f} {base:11.2f} {new:7.2f} {base / new:8.2f} "

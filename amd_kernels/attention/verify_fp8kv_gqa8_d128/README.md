@@ -14,14 +14,16 @@ Two launches. `kernel.py`: one request per workgroup (4 waves, one workgroup per
 workgroups shared out in proportion to the requests' KV; the waves of a workgroup split its range and merge through
 LDS into one fp16 partial per workgroup; `combine.py` merges a request's partials in workgroup order. With fewer CUs
 per request, `kernel_ranges.py`: the requests' 32-key chunks cut into one equal range per CU, one partial per request
-a range touches, merged by `combine_ranges.py`. `host.py` picks the kernel, its mode and the combine width by CUs per
-request (thresholds measured at one KV head per GPU).
+a range touches, merged by `combine_ranges.py`.
 
 ## Entry points
 
 - `verify_fp8kv`: the attention of a step's verify blocks into bf16 (graph-capturable: grid and scratch depend on the
   request count only; each kernel and combine variant compiles on its first call; up to 22 MB of partials per KV
   head).
+
+`host.py` picks the kernel, its mode and the combine width by CUs per request (thresholds measured at one KV head per
+GPU); with two or more KV heads per GPU the 4-wave one-request kernel serves every request count.
 
 ## Performance
 
