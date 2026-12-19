@@ -26,8 +26,7 @@ SINGLE_WAVE_MIN_CUS = 4
 SINGLE_WAVE_MAX_TILES = 4
 # The combine takes 4 heads per workgroup while each request has at most this many CUs.
 WIDE_COMBINE_MAX_CUS = 8
-# From this many KV heads per GPU, one 4-wave workgroup per CU and KV head at every request count (sweep: add
-# --kv-heads 2 or 4).
+# 4-wave at every request count the grid covers from this many KV heads per GPU (sweep: --kv-heads 2 / 4 --tier).
 FOUR_WAVE_MIN_KV_HEADS = 2
 
 
@@ -109,8 +108,11 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
     assert kv_cache.shape[3] == 2 * _kernel.D and kv_cache.stride(2) == 2 * _kernel.D and kv_cache.stride(3) == 1
     cus = _cu_count(q.device)
     long_block = _kernel.tiles(ql) > SINGLE_WAVE_MAX_TILES
-    min_cus = LONG_BLOCK_FOUR_WAVE_MIN_CUS if long_block else FOUR_WAVE_MIN_CUS
-    if num_kv_heads >= FOUR_WAVE_MIN_KV_HEADS or num_reqs * min_cus <= cus:
+    if num_kv_heads >= FOUR_WAVE_MIN_KV_HEADS:
+        min_cus = 1  # one workgroup per CU: the grid still has to cover the requests
+    else:
+        min_cus = LONG_BLOCK_FOUR_WAVE_MIN_CUS if long_block else FOUR_WAVE_MIN_CUS
+    if num_reqs * min_cus <= cus:
         waves = _kernel.NW
     elif not long_block and num_reqs * SINGLE_WAVE_MIN_CUS <= cus:
         waves = 1

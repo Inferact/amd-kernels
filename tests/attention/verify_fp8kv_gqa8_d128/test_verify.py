@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
-from amd_kernels.attention.verify_fp8kv_gqa8_d128 import host
+from amd_kernels.attention.verify_fp8kv_gqa8_d128 import MAX_REQS, host
 from amd_kernels.attention.verify_fp8kv_gqa8_d128.reference import HG, D, check_close, verify_reference
 
 K_SCALE, V_SCALE = 0.75, 1.25
@@ -52,7 +52,9 @@ CASES = [
 ]
 CASES = [c + (1,) for c in CASES] + [
     (f"q{ql}_r{r}_hkv2", r, ql, 32, pad, ctx_hi, None, 2)
-    for ql, r, pad, ctx_hi in ((7, 2, 1, 9000), (7, 12, 0, 9000), (7, 24, 0, 3000), (7, 48, 0, 2000), (9, 12, 0, 9000))
+    for ql, r, pad, ctx_hi in (
+        (7, 2, 1, 9000), (7, 12, 0, 9000), (7, 24, 0, 3000), (7, 48, 0, 2000), (9, 12, 0, 9000), (9, 62, 2, 2000)
+    )
 ]
 
 
@@ -100,11 +102,23 @@ def same_bits(a, b):
     return torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16))
 
 
+def record_kernels(monkeypatch):
+    """The kernels the host runs: 4 / 1 (one-request kernel, waves) or "ranges" (equal-range kernel)."""
+    ran = []
+    get_kernel, verify_ranges = host._get_kernel, host._verify_ranges
+    monkeypatch.setattr(host, "_get_kernel", lambda *a: ran.append(a[2]) or get_kernel(*a))
+    monkeypatch.setattr(host, "_verify_ranges", lambda *a: ran.append("ranges") or verify_ranges(*a))
+    return ran
+
+
 @pytest.mark.parametrize("name,reqs,ql,page,pad,ctx_hi,grid,hkv", CASES, ids=[c[0] for c in CASES])
 @torch.inference_mode()
-def test_verify(name, reqs, ql, page, pad, ctx_hi, grid, hkv):
+def test_verify(name, reqs, ql, page, pad, ctx_hi, grid, hkv, monkeypatch):
     require_gfx950()
+    ran = record_kernels(monkeypatch)
     check_case(name, reqs, ql, page, pad, ctx_hi, grid, hkv)
+    if hkv >= host.FOUR_WAVE_MIN_KV_HEADS and reqs + pad <= host._cu_count(torch.device("cuda")):
+        assert set(ran) == {4}, f"{name}: expected the 4-wave kernel, ran {ran}"
 
 
 @pytest.mark.parametrize("reqs,ql", [(4, 7), (8, 9), (15, 7), (16, 7), (8, 1), (8, 4), (40, 1)])
@@ -188,10 +202,7 @@ def test_strided_q(reqs, ql, kernel, monkeypatch):
     if kernel == "ranges":
         for name in ONE_REQUEST_THRESHOLDS:
             monkeypatch.setattr(host, name, 1 << 20)
-    ran = []
-    get_kernel, verify_ranges = host._get_kernel, host._verify_ranges
-    monkeypatch.setattr(host, "_get_kernel", lambda *a: ran.append(a[2]) or get_kernel(*a))
-    monkeypatch.setattr(host, "_verify_ranges", lambda *a: ran.append("ranges") or verify_ranges(*a))
+    ran = record_kernels(monkeypatch)
     pool, bt, seq_lens, q = make_batch(reqs, ql, 32, 1, 9000, torch.Generator().manual_seed(11 + reqs))
     rows = q.shape[0]
     qkv = torch.randn((rows, HG * D + 2 * D), device=q.device).bfloat16()
@@ -207,6 +218,41 @@ def test_strided_q(reqs, ql, kernel, monkeypatch):
     assert not torch.isnan(ref[: reqs * ql].float()).any(), "the contiguous call wrote nothing"
     assert same_bits(out, ref), "strided q changed the output"
     assert set(ran) == {kernel}, f"expected the {kernel} kernel, ran {ran}"
+
+
+@pytest.mark.parametrize("cus", [32, 64, 128, 256])
+def test_dispatch_every_request_count(cus, monkeypatch):
+    """Host only (launches stubbed): on a GPU with `cus` CUs, every KV-head count, query length and request count
+    dispatches to a kernel whose grid covers the requests."""
+
+    class Part:
+        def __init__(self, n):
+            self.n = n
+
+        def numel(self):
+            return self.n
+
+        def data_ptr(self):
+            return 0
+
+    ran = []
+    monkeypatch.setattr(host, "_cu_count", lambda dev: cus)
+    monkeypatch.setattr(host, "_part_buffer", lambda dev, n: Part(n))
+    monkeypatch.setattr(host, "_run_compiled", lambda *a: None)
+    monkeypatch.setattr(host, "_get_kernel", lambda ql, bs, waves: ran.append(waves))
+    monkeypatch.setattr(host, "_get_combine", lambda *a: None)
+    monkeypatch.setattr(host, "_verify_ranges", lambda *a: ran.append("ranges"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: None)
+    for hkv in (1, 2, 4, 8):
+        kv = torch.empty((1, hkv, 32, 2 * D), dtype=torch.uint8)
+        for ql in range(1, 11):
+            for reqs in range(1, MAX_REQS + 1):
+                q = torch.empty((reqs * ql, HG * hkv, D), dtype=torch.bfloat16)
+                seq = torch.zeros(reqs, dtype=torch.int32)
+                ran.clear()
+                host.verify_fp8kv(q, kv, torch.zeros((reqs, 1), dtype=torch.int32), seq, ql, SM_SCALE, seq, seq,
+                                  torch.empty_like(q))
+                assert len(ran) == 1, (cus, hkv, ql, reqs, ran)
 
 
 @torch.inference_mode()

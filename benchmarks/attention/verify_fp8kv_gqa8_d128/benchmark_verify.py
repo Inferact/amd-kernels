@@ -46,7 +46,9 @@ def make_batch(kv, ctxs, ql, seed):
     maxb = (max(math.ceil(s / BS) for s in seq) + 3) // 4 * 4
     bt = torch.zeros((len(seq), maxb), dtype=torch.int32)
     per = PAGE // BS
-    pages = torch.randperm(kv.shape[0] // per, generator=g)[: sum(math.ceil(s / PAGE) for s in seq)]
+    need = sum(math.ceil(s / PAGE) for s in seq)
+    assert need <= kv.shape[0] // per, f"{need} pages needed, the pool has {kv.shape[0] // per}"
+    pages = torch.randperm(kv.shape[0] // per, generator=g)[:need]
     o = 0
     for i, s in enumerate(seq):
         p = pages[o : o + math.ceil(s / PAGE)]
@@ -110,7 +112,7 @@ def main():
         host.SINGLE_WAVE_MIN_CUS = 1 if a.tier == "single" else 1 << 20
         host.SINGLE_WAVE_MAX_TILES = 1 << 20
     globals()["PAGE"] = a.page
-    kv = pool(6.0, a.kv_heads)
+    kv = pool(6.0 * a.kv_heads, a.kv_heads)  # the same pages per KV head at every head count
     f8 = kv.view(torch.float8_e4m3fn)
     kc, vc = f8[..., :D].transpose(1, 2), f8[..., D:].transpose(1, 2)
     ks = torch.tensor(1.0, device="cuda")
