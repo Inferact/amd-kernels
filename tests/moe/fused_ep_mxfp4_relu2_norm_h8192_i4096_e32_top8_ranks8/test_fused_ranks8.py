@@ -4,9 +4,13 @@
 ``reference.py`` (cosine >= 0.99999 over the output, each row >= 0.9999) for uniform, skewed and all-to-rank-0 routing,
 MXFP8 and bf16 rows, unequal and empty ranks, ids that are not routed, 32 and 33 experts per rank; two runs and a CUDA
 graph replay with new inputs are bitwise identical to the eager run; nothing compiles after the warm-up. With w2 in the
-row layout (``ExpertWeights.w2_rows``) every call and graph replay equals the shuffled layout's bit for bit. Skipped
-with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
+row layout (``ExpertWeights.w2_rows``) every call and graph replay equals the shuffled layout's bit for bit. Owners
+that form their rows' square sums in the combine and owners that read the producers' partials mix in one call, and the
+calls after one where every owner formed its own still send partials to the owners that read them (combine inboxes
+filled with NaN before every call). Skipped with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the
+GPUs there are: a plumbing check only)."""
 
+import ctypes
 import dataclasses
 
 import pytest
@@ -14,6 +18,7 @@ import torch
 import torch.distributed as dist
 from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import ExpertParallel, ExpertWeights
 from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import reference as ref
+from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8.host import SQ_FROM, _hip
 from tests.multi_gpu import run_on_gpus
 from tests.multi_gpu8 import run_on_8_gpus
 
@@ -28,7 +33,26 @@ def _cos(a, b):
             torch.nn.functional.cosine_similarity(a.double(), b.double(), dim=1).min().item())
 
 
-def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
+class _Poisoned:
+    """``ep`` with this rank's combine inbox and square-sum partials filled with NaN bytes before every (eager) call: a
+    row or partial the call should have written and did not shows up in the output."""
+
+    def __init__(self, ep):
+        self.ep = ep
+
+    def __call__(self, *args, **kwargs):
+        ep, lay = self.ep, self.ep.layout
+        torch.cuda.synchronize()
+        dist.barrier()
+        inbox = ctypes.c_void_p(ep.pool_addrs[ep.rank] + lay["slots"])
+        with torch.cuda.device(ep.device):
+            assert _hip().hipMemset(inbox, 0xFF, lay["total"] - lay["slots"]) == 0
+        torch.cuda.synchronize()
+        dist.barrier()
+        return ep(*args, **kwargs)
+
+
+def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False, poison=False):
     from flydsl.compiler.jit_function import MlirCompiler
 
     world = dist.get_world_size()
@@ -50,6 +74,8 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
     ep.warm_up(w, fp8_return=fp8)
     if w2_rows:
         ep.warm_up(shuffled, fp8_return=fp8)
+    if poison:
+        ep = _Poisoned(ep)
     orig = MlirCompiler.compile
 
     def unexpected(*a, **kw):
@@ -157,6 +183,25 @@ def test_ranks8_experts32(w2_rows):
     ]
     graphs = [[64] * WORLD, [768] * WORLD, [768, 1, 0, 33, 200, 64, 5, 3]]
     run_on_8_gpus(worker, 32, cases, graphs, False, w2_rows, timeout=2400)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_ranks8_combine_forms_in_one_call(fp8):
+    """Owners forming their square sums (8-wave, m >= SQ_FROM) and owners reading the producers' partials (8-wave below
+    SQ_FROM, 4-wave, empty) in one call."""
+    cases = [("skew", [1024, 100, 300, SQ_FROM, SQ_FROM - 1, 6, 0, 512], True, True)]
+    run_on_8_gpus(worker, 32, cases, [], fp8, True, True, timeout=2400)
+
+
+def test_ranks8_partials_after_all_owners_formed_their_own():
+    """After a call where every owner formed its own square sums, the 8-wave rank 0 still sends partials to the 4-wave
+    owners beside it."""
+    cases = [
+        ("uniform", [1024] * WORLD, False, False),
+        ("uniform", [1024, 6, 6, 6, 6, 6, 6, 6], True, False),
+        ("uniform", [300, 6, 6, 6, 6, 6, 6, 6], False, False),
+    ]
+    run_on_8_gpus(worker, 32, cases, [], False, True, True, timeout=2400)
 
 
 def test_ranks8_experts33():

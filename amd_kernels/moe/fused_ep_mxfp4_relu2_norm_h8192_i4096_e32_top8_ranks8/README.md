@@ -57,4 +57,4 @@ torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096
 PYTHONPATH=. torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/sweep_dispatch.py
 ```
 
-Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`); the test takes 50 s warm.
+Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`); the package's tests take ~7 min.
