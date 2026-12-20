@@ -21,7 +21,9 @@ GEMM2 column tile); per-source arrival flags (each followed by the source's form
 One call, per rank: workgroups ``[0, nd)`` dispatch their tokens (the last wave claims the record slots while the other
 waves quantize and push rows); the last of them stores the rank's arrival flag into every rank's control words. All
 ``nw`` workgroups then wait for the flags of all ranks, scan the experts' row counts into a block table in LDS and pop
-work items: GEMM1 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles). A
+work items: GEMM1 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles; on
+the 8-wave tier it reads their count with scalar loads, and its rows' route words from a copy in this rank's pool that
+the block's GEMM1 column tile 0 stores before it counts: scalar reads of the peers' records could see stale lines). A
 GEMM2 tile stages its unweighted bf16 rows in LDS and stores them in 16-byte write-through stores into the token
 owner's inbox, with each row's square sum over the tile; the last block adds 1 to this rank's finish counter on every
 rank. Each workgroup then reduces its tokens once every rank's finish counter arrived: a slot's row partials summed in
@@ -30,6 +32,11 @@ every rank, as the token owner reads it), weighted with the token's route weight
 rounding, no atomics into outputs. The last workgroup to retire resets the counters. A call ends only after every
 rank's GEMM2 finished; every cross-rank store is a system-scope write-through store whose completion is waited for
 before its flag.
+
+The 8-wave tier's scalar reads need no acquire fence: glc scalar loads miss the scalar cache and see this GPU's
+write-through stores and atomics from any XCD, and the copy is stored write-through before the count and read by no
+load of the launch before it (as in ``_await``). This rests on the hardware's measured behaviour, not on the LLVM AMDGPU
+memory model, which does not use scalar loads for data written during a dispatch.
 
 On the 8-wave tier a rank with at least ``sq_from`` tokens forms its slots' square sums from its inbox rows instead, in
 the producers' order (an FMA chain over 8 columns, a pairwise tree over a tile's 32 chains, the tiles in order). Its
@@ -79,24 +86,37 @@ RETIRE_GROUPS = 16
 
 
 NPART = H // 128  # square-sum partials per inbox row: one per GEMM2 column tile (tn >= 128)
+# 8-wave tier (bm 64, GEMM2 tn 256): a row block's route words as its first GEMM1 column tile copies them for the
+# block's GEMM2 tiles, wave w's 8 words (the rows of its 4 store passes) in a 128-byte line of their own, so a
+# workgroup's 8 scalar reads go to 8 lines
+MCOPY_WAVE = 128
+MCOPY_BLOCK = 8 * MCOPY_WAVE
 
 
 def pool_layout(world: int, epr: int = E) -> dict:
     """Byte offsets of a rank's pool: receive rows, their scales, route records, combine inbox and its rows'
-    square-sum partials. The inbox holds bf16 rows, or MXFP8 rows (``fp8_ret``: e4m3 codes, then from
-    ``slots + TM * TOPK * H`` their e8m0 scales per 32 columns)."""
+    square-sum partials, and the 8-wave tier's per-block copies of the route words (``mcopy``, read by this rank
+    only). The inbox holds bf16 rows, or MXFP8 rows (``fp8_ret``: e4m3 codes, then from ``slots + TM * TOPK * H``
+    their e8m0 scales per 32 columns)."""
     rx = 0
     rxs = rx + world * TM * H
     meta = rxs + (world * TM * (H // 32) + 4095) // 4096 * 4096
     slots = meta + (epr * world * TM * 8 + 4095) // 4096 * 4096
     ssq = slots + TM * TOPK * H * 2
-    total = ssq + TM * TOPK * NPART * 4
-    return {"rx": rx, "rxs": rxs, "meta": meta, "slots": slots, "ssq": ssq, "total": total}
+    mcopy = (ssq + TM * TOPK * NPART * 4 + 4095) // 4096 * 4096
+    total = mcopy + max_blocks(world, 64, epr) * MCOPY_BLOCK
+    return {"rx": rx, "rxs": rxs, "meta": meta, "slots": slots, "ssq": ssq, "mcopy": mcopy, "total": total}
 
 
 def max_blocks(world: int, block_m: int, epr: int = E) -> int:
     """Bound on the row blocks one rank can receive: every one of its experts pads by < ``block_m`` rows."""
     return world * TM * TOPK // block_m + epr
+
+
+def _mcopy_off(r):
+    """Byte offset of row ``r``'s route word in its block's copy: GEMM2's wave ``w`` stores rows ``16 p + 2 w + h``
+    in pass ``p`` (``h`` = lane // 32) and reads them as one 8-word scalar load, word ``2 p + h``."""
+    return ((r % 16) // 2) * MCOPY_WAVE + ((r // 16) * 2 + r % 2) * 4
 
 
 def _raw(x):
@@ -256,6 +276,37 @@ def _signal(addr):
         _atomic_agent(llvm.AtomicBinOp.add, addr, 1)
 
 
+def _sload_glc(addr):
+    """The i32 at the uniform ``addr`` by a scalar load with glc (it misses the scalar cache), issued and waited for in
+    one asm statement: a counter this GPU's workgroups update, read without waiting behind the wave's vector loads."""
+    return fx.Int32(llvm.InlineAsmOp(T.i32, [_raw(fx.Int64(addr))],
+                                     "s_load_dword $0, $1, 0x0 glc\ns_waitcnt lgkmcnt(0)", "=s,s",
+                                     has_side_effects=True).result)
+
+
+def _sload8_glc(base, off, nbytes):
+    """8 dwords at ``base + off`` (``off`` uniform, ``nbytes`` the buffer's size) by one scalar load with glc, waited
+    for at their first use. The offset passes through an empty asm with side effects: the intrinsic is not a memory
+    access to LLVM, which could otherwise move the load above the wait that orders it."""
+    rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=nbytes)
+    desc = llvm.bitcast(ir.VectorType.get([4], T.i32), llvm.ptrtoint(ir.IntegerType.get_signless(128), rs))
+    off = fx.Int32(llvm.InlineAsmOp(T.i32, [_raw(fx.Int32(off))], "", "=s,0", has_side_effects=True).result)
+    return Vec(llvm.call_intrinsic(T.vec(8, T.i32), "llvm.amdgcn.s.buffer.load.v8i32",
+                                   [desc, _raw(off), _raw(fx.Int32(1))], [], []))
+
+
+@flyc.jit
+def _await_s(addr, need, wave, nap=2):
+    """``_await`` by scalar reads: wave 0 (``wave`` uniform) reads the counter at ``addr`` with ``_sload_glc`` until it
+    reaches ``need``; the workgroup waits at a barrier. The counter is this GPU's (GEMM1's agent-scope atomics)."""
+    if wave == 0:
+        got = _sload_glc(addr)
+        while got < need:
+            fx.rocdl.s_sleep(nap)
+            got = _sload_glc(addr)
+    fx.gpu.barrier()
+
+
 
 
 def _sel(vals, idx):
@@ -321,7 +372,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
     ``nb`` (``base`` its LDS), and its columns per tile and LDS bytes. ``rx`` / ``rxs`` / ``meta``: addresses of
     the receive rows, scales and route records. ``nbuf`` > 0: the activation rows of the block stream through an
     ``nbuf``-stage LDS ring by async DMA (gathered by arena row, written in MFMA fragment order) and every wave
-    reads them from there (``kw`` 1). ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` >= 64). The stores
+    reads them from there (``kw`` 1). ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` 64). The stores
     are write-through and counted at ``ready``."""
     assert kw in (1, 2, 4) and bm in (16, 32, 64, 128) and ni in (2, 4) and (nbuf == 0 or kw == 1 and bm >= 32)
     assert nwv == 4 or bm >= 64 and nbuf > 0 and kw == 1
@@ -340,6 +391,9 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
     lds = max(4 * nacc * 64 * 16 if kw > 1 else 0, nbuf * pitch + (sc_rounds * nwv * 1024 if nbuf else 0), 16)
     arena = world * TM
     st_kw = {"cache_modifier": SC1}
+    smem = nwv == 8  # column tile 0 of a block copies its route words for the block's GEMM2 tiles (_gemm2_tile)
+    assert not smem or (bm == 64 and nbuf > 0)
+    mcopy_off = pool_layout(world, epr)["mcopy"] - pool_layout(world, epr)["meta"]
 
     @flyc.jit
     def tile(base, mb, nb, expert, j0, js, cnt, multi, rx, rxs, meta, W, WS, Q, S, rows, ready):
@@ -358,14 +412,25 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
             qr = buffer_ops.create_buffer_resource(Q, max_size=False, num_records_bytes=rows * I)
             ss = buffer_ops.create_buffer_resource(S, max_size=False, num_records_bytes=rows * (I // 32))
 
-            def row_arena(r):
+            def row_word(r):
                 j = j0 + r * js
                 ok = j < cnt
                 w0 = fx.Int32(buffer_ops.buffer_load(mr_, (expert * arena + j) * 2, vec_width=1, dtype=fx.Int32,
                                                      mask=ok, cache_modifier=SYS))
+                return ok, w0
+
+            def row_arena(r):
+                ok, w0 = row_word(r)
                 return ok.select(w0 & 0xFFFFFF, fx.Int32(arena))
 
-            tok = [row_arena(mi * 16 + l16) for mi in range_constexpr(mr)]
+            if const_expr(smem):
+                tok, words = [], []  # words: the route words as loaded (0 past cnt), for the copy
+                for mi in range_constexpr(mr):
+                    ok, w0 = row_word(mi * 16 + l16)
+                    words.append(w0)
+                    tok.append(ok.select(w0 & 0xFFFFFF, fx.Int32(arena)))
+            else:
+                tok = [row_arena(mi * 16 + l16) for mi in range_constexpr(mr)]
             ad = [(tok[mi] * H + kk * (kt * 128) + q16 * 16) // 4 for mi in range_constexpr(mr)]
             sd = [tok[mi] * (H // 32) // 4 + kk * kt for mi in range_constexpr(mr)]
             wd = [((col // 16 + j) * KT1 * 1024 + q16 * 256 + l16 * 16) // 4 + kk * kt * 256
@@ -464,6 +529,22 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
                 for t in range_constexpr(nbuf - 1):
                     issue(t)
                 ring = [load_vec(k) for k in range_constexpr(pf)]
+                if const_expr(smem):
+                    # column tile 0 copies the block's 64 route words to this GPU's memory before its signal (whose
+                    # wait retires it); the block's GEMM2 tiles read them after their wait for that signal. Issued
+                    # after the first ring stages, so the waits for those stages do not wait for it, and fenced
+                    # from the scheduler so the K-loop is scheduled as without it
+                    fx.rocdl.sched_barrier(0)
+                    cr = buffer_ops.create_buffer_resource_from_addr(meta + mcopy_off + fx.Int64(mb) * MCOPY_BLOCK,
+                                                                     num_records_bytes=MCOPY_BLOCK)
+                    # lanes 0-15 of wave 0 store row 16 mi + l16 (mi * 8 bytes after row l16); the thread index goes
+                    # through _pin so the lane terms are formed here, not kept live from the kernel's entry
+                    t16 = _pin(tx)
+                    c0 = _mcopy_off(t16 % 16)
+                    for mi in range_constexpr(mr):
+                        buffer_ops.buffer_store(words[mi], cr, c0, offset_is_bytes=True, soffset_bytes=mi * 8,
+                                                mask=(nb == 0) & (t16 < 16), **st_kw)
+                    fx.rocdl.sched_barrier(0)
                 fx.rocdl.wait_asyncmark(min(nbuf - 2, kt - 1))
                 fx.gpu.barrier()
                 nxt = lds_frag(0, 0)
@@ -581,14 +662,15 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
 
 @functools.cache
 def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False, w2r=0, nbw=4, sq=False):
-    """The GEMM2 tile body ``tile(base, mb, nb, expert, j0, cnt, multi, meta, Q, QS, W, WS, pools, rows, ready, done,
-    nblk, ctls, me, anyp)`` of block ``mb`` (rows ``j0`` .. of ``expert``'s route records, ``cnt`` valid) and column
-    tile ``nb``, and its LDS bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its
-    weight loads are in flight. The bf16 rows go through an LDS tile to 16-byte write-through stores
+    """The GEMM2 tile body ``tile(base, mb, nb, expert, j0, js, cnt, multi, meta, Q, QS, W, WS, pools, rows, ready,
+    done, nblk, ctls, me, anyp, qh, xcd, plan)`` of block ``mb`` (rows ``j0`` .. of ``expert``'s route records, ``cnt``
+    valid) and column tile ``nb``, and its LDS bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at
+    ``ready`` after its weight loads are in flight. The bf16 rows go through an LDS tile to 16-byte write-through stores
     of whole rows into row ``slot`` of token ``token`` in the combine inbox of the row's source rank (``pools`` the
     ranks' pool addresses), and each row's square sum over the tile into its partial ``nb`` beside it. ``multi``:
     the expert has several blocks (``hot``: its weights are read from the cache).
-    ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256). ``fp8_ret``: the rows go out as
+    ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` 64, ``tn`` 256; the tile takes its workgroup's next
+    item from its XCD's queue head ``qh`` and stores it to the plan word at ``plan``). ``fp8_ret``: the rows go out as
     MXFP8 (8 e4m3 codes and, per 32 columns, one e8m0 scale) and the square sums are of the dequantized values.
     ``w2r`` 1: w2's codes in the row layout of ``moe/mxfp4_relu2_norm_h8192_i4096_e32_top8``
     (``host.w2_shuffled_to_rows_``), the scales shuffled as for ``w2r`` 0: each 128-K step's ``128 x tn / 2`` bytes
@@ -624,10 +706,15 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
     ssq_off = pool_layout(world, epr)["ssq"]
     assert tpr <= 64 and 64 % tpr == 0  # a row's threads sit in one wave
     retire = _retire_fin_for(world)
+    # 8-wave tier: READY by scalar reads, and the route words from the copy GEMM1's column tile 0 of the block wrote
+    # before it counted (scalar reads of this GPU's writes; the records themselves are the peers')
+    smem = nwv == 8
+    assert not smem or (bm == 64 and tn == 256 and apipe and bm // rpp * (64 // tpr) == 8)  # one dwordx8 a wave
+    mcopy_off = pool_layout(world, epr)["mcopy"] - pool_layout(world, epr)["meta"]
 
     @flyc.jit
     def tile(base, mb, nb, expert, j0, js, cnt, multi, meta, A, AS, W, WS, pools, rows, ready, done, nblk, ctls, me,
-             anyp):
+             anyp, qh, xcd, plan):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
@@ -743,26 +830,33 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                 return fx.Int32(buffer_ops.buffer_load(mr_, (expert * arena + j) * 2 + which, vec_width=1,
                                                        dtype=fx.Int32, mask=j < cnt, cache_modifier=SYS))
 
-            epi_dst = []
-            for rr in range_constexpr(bm // rpp):
-                row = rr * rpp + tx // tpr
-                ok = (j0 + row * js) < cnt
-                w0 = meta_word(row, 0)
+            def dst_of(ok, w0):
                 token_row, slot = w0 & 0xFFFFFF, w0.shrui(fx.Int32(24))
                 src = ok.select(token_row // TM, fx.Int32(0))
                 route = fx.Int64(token_row % TM) * TOPK + fx.Int64(slot)
                 inbox = _sel(pools, src) + slots_off
-                epi_dst.append((ok, inbox + route * (H if fp8_ret else H * 2),
-                                inbox + TM * TOPK * H + route * (H // 32),
-                                _sel(pools, src) + ssq_off + (route * NPART + fx.Int64(nb)) * 4))
-            counter = ready + fx.Int64(mb) * READY_STRIDE
-            got = _poll(counter)
-            if const_expr(hot):
-                # tile() compiles run() twice (the weights' cache policy) and the copies share their epilogue from
-                # pass 0's `if ok` on, so the structurized CFG has a path from here into it that skips both copies'
-                # wait before the first remote store: the loads issued so far (route records, poll) retire here, or
-                # the compiler's wait for one of them lands between the remote stores
-                fx.rocdl.s_waitcnt(vmcnt=0)
+                return (ok, inbox + route * (H if fp8_ret else H * 2), inbox + TM * TOPK * H + route * (H // 32),
+                        _sel(pools, src) + ssq_off + (route * NPART + fx.Int64(nb)) * 4)
+
+            epi_dst = []
+            if const_expr(smem):
+                wsc = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(wave)))  # scalar: the copy's offset, the poller
+                counter = ready + fx.Int64(mb) * READY_STRIDE
+                # the tile issues no vector load before run()'s copies split: the poll and the route words are scalar
+                # loads after the weight loads, and the next-item pop is issued inside each copy
+            else:
+                for rr in range_constexpr(bm // rpp):
+                    row = rr * rpp + tx // tpr
+                    ok = (j0 + row * js) < cnt
+                    epi_dst.append(dst_of(ok, meta_word(row, 0)))
+                counter = ready + fx.Int64(mb) * READY_STRIDE
+                got = _poll(counter)
+                if const_expr(hot):
+                    # tile() compiles run() twice (the weights' cache policy) and the copies share their epilogue
+                    # from pass 0's `if ok` on, so the structurized CFG has a path from here into it that skips both
+                    # copies' wait before the first remote store: the loads issued so far (route records, poll)
+                    # retire here, or the compiler's wait for one of them lands between the remote stores
+                    fx.rocdl.s_waitcnt(vmcnt=0)
             if const_expr(w2r):
                 # the first weight stages and scales are in flight before the wait; with the activation ring their
                 # marks are the activation stages' (stage t's group then also holds later weight stages: a
@@ -774,7 +868,16 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                 sring = [load_s(k) for k in range_constexpr(pf)]
             else:
                 wring = [load_w(k) for k in range_constexpr(pf)]
-            _await(counter, signal, got)
+            if const_expr(smem):
+                # the next item's queue head (thread 0's old value), issued after the split; the item is formed from it
+                # at the tile's end, as arithmetic here would wait for the pop before the activation ring's first stages
+                head = _lane0_add(qh, 1)
+                _await_s(counter, signal, wsc)
+                # this wave's 8 route words (pass p, half h: word 2 p + h), issued here and waited for at their first
+                # use, after the activation ring's first stages are in flight
+                words = _sload8_glc(meta + mcopy_off + fx.Int64(mb) * MCOPY_BLOCK, wsc * MCOPY_WAVE, MCOPY_BLOCK)
+            else:
+                _await(counter, signal, got)
             if const_expr(nbuf):
                 for t in range_constexpr(nbuf - 1):
                     issue(t, with_w=False)
@@ -801,6 +904,15 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                 if const_expr(nbw - 1 < KT2):
                     issue_w(nbw - 1)
                     fx.rocdl.asyncmark()
+            if const_expr(smem):
+                # the destinations after the ring's first stages are issued and the first one has landed (the
+                # scheduler would otherwise move the words' first use, and with it their wait, above those issues)
+                fx.rocdl.sched_barrier(0)
+                lo = (_pin(tx) // tpr) % (64 // tpr) == 0  # the row's half of the wave (formed here, not at entry)
+                for rr in range_constexpr(bm // rpp):
+                    row = rr * rpp + tx // tpr
+                    ok = (j0 + row * js) < cnt
+                    epi_dst.append(dst_of(ok, lo.select(fx.Int32(words[2 * rr]), fx.Int32(words[2 * rr + 1]))))
             for k in range_constexpr(KT2):
                 if const_expr(nbuf and not apipe):
                     fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1 - k))
@@ -943,6 +1055,9 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             retire(counter, H // tn, done, nblk, ctls, me)
+            if const_expr(smem):
+                if tx == 0:
+                    llvm.StoreOp(_raw(xcd + XCDS * head), _lds_ptr(plan, 512), alignment=4)
 
         # an expert with several blocks reads its weights once per block: cached loads let concurrent blocks
         # share them in L2, a lone block streams them non-temporally
@@ -1495,12 +1610,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         tg1 = fx.Int64(0)
         tg2 = fx.Int64(0)
         while item < total:
-            nxt = fx.Int32(0)
-            if const_expr(xcdq):
-                nxt = xcd + XCDS * _lane0_add(qh, 1)  # thread 0's value; used at the item's end
-            elif tx == 0:
-                nxt = pop()
             is1 = item < n1
+            nxt = fx.Int32(0)
+            if const_expr(not xcdq):
+                if tx == 0:
+                    nxt = pop()
             j2 = item - n1
             if const_expr(xcdq):
                 # XCD x starts its GEMM2 walk s blocks after XCD x - 1 (wrapping) and keeps its own items, so the
@@ -1536,15 +1650,24 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             multi = (eend - fb) > 1
             if const_expr(TRACE):
                 t_a = _rt()
+            # every wave reads an item's word before the tile's first workgroup barrier (each tile body has one), so the
+            # next one may overwrite it at the tile's end. On the 8-wave tier each item takes the next one on its own
+            # path: a GEMM1 item before its tile (retired by the tile's signal wait, before the store below), a GEMM2
+            # tile after the copies of its body split (it stores the word itself), so no returning load is pending
+            # where the GEMM2 copies split, on any path
             if is1:
+                if const_expr(xcdq):
+                    head = _lane0_add(qh, 1)  # thread 0's old head: nothing uses it before the tile's end
                 g1(base, mb, nbt, e, j0, js, cnt, multi, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
+                if const_expr(xcdq):
+                    if tx == 0:
+                        llvm.StoreOp(_raw(xcd + XCDS * head), _lds_ptr(plan, 512), alignment=4)
             else:
                 g2(base, mb, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready, done, nblk, ctls, me,
-                   anyp)
-            # every wave read this item's word before the tile's first workgroup barrier (each tile body has one): the
-            # next one may overwrite it now
-            if tx == 0:
-                llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
+                   anyp, qh, xcd, plan)
+            if const_expr(not xcdq):
+                if tx == 0:
+                    llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
             if const_expr(TRACE):
