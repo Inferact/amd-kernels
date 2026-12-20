@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Graph replay of the sorted launches at decode token counts (``host._use_sorted_decode``) per tile config and column
-tile rotation, A B B A against ``host.SORTED_DECODE_CONFIG`` as shipped (rotated) over ``--layers`` weight sets; median
-us per call."""
+tile rotation, A B B A against ``host.SORTED_DECODE_CONFIG`` as shipped (rotated, padding rows skipped) over
+``--layers`` weight sets; median us per call. Every config skips the padding rows' activation bytes where the kernel
+takes it (``qs``: a GEMM2 ring, bm <= 64), as the decode tier does."""
 import argparse
 import statistics
 
@@ -41,7 +42,8 @@ def make_inputs(dist, n, seed):
 
 def call(cfg, rotate, w, ns, inputs):
     xc, xs, ids, wt, out = inputs
-    return host._experts_prefill_fused(xc, xs, w, wt, ids, ns, EPS, out, RANK_OFFSET, cfg, rotate=rotate)
+    qs = bool(cfg[6] > 0 and cfg[0] <= 64)
+    return host._experts_prefill_fused(xc, xs, w, wt, ids, ns, EPS, out, RANK_OFFSET, cfg, rotate=rotate, qs=qs)
 
 
 def graph_of(cfg, rotate, ws, ns, inputs):
