@@ -145,3 +145,23 @@ def test_warmup_no_compile_after():
     finally:
         MlirCompiler.compile = orig
     assert nm.__name__.endswith("q1280_kv512")
+
+
+@pytest.mark.parametrize("m", ROWS)
+def test_scale_shuffled(m):
+    """``scale_shuffled``: the same scale bytes in AITER's shuffled layout (the padding rows' bytes untouched); the
+    other outputs equal those of a call without it."""
+    require_gfx950()
+    from aiter.ops.shuffle import shuffle_scale_a16w4
+
+    x, qw, kw = make(m, 9)
+    q, kv = x.split([1280, 512], dim=-1)
+    pad = (m + 31) // 32 * 32
+    sh = torch.full((pad, 40), 0xA5, dtype=torch.uint8, device="cuda")
+    codes, scale, kv_out = rmsnorm_dual_mxfp8(q, kv, qw, kw, EPS, scale_shuffled=sh)
+    plain = rmsnorm_dual_mxfp8(q, kv, qw, kw, EPS)
+    assert torch.equal(codes.view(torch.uint8), plain[0].view(torch.uint8))
+    assert torch.equal(scale, plain[1]) and torch.equal(kv_out, plain[2])
+    full = torch.full((pad, 40), 0xA5, dtype=torch.uint8, device="cuda")
+    full[:m] = scale
+    assert torch.equal(sh, shuffle_scale_a16w4(full, 1, False))

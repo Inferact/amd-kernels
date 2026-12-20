@@ -175,3 +175,18 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     assert moe.fused_ep_expert_weights(*w, world=8, top_k=6, shared_expert=s) == ("shared", "row_major", s)
     sw = moe.fused_ep_expert_weights(*w, world=8, top_k=6, shuffled=True, shared_expert=s)
     assert sw == ("shared", "shuffled", s)
+
+
+def test_prepare_mxfp8_q_rope_fp8_kv_insert(monkeypatch):
+    from amd_kernels.gemm.mxfp8_common import prepared
+
+    monkeypatch.setattr(prepared, "preshuffled", lambda w, s, pre=None: (w if pre is None else pre, "scale"))
+    w, aiter = meta(32768, 1280, dtype=F8), meta(32768, 1280, dtype=F8)
+    h = attention.prepare_mxfp8_q_rope_fp8_kv_insert(w, meta(1024, 40, dtype=U8), heads=64, rotary_dim=64,
+                                                     weight_preshuffled=aiter)
+    assert isinstance(h, Prepared) and h.op == "mxfp8_q_rope_fp8_kv_insert"
+    assert h.weight is aiter and h.weight_scale == "scale"
+    assert "no kernel" in attention.prepare_mxfp8_q_rope_fp8_kv_insert(meta(16384, 1280, dtype=F8),
+                                                                        meta(512, 40, dtype=U8), heads=32,
+                                                                        rotary_dim=64)
+    assert "e4m3" in attention.prepare_mxfp8_q_rope_fp8_kv_insert(meta(32768, 1280), None, heads=64, rotary_dim=64)

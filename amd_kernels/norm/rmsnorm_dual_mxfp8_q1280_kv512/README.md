@@ -20,9 +20,12 @@ the last fp32 bit, so against the torch reference about 3e-6 of the bf16 values 
 
 - `rmsnorm_dual_mxfp8`: the q codes + scales and the kv bf16 of a q / kv pair; outputs may be the caller's static
   buffers; graph-capture safe, no atomics, bitwise repeatable.
-- `warmup_rmsnorm_dual_mxfp8`: compiles the one variant before graph capture (also the first call's warm-up).
+- `rmsnorm_dual_mxfp8(..., scale_shuffled=)`: the scale bytes also in AITER's shuffled layout (rows padded to 32, the
+  padding rows unwritten), for a GEMM that reads that layout (`attention.mxfp8_q_rope_fp8_kv_insert`).
+- `warmup_rmsnorm_dual_mxfp8`: compiles the variants before graph capture (also the first call's warm-up).
 
-The kernel has one variant at every M (`kernel.py`: seven waves per row, five for q and two for kv).
+The kernel has one variant at every M (`kernel.py`: seven waves per row, five for q and two for kv), with or without
+the shuffled scale store.
 
 ## Performance
 

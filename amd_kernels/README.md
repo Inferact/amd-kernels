@@ -198,6 +198,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   norm + RoPE + fp8 KV insert, 1 or 2 KV heads per GPU (TP4 / TP2).
 - [`attention/rope_fp8_kv_insert_h64_d512_rot64`](attention/rope_fp8_kv_insert_h64_d512_rot64/README.md): query RoPE +
   e4m3 quant and KV RoPE + e4m3 cache insert, 64 heads of 512.
+- [`attention/mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280`](attention/mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280/README.md):
+  the query projection (MXFP8, K 1280) with the query RoPE + e4m3 quant in its epilogue, and the KV RoPE + e4m3 insert.
 - [`attention/compressor_insert_d512_idx128_rot64`](attention/compressor_insert_d512_idx128_rot64/README.md):
   compressor pool + RMSNorm + RoPE and the latent / indexer key cache inserts.
 - [`attention/sparse_mla_decode_fp8kv_h64_d512_rot64`](attention/sparse_mla_decode_fp8kv_h64_d512_rot64/README.md):
@@ -243,6 +245,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`attention/sparse_mla_decode_common`](attention/sparse_mla_decode_common/README.md): the sparse MLA decode entry.
 - [`attention/rope_fp8_kv_insert_common`](attention/rope_fp8_kv_insert_common/README.md): the RoPE + fp8 KV insert
   entry.
+- [`attention/mxfp8_q_rope_fp8_kv_insert_common`](attention/mxfp8_q_rope_fp8_kv_insert_common/README.md): the query
+  projection + RoPE / e4m3 epilogue + KV insert entry.
 - [`attention/compressor_insert_common`](attention/compressor_insert_common/README.md): the compressor insert entry.
 - [`attention/gemma_norm_rope_insert_common`](attention/gemma_norm_rope_insert_common/README.md): the Gemma-norm qkv
   norm + RoPE + fp8 insert entry.
