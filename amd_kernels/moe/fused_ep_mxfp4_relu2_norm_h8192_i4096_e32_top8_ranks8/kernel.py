@@ -670,8 +670,9 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
     ranks' pool addresses), and each row's square sum over the tile into its partial ``nb`` beside it. ``multi``:
     the expert has several blocks (``hot``: its weights are read from the cache).
     ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` 64, ``tn`` 256; the tile takes its workgroup's next
-    item from its XCD's queue head ``qh`` and stores it to the plan word at ``plan``). ``fp8_ret``: the rows go out as
-    MXFP8 (8 e4m3 codes and, per 32 columns, one e8m0 scale) and the square sums are of the dequantized values.
+    item from its XCD's queue head ``qh`` and stores it to the plan word at ``plan``; the ranks' pool addresses come
+    from the plan region's table). ``fp8_ret``: the rows go out as MXFP8 (8 e4m3 codes and, per 32 columns, one e8m0
+    scale) and the square sums are of the dequantized values.
     ``w2r`` 1: w2's codes in the row layout of ``moe/mxfp4_relu2_norm_h8192_i4096_e32_top8``
     (``host.w2_shuffled_to_rows_``), the scales shuffled as for ``w2r`` 0: each 128-K step's ``128 x tn / 2`` bytes
     reach LDS by async DMA (through the activation ring's stages, or an ``nbw``-stage ring of their own without one)
@@ -834,9 +835,13 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                 token_row, slot = w0 & 0xFFFFFF, w0.shrui(fx.Int32(24))
                 src = ok.select(token_row // TM, fx.Int32(0))
                 route = fx.Int64(token_row % TM) * TOPK + fx.Int64(slot)
-                inbox = _sel(pools, src) + slots_off
+                if const_expr(smem):
+                    pool = fx.Int64(llvm.load(T.i64, _lds_ptr(plan, PLAN_POOLS + src * 8), alignment=8))
+                else:
+                    pool = _sel(pools, src)
+                inbox = pool + slots_off
                 return (ok, inbox + route * (H if fp8_ret else H * 2), inbox + TM * TOPK * H + route * (H // 32),
-                        _sel(pools, src) + ssq_off + (route * NPART + fx.Int64(nb)) * 4)
+                        pool + ssq_off + (route * NPART + fx.Int64(nb)) * 4)
 
             epi_dst = []
             if const_expr(smem):
@@ -1328,6 +1333,7 @@ def _store32_sys(addr, value):
 
 PLAN_IDS = 1024  # byte offset of the dispatch's route ids in the plan region of LDS
 PLAN_BYTES = 2048
+PLAN_POOLS = 768  # 8-wave tier: byte offset of the ranks' pool addresses (one i64 each) in the plan region
 
 
 @functools.cache
@@ -1583,6 +1589,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     llvm.StoreOp(_raw(anyp_w), _lds_ptr(plan, 528), alignment=4)
         if tx == 0:
             llvm.StoreOp(_raw(first), _lds_ptr(plan, 512), alignment=4)
+        if const_expr(xcdq):
+            # the ranks' pool addresses for GEMM2's destinations, read per lane from LDS, so the item loop does not hold
+            # them in 16 scalar registers
+            if tx < world:
+                llvm.StoreOp(_raw(_sel(pools, tx)), _lds_ptr(plan, PLAN_POOLS + tx * 8), alignment=8)
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         fx.gpu.barrier()
 
