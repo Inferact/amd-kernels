@@ -26,8 +26,8 @@ RMS error of the layer output, the size of the MXFP8 input's own error: validate
   expert, in new tensors: the load holds a transient copy of the local experts).
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
   process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows (`shared_expert=True`: + shared;
-  `runs_shared_expert` says per call whether it runs, else call with `w.routed()`; `fp8_return=True`: MXFP8 returns in
-  the 128-row tier).
+  `runs_shared_expert` says per call whether it runs, else call with `w.routed()`; `fp8_return=True`, also through
+  `moe.prepare_expert_parallel`: MXFP8 returns in the 128-row tier).
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
 
 `host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count: tiles are sized for twice the rank's tokens
