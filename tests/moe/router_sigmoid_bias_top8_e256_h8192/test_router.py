@@ -73,7 +73,7 @@ def test_rows_grow_and_shrink_in_a_tier(gate):
         check(router_sigmoid_bias_top8_e256_h8192(x, ws, bias, SCALE, expert_offset=32), x, w, bias, 32)
 
 
-@pytest.mark.parametrize("n", (7, 72, 288, 448, 2048))
+@pytest.mark.parametrize("n", (7, 72, 216, 288, 448, 2048))
 def test_repeat_and_graph_replay(gate, n):
     w, ws, bias = gate
     x = make_x(n, 3)
