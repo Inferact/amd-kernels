@@ -48,6 +48,14 @@ only. In the 128-row tier all of its GEMM1 tiles run there (cached weight loads,
 body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies. A pool with the
 shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
 rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
+
+MXFP8 return (``compile_fused(retfp8=True)``, the 128-row tier of ``ExpertParallel(fp8_return=True)``): a GEMM2 tile
+quantizes its route-weighted bf16 rows to MXFP8 (e4m3 with one e8m0 per 32 columns, from four lanes' amax) and returns
+8 code bytes per lane into the ``slots8`` inbox of the token's rank (the e8m0 bytes of 128 columns from the first lane
+of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch stores its epoch + 1 into ``CTL_RF8`` of
+every rank, and every workgroup reads all ranks' words after the arrival wait: the rows go back as MXFP8 only when
+every rank's call returns MXFP8 (one decision for the whole call, the same on every rank), else as bf16, so the ranks
+may run different tiers.
 """
 import functools
 
@@ -79,6 +87,7 @@ CNT_STRIDE = 256  # bytes between two expert counters: one remote atomic stream 
 CTL_CNT = 0  # control words (uncached memory the peers write): per call parity 64 expert counters,
 CTL_ARRIVE = 2 * 64 * CNT_STRIDE  # the dispatch arrival flag of every source rank (64 B apart),
 CTL_FIN = CTL_ARRIVE + 16 * 64  # and its finish counter
+CTL_RF8 = CTL_FIN + 16 * 64  # and, from a call that returns its rows in MXFP8, the call's epoch + 1
 CTL_BYTES = 65536
 ARRIVE_GROUPS = 16  # workgroups of the dispatch count themselves in this many groups, the last of each in a final counter
 LOC_EP, LOC_RETIRE, LOC_DONE = 0, 32, 48  # word indices of the local state
@@ -111,13 +120,15 @@ SHARED_EARLY = 4  # up to this many shared blocks run GEMM1 before the arrival w
 
 def pool_layout(world: int, epr: int = E, nslot: int = TOPK) -> dict:
     """Byte offsets of a rank's pool: receive rows, their scales, route records, combine inbox (``nslot`` rows per
-    token)."""
+    token), and the MXFP8 inbox of the routed slots (codes ``[TM, 6, 5120]``, then e8m0 ``[TM, 6, 160]``; a pool
+    without ``fp8_return`` ends at ``slots8``)."""
     rx = 0
     rxs = rx + world * TM * H
     meta = rxs + (world * TM * (H // 32) + 4095) // 4096 * 4096
     slots = meta + (epr * world * TM * 8 + 4095) // 4096 * 4096
-    total = slots + TM * nslot * H * 2
-    return {"rx": rx, "rxs": rxs, "meta": meta, "slots": slots, "total": total}
+    slots8 = slots + (TM * nslot * H * 2 + 4095) // 4096 * 4096
+    total = slots8 + TM * TOPK * (H + H // 32)
+    return {"rx": rx, "rxs": rxs, "meta": meta, "slots": slots, "slots8": slots8, "total": total}
 
 
 def max_blocks(world: int, block_m: int, epr: int = E) -> int:
@@ -297,6 +308,13 @@ def _fp8(old, a, b, scale, hi):
     return fx.Int32(llvm.bitcast(T.i32, res))
 
 
+def _fp8x2_f32(word, scale, hi):
+    """v_cvt_scalef32_pk_f32_fp8: the e4m3 bytes 0, 1 (``hi``: 2, 3) of ``word`` times ``scale`` -> two f32."""
+    r = Vec(llvm.call_intrinsic(T.vec(2, T.f32), "llvm.amdgcn.cvt.scalef32.pk.f32.fp8",
+                                [fx.as_ir_value(word), fx.as_ir_value(scale), fx.Boolean(hi).ir_value()], [], []))
+    return [fx.Float32(r[0]), fx.Float32(r[1])]
+
+
 _SCAN_DPP = ((0x111, 0xF, True), (0x112, 0xF, True), (0x114, 0xF, True), (0x118, 0xF, True),
              (0x142, 0xA, False), (0x143, 0xC, False))
 
@@ -411,6 +429,48 @@ def _retire_fin_for(world):
                         _atomic_sys_add(ctls[r] + (CTL_FIN + 64 * me), 1)
 
     return retire
+
+
+@functools.cache
+def _send_mxfp8_for(world, epr, tn, nslot):
+    """``send(d0, d1, d2, d3, src, tok, slot, do, f8, pools, nb, col, tx)``: the 8 bf16 columns ``nb * tn + col``
+    (dwords ``d0..d3``) of inbox row ``slot`` of token ``tok`` of rank ``src``, where ``do``: with the uniform ``f8``
+    as MXFP8 into its ``slots8`` (per 32 columns, four lanes of an output row's 32 per 256 columns, the e8m0 of
+    ``ceil_pow2(amax / 448)``, 8 code bytes per lane, the e8m0 bytes of 128 columns from the first lane of 16; every
+    lane takes part in the exchange), else as bf16 into its inbox."""
+    lay = pool_layout(world, epr, nslot)
+    s8 = lay["slots8"]
+
+    @flyc.jit
+    def send(d0, d1, d2, d3, src, tok, slot, do, f8, pools, nb, col, tx):
+        f = []
+        for dw in (d0, d1, d2, d3):
+            f += [(dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)]
+        amax = fx.math.absf(f[0])
+        for j in range_constexpr(1, 8):
+            z = fx.math.absf(f[j])
+            amax = (amax > z).select(amax, z)
+        for o in (1, 2):
+            z = amax.shuffle_xor(o, 64)
+            amax = (amax > z).select(amax, z)
+        e = _e8m0(amax)
+        scale = (e << 23).bitcast(fx.Float32)
+        cw = [_fp8(_fp8(fx.Int32(0), f[4 * q], f[4 * q + 1], scale, False), f[4 * q + 2], f[4 * q + 3], scale, True)
+              for q in range_constexpr(2)]
+        sw = ((e & 255) | ((e.shuffle_xor(4, 64) & 255) << 8) | ((e.shuffle_xor(8, 64) & 255) << 16)
+              | ((e.shuffle_xor(12, 64) & 255) << 24))
+        pool = _sel(pools, src)
+        r8 = fx.Int64(tok) * TOPK + fx.Int64(slot)
+        if do & f8:
+            _store64_sys(pool + s8 + r8 * H + nb * tn + col,
+                         (fx.Int64(fx.Uint32(cw[1])) << 32) | fx.Int64(fx.Uint32(cw[0])))
+            if tx % 16 == 0:
+                _store32_sys(pool + s8 + TM * TOPK * H + r8 * (H // 32) + (nb * tn + col) // 32, sw)
+        if do & ~f8:
+            _store128_sys(pool + lay["slots"] + ((fx.Int64(tok) * nslot + fx.Int64(slot)) * H + nb * tn + col) * 2,
+                          Vec.from_elements([d0, d1, d2, d3], fx.Int32))
+
+    return send
 
 
 @functools.cache
@@ -700,18 +760,21 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
 
 
 @functools.cache
-def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK):
+def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK, retfp8=False):
     """The GEMM2 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, Q, QS, W, WS, pools, rows,
-    ready, done, nblk, ctls, me)`` of block ``mb`` (as in ``_gemm1_tile``) and column tile ``nb``, and its LDS bytes.
-    ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its weight loads are in flight.
+    ready, done, nblk, ctls, me, plan)`` of block ``mb`` (as in ``_gemm1_tile``) and column tile ``nb``, and its LDS
+    bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its weight loads are in
+    flight.
     The route-weighted bf16 rows go through an LDS tile to 16-byte write-through stores of whole rows into row
     ``slot`` of token ``token`` in the combine inbox of the row's source rank (``pools`` the ranks' pool addresses).
     ``multi``: the expert has several blocks (``hot``: its weights are read from the cache). ``nwv`` waves per
     workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256). ``shared``: a launch with the shared expert (``WS``
     holds one more expert); ``nslot``: inbox rows per token; ``fp8``: the shared expert's body (FP8 weights in slots
     ``expert``, ``expert + 1``; row ``j`` is the rank's token ``j`` with weight 1, returned to inbox row ``TOPK`` of
-    the own pool)."""
+    the own pool). ``retfp8``: the rows go to the MXFP8 inbox (``_send_mxfp8_for``) when every rank's call returns
+    MXFP8 (the flag at ``RET_LDS`` of the plan region ``plan``)."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
+    assert not retfp8 or (not fp8 and tn == 256 and nwv == 8)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
     tpr = tn // 8  # threads of an output row, 16 bytes each
@@ -726,10 +789,12 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
     wst = 2048 if fp8 else 1024  # weight bytes per 16 columns and K step
     tid_lim = SHARED_TILE_TID if fp8 else TILE_TID
     retire = _retire_fin_for(world)
+    if retfp8:
+        send = _send_mxfp8_for(world, epr, tn, nslot)
 
     @flyc.jit
     def tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, A, AS, W, WS, pools, rows, ready, done, nblk,
-             ctls, me):
+             ctls, me, plan):
         tx = _tile_tid(bm, tid_lim)
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
@@ -816,10 +881,13 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                 row = rr * rpp + tx // tpr
                 ok = (j0 + row * js) < cnt
                 w0 = meta_word(row, 0)
-                token_row, slot = w0 & 0xFFFFFF, w0.shrui(fx.Int32(24))
-                src = ok.select(token_row // TM, fx.Int32(0))
-                epi_dst.append((ok, _sel(pools, src) + slots_off
-                                + ((fx.Int64(token_row % TM) * nslot + fx.Int64(slot)) * H) * 2))
+                if const_expr(retfp8):
+                    epi_dst.append((ok, w0))
+                else:
+                    token_row, slot = w0 & 0xFFFFFF, w0.shrui(fx.Int32(24))
+                    src = ok.select(token_row // TM, fx.Int32(0))
+                    epi_dst.append((ok, _sel(pools, src) + slots_off
+                                    + ((fx.Int64(token_row % TM) * nslot + fx.Int64(slot)) * H) * 2))
             counter = ready + fx.Int64(mb) * READY_STRIDE
             got = _poll(counter)
             wring = [load_w(k) for k in range_constexpr(pf)]
@@ -893,13 +961,23 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                                  _lds_ptr(base, (mi * 16 + l16) * row_b + col * 2), alignment=8)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
+            if const_expr(retfp8):
+                all8 = _plan_u(plan, RET_LDS) == 1
             for rr in range_constexpr(bm // rpp):
                 row = rr * rpp + tx // tpr
-                ok, dst = epi_dst[rr]
                 col = tx % tpr * 8
-                v = llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16)
-                if ok:
-                    _store128_sys(dst + (nb * tn + col) * 2, v)
+                if const_expr(retfp8):
+                    ok, w0 = epi_dst[rr]
+                    tr = w0 & 0xFFFFFF
+                    src = ok.select(tr // TM, fx.Int32(0))
+                    v = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16))
+                    send(fx.Int32(v[0]), fx.Int32(v[1]), fx.Int32(v[2]), fx.Int32(v[3]), src, tr % TM,
+                         w0.shrui(fx.Int32(24)), ok, all8, pools, nb, col, tx)
+                else:
+                    ok, dst = epi_dst[rr]
+                    v = llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16)
+                    if ok:
+                        _store128_sys(dst + (nb * tn + col) * 2, v)
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             retire(counter, H // tn, done, nblk, ctls, me)
@@ -963,21 +1041,28 @@ def _reduce_tile(*, world, epr, nslot=TOPK, shared=False):
 
 
 @functools.cache
-def _reduce_wide(*, world, epr, nt, nw, nslot=TOPK, shared=False):
-    """The combine of all tokens ``run(bid, TID, slots, OUT, m)`` spread over every thread of the launch (8-wave tiers):
-    the same sums as ``_reduce_tile`` (slot order, FP32, one rounding), one 8-column chunk per thread and pass, its
-    inbox loads in flight before the sum, a wave's 64 chunks in one token."""
+def _reduce_wide(*, world, epr, nt, nw, nslot=TOPK, shared=False, retfp8=False):
+    """The combine of all tokens ``run(bid, TID, slots, OUT, m, plan)`` spread over every thread of the launch (8-wave
+    tiers): the same sums as ``_reduce_tile`` (slot order, FP32, one rounding), one 8-column chunk per thread and pass,
+    its inbox loads in flight before the sum, a wave's 64 chunks in one token. ``retfp8``: when every rank's call
+    returns MXFP8 (the flag at ``RET_LDS`` of the plan region ``plan``) the routed slots are read from the MXFP8 inbox
+    and scaled."""
     cols = 8
     cpt = H // cols  # chunks per token, a multiple of 64
     step = nw * nt
     nsum = TOPK + int(shared)
 
     @flyc.jit
-    def run(bid, TID, slots, OUT, m):
+    def run(bid, TID, slots, OUT, m, plan):
         tx = fx.thread_idx.x
         sr = buffer_ops.create_buffer_resource_from_addr(slots, num_records_bytes=TM * nslot * H * 2)
         outr = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=m * H * 2)
         total = m * cpt
+        if const_expr(retfp8):
+            all8 = _plan_u(plan, RET_LDS) == 1
+            s8r = buffer_ops.create_buffer_resource_from_addr(
+                slots + (pool_layout(world, epr, nslot)["slots8"] - pool_layout(world, epr, nslot)["slots"]),
+                num_records_bytes=TM * TOPK * (H + H // 32))
         passes = (total + (step - 1)) // step
         for it in range(fx.Int32(0), passes, fx.Int32(1)):
             c = it * step + bid * nt + tx
@@ -991,16 +1076,36 @@ def _reduce_wide(*, world, epr, nt, nw, nslot=TOPK, shared=False):
                     e_s = fx.Int32(TID[token * TOPK + s])
                     routed = (e_s >= 0) & (e_s < epr * world)
                     msk = ok & routed
-                raw.append(Vec(buffer_ops.buffer_load(
+                m8 = None
+                if const_expr(retfp8 and s < TOPK):
+                    cc = c - token * cpt
+                    f8 = all8 & msk
+                    m8 = (f8, Vec(buffer_ops.buffer_load(s8r, ((token * TOPK + s) * H + cc * cols) // 4, vec_width=2,
+                                                         dtype=fx.Int32, mask=f8, cache_modifier=SYS)),
+                          fx.Int32(buffer_ops.buffer_load(s8r, (TM * TOPK * H + (token * TOPK + s) * (H // 32)) // 4
+                                                          + cc // 16, vec_width=1, dtype=fx.Int32, mask=f8,
+                                                          cache_modifier=SYS)), cc)
+                    msk = msk & ~f8
+                raw.append((Vec(buffer_ops.buffer_load(
                     sr, ((token * nslot + s) * H + (c - token * cpt) * cols) // 2, vec_width=4, dtype=fx.Int32,
-                    mask=msk, cache_modifier=SYS)))
+                    mask=msk, cache_modifier=SYS)), m8))
             acc = [None] * cols
             for s in range_constexpr(nsum):
+                r16, m8 = raw[s]
+                vals = []
                 for j in range_constexpr(cols // 2):
-                    dw = fx.Int32(raw[s][j])
-                    halves = ((dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32))
-                    for h, v in enumerate(halves):
-                        acc[j * 2 + h] = v if s == 0 else acc[j * 2 + h] + v
+                    dw = fx.Int32(r16[j])
+                    vals += [(dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)]
+                if const_expr(m8 is not None):
+                    f8, c8, sc, cc = m8
+                    scale = (((sc >> (((cc // 4) % 4) * 8)) & 255) << 23).bitcast(fx.Float32)
+                    v8 = []
+                    for q in range_constexpr(2):
+                        for hi in (False, True):
+                            v8 += _fp8x2_f32(fx.Int32(c8[q]), scale, hi)
+                    vals = [f8.select(a8, a16) for a8, a16 in zip(v8, vals)]
+                for j in range_constexpr(cols):
+                    acc[j] = vals[j] if s == 0 else acc[j] + vals[j]
             packed = [Vec.from_elements([acc[2 * j], acc[2 * j + 1]], fx.Float32).to(fx.BFloat16)
                       .bitcast(fx.Int32)[0] for j in range_constexpr(cols // 2)]
             buffer_ops.buffer_store(Vec.from_elements(packed, fx.Int32), outr, c * (cols // 2), mask=ok)
@@ -1052,19 +1157,21 @@ def _store32_sys(addr, value):
 #   1024-1279  PLAN_IDS (dispatch only)
 #   1280-1535  ACKED (dispatch only)
 #   1284       TAIL_LIM (64-row tier): in ACKED's space, written after the dispatch phase's last barrier
+#   1536       RET_LDS (MXFP8 return)
 PLAN_IDS = 1024  # byte offset of the dispatch's route ids in the plan region of LDS
 PLAN_BYTES = 2048
+RET_LDS = 1536  # byte offset in the plan region of LDS: 1 if every rank's call returns MXFP8 (CTL_RF8), else 0
 ACKED = 1280  # byte offset in the plan region of LDS: per (token, route) the dispatch waves that saw its rows acked
 
 
 @functools.cache
-def _dispatch_phase(*, world, epr, nd, nt, quant_in):
+def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False):
     """The dispatch of workgroup ``bid`` (tokens ``bid * tc`` .. of ``tc = ceil(m / nd)``). The last wave claims a
     record slot on the owner of every route of the workgroup's tokens through a remote counter and writes the record
     there (its atomics do not hold up the others); the other waves send each token's fp8 row and e8m0 scales to
     the arena row ``me * TM + token`` of every distinct rank that owns one of its experts (a thread owns 16 columns,
     two threads one scale group, eight threads one scale word). The workgroup then adds 1 to the ``arrive`` word of
-    every rank."""
+    every rank. ``retfp8``: workgroup 0 stores the epoch + 1 into ``CTL_RF8`` of every rank first."""
     layout = pool_layout(world, epr)
     pw = nt - 64  # threads that send rows
     chunks = H // 16
@@ -1111,6 +1218,9 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
             return res
 
         per_row = 2 if quant_in else 1
+        if const_expr(retfp8):
+            if (bid == 0) & (tx < world):
+                _store32_sys(_sel(ctls, tx) + (CTL_RF8 + 64 * me), ep + 1)
         cur0 = load_row(tok0, (ntok > 0) & (tx < pw))
         late = m >= LATE_CLAIM
         if tx < 64:
@@ -1259,17 +1369,18 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False):
+                  shared_expert=False, retfp8=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
-    expert, module docstring)."""
+    expert; ``retfp8``: the routed rows return as MXFP8; module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
+    r8 = {"retfp8": True} if retfp8 else {}
     nt = 64 * nwv
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot,
                                 shared=shared_expert)
     c1 = I // tn1
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
-                           shared=shared_expert, nslot=nslot)
+                           shared=shared_expert, nslot=nslot, **r8)
     c2 = H // tn2
     # the shared expert's block rows: the launch's, at most SHARED_MAX_BM (a 128-row launch runs 64-row shared blocks)
     sbm = min(bm, SHARED_MAX_BM)
@@ -1288,9 +1399,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
                                  nwv=nwv, shared=True, fp8=True, nslot=nslot)
         assert tn1s == tn1 and lds1s <= lds1 and lds2s <= lds2
-    dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in)
+    dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8)
     red = _reduce_tile(world=world, epr=epr, nslot=nslot, shared=shared_expert)
-    redw = _reduce_wide(world=world, epr=epr, nt=nt, nw=nw, nslot=nslot, shared=shared_expert)
+    redw = _reduce_wide(world=world, epr=epr, nt=nt, nw=nw, nslot=nslot, shared=shared_expert, **r8)
     layout = pool_layout(world, epr, nslot)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     lds = max(lds1, lds2)
@@ -1299,7 +1410,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
-            + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else ""))
+            + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
+            + ("_r8" if retfp8 else ""))
 
     @fx.struct
     class Shared:
@@ -1383,6 +1495,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             if const_expr(pf_on):
                 if tx == 0:
                     llvm.StoreOp(_raw(fx.Int32(1)), _lds_ptr(plan, ARRV), alignment=4)
+            if const_expr(retfp8):  # every rank stored its flag before its arrival: whether all return MXFP8
+                f8 = (lane >= world) | (_load_sys(ctl + CTL_RF8 + lane * 64) == ep + 1)
+                all8 = (fx.rocdl.ballot(T.i64, f8) == fx.Int64(-1)).select(fx.Int32(1), fx.Int32(0))
+                if lane == 0:
+                    llvm.StoreOp(_raw(all8), _lds_ptr(plan, RET_LDS), alignment=4)
         else:
             if const_expr(pf_on):
                 # While the ranks' rows arrive, HBM is idle: the other waves read the weights of the workgroup's
@@ -1601,16 +1718,16 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 else:
                     if sh:
                         g2s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
-                            done, nblk, ctls, me)
+                            done, nblk, ctls, me, plan)
                     else:
                         g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
-                           done, nblk, ctls, me)
+                           done, nblk, ctls, me, plan)
             else:
                 if is1:
                     g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
                     g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready, done,
-                       nblk, ctls, me)
+                       nblk, ctls, me, plan)
             fx.gpu.barrier()
             if const_expr(TRACE):
                 t_b = _rt()
@@ -1639,7 +1756,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         fx.gpu.barrier()
         _trace(loc, bid, 5)
         if const_expr(nwv == 8):
-            redw(bid, TID, pool + layout["slots"], OUT, m)
+            redw(bid, TID, pool + layout["slots"], OUT, m, plan)
         else:
             for t in range(bid, m * REDUCE_SPLIT, fx.Int32(nw)):
                 red(t // REDUCE_SPLIT, t % REDUCE_SPLIT, TID, pool + layout["slots"], OUT, m)
