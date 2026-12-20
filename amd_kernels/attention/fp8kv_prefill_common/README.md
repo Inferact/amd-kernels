@@ -16,6 +16,10 @@ then attend to these, and only the prefix (positions below KV length - new token
 causal attention over the fresh K/V merged with the cached prefix. Without them (the default, unchanged) the new
 tokens' K/V are read back from the cache.
 
+Keyword-only `seq_lens_host` (the blocker takes it too): host copies `(new tokens, KV lengths)` of every sequence (the
+values of `cu_seqlens_q` and `seq_lens`), passed to the routed package, which may then plan one launch per sequence (the
+bf16 package does).
+
 ## Entry points
 
 - `fp8kv_prefill_common.fp8kv_prefill`: the attention; `fp8kv_prefill_blocker` (host checks), `fp8kv_prefill_shapes`.
