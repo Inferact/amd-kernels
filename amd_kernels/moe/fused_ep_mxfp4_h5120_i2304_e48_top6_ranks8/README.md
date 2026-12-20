@@ -13,8 +13,9 @@ Per-rank row counts may differ (0 = idle rank .. 1024). `topk_ids` are physical 
 0.99999). Assumptions: one `epr` for all ranks, one node (xGMI, IPC pools), one call in flight per device, every rank
 calls every layer (idle ranks with 0 rows); a call returns only after every rank's GEMM2 finished. Option: the layer's
 FP8 shared expert (checkpoint e4m3, e8m0 per 32 x 32 block) in the same launch on MXFP8 rows, weight 1, its slot added
-last (`reference.ep_reference(shared_expert=...)`), up to 512 tokens and rows hint (`host.SHARED_TOKENS`; above, the
-caller's own); a pool with it takes MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
+last (`reference.ep_reference(shared_expert=...)`), in every tier up to `host.SHARED_TOKENS` (1024) tokens and rows
+hint (in the 128-row tier in 64-row blocks whose GEMM1 tiles all run before the arrival wait); a pool with it takes
+MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
 
 ## Entry points
 
@@ -41,6 +42,20 @@ bit-identical.
 | uniform | 49.3 / 48.9 / 48.5 | 147.4 / 145.8 / 152.2 | 159.2 / 158.2 / 166.4 | 170.6 / 170.1 / 178.5 | 181.6 / 179.3 / 188.0 | 191.9 / 189.5 / 197.2 | 234.3 / 226.7 / 232.4 | 276.9 / 250.9 / 273.4 | 306.2 / 274.5 / 301.6 | 356.6 / 325.9 / - |
 | zipf | 43.3 / 42.0 / 42.2 | 109.3 / 107.8 / 118.0 | 139.3 / 137.9 / 143.5 | 174.0 / 163.4 / 173.0 | 233.0 / 213.2 / 224.3 | 287.7 / 248.3 / 261.7 | 442.7 / 367.7 / 381.6 | 521.8 / 429.3 / 446.5 | 547.5 / 450.5 / 469.4 | 764.2 / 622.7 / - |
 | hot | 112.5 / 112.2 / 110.7 | 155.9 / 154.6 / 160.9 | 207.1 / 204.0 / 209.0 | 238.5 / 217.4 / 223.8 | 411.0 / 360.3 / 366.7 | 579.8 / 493.9 / 506.2 | 1049.1 / 911.4 / 920.2 | 1265.7 / 1148.5 / 1156.6 | 1347.6 / 1203.8 / 1215.9 | 1766.4 / 1671.8 / - |
+
+The shared expert in the 128-row tier (above 512 tokens; `benchmark_experts.py --shared --ninputs 32`, epr 48, T
+tokens on every rank): the routed experts alone on a shared-expert pool / with the shared expert in the launch, us per
+call (max over ranks), best of 2 rounds. For comparison, the shared expert as a separate MXFP8 chain (AITER gate_up
+and down GEMMs, SiLU-mul + quant, bf16 add) took 63-65 us at 576-768 tokens and 114 us at 1024 on the same GPUs.
+
+| T per rank | 512 (64-row tier) | 576 | 768 | 1024 |
+|---|---|---|---|---|
+| uniform | 267.2 / 292.8 | 268.7 / 283.1 | 313.7 / 324.5 | 406.0 / 429.3 |
+| zipf | 427.9 / 461.9 | 475.0 / 486.2 | 591.1 / 609.4 | 756.2 / 773.9 |
+| hot | 1168.5 / 1180.2 | 1202.2 / 1246.8 | 1594.5 / 1653.2 | 2098.0 / 2126.1 |
+
+In the 128-row tier the shared GEMM1 tiles fit in the dispatch and arrival window (T 768: every rank's rows arrive at
+56 us with and without them); the GEMM2 tiles add the cost, at the tail of the queue.
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from

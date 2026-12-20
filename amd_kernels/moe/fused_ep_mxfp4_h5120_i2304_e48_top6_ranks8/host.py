@@ -12,8 +12,7 @@ import torch.distributed as dist
 from amd_kernels.common import hip_runtime as ops
 from amd_kernels.common.tensor_shim import _run_compiled
 
-from .kernel import (CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, SHARED_MAX_BM, TM, TOPK, compile_fused, pool_layout,
-                     scratch_sizes)
+from .kernel import CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile_fused, pool_layout, scratch_sizes
 
 MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
@@ -49,14 +48,14 @@ def config_for(n_tokens: int):
     return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
 
 
-# tokens per rank (and rows hint) up to which a call runs the shared expert: the 64-row tier's bound (the shared
-# expert's largest tier; a call is not sized out of it by a larger rows count)
-SHARED_TOKENS = max(bound for bound, cfg in DISPATCH if cfg[0] <= SHARED_MAX_BM)
+# tokens per rank (and rows hint) up to which a call runs the shared expert: every tier (the 128-row tier runs it in
+# 64-row blocks, ``kernel.SHARED_MAX_BM``; 8 ranks, epr 49, uniform: +9 us in the launch at 768 tokens against 65 us
+# for the stock MXFP8 chain beside it)
+SHARED_TOKENS = MAX_TOKENS
 
 
 def _shared_fits(m: int, rows_hint=None) -> bool:
-    return max(m, min(rows_hint or 0, MAX_TOKENS)) <= SHARED_TOKENS and \
-        config_for(sized_tokens(m, rows_hint))[0] <= SHARED_MAX_BM
+    return max(m, min(rows_hint or 0, MAX_TOKENS)) <= SHARED_TOKENS
 
 
 def _fp8_w13_layout(w13: torch.Tensor) -> torch.Tensor:
@@ -228,9 +227,9 @@ class ExpertParallel:
         dist.barrier(group=group)
 
     def runs_shared_expert(self, w: ExpertWeights, m: int, rows_hint=None) -> bool:
-        """Whether a call on ``m`` tokens runs ``w``'s shared expert: ``m`` and ``rows_hint`` up to ``SHARED_TOKENS``,
-        in the tiers of at most ``SHARED_MAX_BM`` rows; else the caller runs the shared expert itself and calls with
-        ``w.routed()``. The ranks may decide differently (every call keeps the pool's inbox rows)."""
+        """Whether a call on ``m`` tokens runs ``w``'s shared expert: ``m`` and ``rows_hint`` up to ``SHARED_TOKENS``
+        (every tier); else the caller runs the shared expert itself and calls with ``w.routed()``. The ranks may decide
+        differently (every call keeps the pool's inbox rows)."""
         return w.shared_expert and _shared_fits(m, rows_hint)
 
     def warm_up(self, w: ExpertWeights) -> None:

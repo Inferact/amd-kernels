@@ -3,10 +3,10 @@
 """``ExpertParallel`` on 8 GPUs: the fused dispatch / experts / combine of every rank's tokens equals ``reference.py``
 (cosine >= 0.99999 over the output, each row >= 0.9999) for uniform, skewed and all-to-rank-0 routing, MXFP8 and bf16
 rows, unequal and empty ranks, ids that are not routed, 48, 49, 56 and 63 experts per rank, an FP8 shared expert in
-the launch at 49 and 62 experts per rank (and the routed experts alone above its token bound, also on some ranks only;
-bf16 rows rejected); two runs and a CUDA graph replay with new inputs are bitwise identical to the eager run; nothing
-compiles after the warm-up. Skipped with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there
-are: a plumbing check only)."""
+the launch at 49 and 62 experts per rank in every tier (64-row shared blocks in the 128-row tier; and, under a lower
+token bound, the routed experts alone above it, also on some ranks only; bf16 rows rejected); two runs and a CUDA graph
+replay with new inputs are bitwise identical to the eager run; nothing compiles after the warm-up. Skipped with fewer
+than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
 
 import pytest
 import torch
@@ -135,12 +135,18 @@ def test_ranks8_experts63():
     run_on_8_gpus(worker, 63, cases, [[24] * WORLD], timeout=1800)
 
 
-def shared_worker(rank, errors, epr, cases, graph_counts):
+def shared_worker(rank, errors, epr, cases, graph_counts, bound=None):
     """The FP8 shared expert in the same launch (MXFP8 rows): ``ep_reference(shared_expert=...)`` where
     ``ExpertParallel.runs_shared_expert`` holds, else the routed experts alone (``w.routed()``), with the group's
-    largest count as the hint or (``hinted`` False) each rank's own count, so the ranks may decide differently; two
-    runs and a graph replay bit for bit; nothing compiles after the warm-up."""
+    largest count as the hint or (``hinted`` False) each rank's own count, so the ranks may decide differently
+    (``bound``: ``host.SHARED_TOKENS`` lowered to it); two runs and a graph replay bit for bit; nothing compiles after
+    the warm-up."""
+    from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
     from flydsl.compiler.jit_function import MlirCompiler
+
+    shipped = host.SHARED_TOKENS  # the worker processes serve later tests too
+    if bound is not None:
+        host.SHARED_TOKENS = bound
 
     dev = torch.device("cuda", torch.cuda.current_device())
     raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
@@ -199,11 +205,12 @@ def shared_worker(rank, errors, epr, cases, graph_counts):
                 errors.append(f"rank {rank}: shared graph replay {seed} differs from eager")
     finally:
         MlirCompiler.compile = orig
+        host.SHARED_TOKENS = shipped
 
 
 def test_ranks8_shared_expert():
     # the group's largest count as the hint: 16-row tiers (largest 8), 16- / 32-row (48), 64-row (up to 512), idle
-    # ranks; the cases with each rank's own count (a rank above the bound runs the routed experts alone)
+    # ranks; the cases with each rank's own count (the ranks' tiers differ)
     cases = [("uniform", [1, 8, 2, 0, 5, 8, 3, 4], True), ("skew", [16, 48, 9, 0, 33, 24, 48, 3], True),
              ("uniform", [5, 16, 48, 49, 0, 130, 300, 224], True), ("skew", [96] * WORLD, True),
              ("hot", [1, 0, 33, 64, 9, 0, 8, 192], True), ("uniform", [600, 3, 64, 0, 200, 448, 17, 96], False),
@@ -212,11 +219,23 @@ def test_ranks8_shared_expert():
     run_on_8_gpus(shared_worker, 49, cases, [24, 64, 0, 7, 200, 48, 160, 96], timeout=1800)
 
 
+def test_ranks8_shared_expert_128_row_tier():
+    # the 128-row tier (above 512 tokens or rows hint): 64-row shared blocks whose GEMM1 tiles all run before the
+    # arrival wait (16 blocks at 1024 tokens: two passes over the non-dispatch workgroups), ranks with few or no rows
+    # in it, and each rank's own count (the tiers differ between the ranks)
+    cases = [("uniform", [768] * WORLD, True), ("skew", [600, 3, 64, 0, 200, 448, 17, 96], True),
+             ("hot", [1024, 0, 5, 300, 64, 1, 128, 33], True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
+             ("skew", [1024] * WORLD, True)]
+    run_on_8_gpus(shared_worker, 49, cases, [768, 600, 0, 7, 200, 48, 513, 96], timeout=1800)
+
+
 def test_ranks8_shared_expert62():
-    # NE_MAX - 1 local experts, the most a pool with the shared expert takes
+    # NE_MAX - 1 local experts, the most a pool with the shared expert takes; a 512-token bound: a rank above it runs
+    # the routed experts alone (the ranks decide differently with their own counts)
     cases = [("uniform", [48, 0, 17, 130, 1, 64, 300, 5], True), ("skew", [700, 3, 64, 0, 200, 448, 17, 96], False),
-             ("uniform", [512, 0, 449, 480, 1, 64, 300, 5], True)]
-    run_on_8_gpus(shared_worker, 62, cases, [24] * WORLD, timeout=1800)
+             ("uniform", [512, 0, 449, 480, 1, 64, 300, 5], True), ("uniform", [640, 0, 449, 512, 1, 64, 600, 5], True),
+             ("skew", [900, 3, 520, 0, 200, 512, 17, 96], False)]
+    run_on_8_gpus(shared_worker, 62, cases, [24] * WORLD, 512, timeout=1800)
 
 
 def test_shared_expert_pool_rejects_bf16():
