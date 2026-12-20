@@ -1308,7 +1308,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             """Wave 0 of a workgroup whose own queue came back empty (``it`` >= ``total``), after its item's tile: each
             of lanes 0..7 reads one queue head, and the queue with the most items left gets one claim, again while a
             claim comes back past the end. The workgroup holds no other item, and the stolen one runs next, so no GEMM1
-            item is held behind a GEMM2 item. With ``early`` the first round uses ``heads0``, read at the item's top."""
+            item is held behind a GEMM2 item. With ``early`` the first round reads ``heads0``, read at the item's top:
+            heads only grow, so all queues empty there means empty now; otherwise the claim waits for a fresh read."""
             go = fx.Int32(1)
             n = fx.Int32(0)
             old = heads0
@@ -1324,10 +1325,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     more = lx > best
                     best, bx = more.select(lx, best), more.select(fx.Int32(x), bx)
                 if best > 0:
-                    got = fx.Int32(0)
-                    if tx == 0:
-                        got = _atomic_agent(llvm.AtomicBinOp.add, loc + (LOC_QH + 16 * bx) * 4, 1)
-                    it = bx + XCDS * _uniform(got)
+                    if (n > 1) | (early == 0):  # claim only from a fresh read
+                        got = fx.Int32(0)
+                        if tx == 0:
+                            got = _atomic_agent(llvm.AtomicBinOp.add, loc + (LOC_QH + 16 * bx) * 4, 1)
+                        it = bx + XCDS * _uniform(got)
                 else:
                     go = fx.Int32(0)
             return it
