@@ -46,7 +46,7 @@ def test_sparse_mla_and_indexer_rows(monkeypatch):
 def test_mhc_seam_rows_and_aux():
     seam = norm.mhc_post_pre_rmsnorm_blocker
     rows = (1, 288, 289, 512, 513, 720, 721, 4096)
-    assert spans(lambda m: seam(meta(m, 4, 5120), 1, 2, 3, 4), rows) == [1, 288, 513, 720]
+    assert spans(lambda m: seam(meta(m, 4, 5120), 1, 2, 3, 4), rows) == [1, 288]
     assert spans(lambda m: seam(meta(m, 4, 5120), 1, 2, 3, 4, aux_mean=True), rows) == list(rows)
 
 

@@ -13,8 +13,9 @@ _TAIL = Routes("mhc_post_collapse_rmsnorm", {(4, 5120): "amd_kernels.norm.mhc_po
 _FINISH = Routes("mhc_gate_finish", {(4, 5120): "amd_kernels.norm.mhc_gate_finish_rmsnorm_h5120"}, _NAMES)
 MHC_MAX_ROWS = 4096  # rows per call of the mHC entries
 # rows at which the seam (with its MXFP8 output and the next GEMM) beat AITER's MXFP8 mega-mHC seam on MI355X
-# (vLLM DeepSeek-V4.1 DEP8 routes: ties at 289-384 and 721-736, AITER ahead at 385-512 and from about 744 rows)
-_SEAM_ROWS = Rows((1, 288), (513, 720))
+# (vLLM DeepSeek-V4.1 DEP8 routes: ties at 289-384, AITER ahead from 385 rows); never above 384 rows: from 385 the
+# no-post variant with a carried pre gate does not repeat bitwise (test_mhc_seam.py::test_nopost_pre_repeat_*)
+_SEAM_ROWS = Rows((1, 288))
 
 
 def _residual(op: str, routes: Routes, residual) -> str | None:
@@ -39,7 +40,8 @@ def _seam(residual) -> str | None:
 def mhc_post_pre_rmsnorm_blocker(residual, fn_packed=None, hc_scale=None, hc_base=None, norm_weight=None, *,
                                  aux_mean: bool = False, **kwargs) -> str | None:  # fmt: skip
     """None when a package serves the mHC seam of ``residual`` [rows, streams, hidden] bf16 and beats AITER's seam at
-    its row count (the variant that also emits the streams' mean, ``aux_mean``, wins at any row count)."""
+    its row count (the variant that also emits the streams' mean, ``aux_mean``, wins at any row count; call it with
+    the post-mix above 384 rows: without it, it does not repeat bitwise there)."""
     return first(_seam(residual), None if aux_mean else _SEAM_ROWS.blocker("mhc_post_pre_rmsnorm", residual.shape[0]))
 
 
