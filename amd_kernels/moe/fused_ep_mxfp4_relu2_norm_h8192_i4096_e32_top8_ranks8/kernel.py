@@ -594,7 +594,8 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
     (``host.w2_shuffled_to_rows_``), the scales shuffled as for ``w2r`` 0: each 128-K step's ``128 x tn / 2`` bytes
     reach LDS by async DMA (through the activation ring's stages, or an ``nbw``-stage ring of their own without one)
     and the MFMAs by transposing reads that give the shuffled layout's operands in its K order: the same bits.
-    ``sq``: the tile stores the square-sum partials only when ``anyp`` (some source's combine reads them) is set."""
+    ``sq``: the tile computes and stores the square-sum partials, after the rows, only when ``anyp`` (some source's
+    combine reads them) is set."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
@@ -898,17 +899,25 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                     scale = (e << 23).bitcast(fx.Float32)
                     lo = _fp8(_fp8(fx.Int32(0), xs[0], xs[1], scale, False), xs[2], xs[3], scale, True)
                     hi = _fp8(_fp8(fx.Int32(0), xs[4], xs[5], scale, False), xs[6], xs[7], scale, True)
-                    for word in (lo, hi):
-                        for x in _fp8x4_to_f32(word):
-                            xd = x * scale
-                            part = fx.math.fma(xd, xd, part)
-                else:
-                    for jj in range_constexpr(4):
-                        dw = fx.Int32(vv[jj])
-                        for x in ((dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)):
-                            part = fx.math.fma(x, x, part)
-                for sh in range_constexpr(tpr.bit_length() - 1):
-                    part = part + part.shuffle_xor(1 << sh, 64)
+
+                def partial():  # the row's square sum over the tile, summed over its tpr threads
+                    p = fx.Float32(0.0)
+                    if const_expr(fp8_ret):
+                        for word in (lo, hi):
+                            for x in _fp8x4_to_f32(word):
+                                xd = x * scale
+                                p = fx.math.fma(xd, xd, p)
+                    else:
+                        for jj in range_constexpr(4):
+                            dw = fx.Int32(vv[jj])
+                            for x in ((dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)):
+                                p = fx.math.fma(x, x, p)
+                    for sh in range_constexpr(tpr.bit_length() - 1):
+                        p = p + p.shuffle_xor(1 << sh, 64)
+                    return p
+
+                if const_expr(not sq):
+                    part = partial()
                 if const_expr(rr == 0):
                     # every earlier load of the tile is complete before the first remote store: after it only stores
                     # are outstanding, and vmcnt counts a store until its write is acknowledged, so a wait placed
@@ -922,12 +931,15 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                             _store8_sys(sdst + (nb * tn + col) // 32, e)
                     else:
                         _store128_sys(dst + (nb * tn + col) * 2, v)
-                    if const_expr(sq):
-                        if (tx % tpr == 0) & (anyp != 0):  # some source's combine reads the partials
-                            _store32_sys(ssq_dst, part.bitcast(fx.Int32))
-                    else:
+                    if const_expr(not sq):
                         if tx % tpr == 0:
                             _store32_sys(ssq_dst, part.bitcast(fx.Int32))
+                if const_expr(sq):
+                    if anyp != 0:  # call-uniform: some source's combine reads the partials
+                        part = partial()
+                        if ok:
+                            if tx % tpr == 0:
+                                _store32_sys(ssq_dst, part.bitcast(fx.Int32))
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             retire(counter, H // tn, done, nblk, ctls, me)
