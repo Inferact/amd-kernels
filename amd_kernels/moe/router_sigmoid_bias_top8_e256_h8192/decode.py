@@ -155,24 +155,33 @@ def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | No
         lds_base = fx.Int32(fx.ptrtoint(smem.buf.ptr))
 
         flags = buffer_ops.create_buffer_resource_from_addr(arg_flags, num_records_bytes=FLAG_WORDS * 4)
-        tag = fx.Int32(buffer_ops.buffer_load(flags, bid, vec_width=1, dtype=fx.Int32, cache_modifier=SC1 | 1)) + 1
-
         xr = buffer_ops.create_buffer_resource_from_addr(arg_x, num_records_bytes=i32_m * (H * 2))
         wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=E * H * 2)
         aux_x = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
+        # DMA d = wave + 4 i of a block: rows 16 (d // 2) + 8 (d % 2) .. + 7 of the workgroup's fragments (rows past M
+        # repeat the last row); each block issues exactly its XD DMAs
+        src = []
+        for i in range_constexpr(XPW):
+            d = wave + 4 * i
+            row = row0 + (d // 2) * 16 + (d % 2) * 8 + r8
+            row = (row < i32_m).select(row, i32_m - 1)
+            src.append(row * (H * 2) + ((lane % 8) ^ ((r8 // 2) + (d % 2) * 4)) * 16)
+
+        def x_dma(b, i):
+            dd = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_base + (b * MTP) * 2048 + (wave + 4 * i) * 1024))
+            lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(dd)))
+            _rocdl_ods.raw_ptr_buffer_load_async_lds(
+                xr, lp, fx.Int32(16).ir_value(), fx.Int32(src[i]).ir_value(),
+                fx.Int32((kz * NBK + b) * 128).ir_value(), fx.Int32(0).ir_value(), aux=aux_x)
+
         for b in range_constexpr(NBK):
-            blk = kz * NBK + b
             for i in range_constexpr(XPW):
-                d = wave + 4 * i
-                dc = (d < XD).select(d, fx.Int32(XD - 1))  # spare DMAs repeat the last one
-                row = row0 + (dc // 2) * 16 + (dc % 2) * 8 + r8
-                row = (row < i32_m).select(row, i32_m - 1)
-                src = row * (H * 2) + ((lane % 8) ^ ((r8 // 2) + (dc % 2) * 4)) * 16
-                dd = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_base + (b * MTP) * 2048 + dc * 1024))
-                lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(dd)))
-                _rocdl_ods.raw_ptr_buffer_load_async_lds(
-                    xr, lp, fx.Int32(16).ir_value(), fx.Int32(src).ir_value(),
-                    fx.Int32(blk * 128).ir_value(), fx.Int32(0).ir_value(), aux=aux_x)
+                if const_expr(4 * i + 4 <= XD):
+                    x_dma(b, i)
+                elif wave + 4 * i < XD:  # the last round when XD % 4 != 0: a wave-uniform branch
+                    x_dma(b, i)
+        # loaded after the DMAs, so its increment is not scheduled (with a wait) ahead of the gate loads
+        tag = fx.Int32(buffer_ops.buffer_load(flags, bid, vec_width=1, dtype=fx.Int32, cache_modifier=SC1 | 1)) + 1
         ef = 4 * tile + wave
         wv = [[Vec(buffer_ops.buffer_load(wr, (((ef * (H // 32) + (kz * NBK + b) * 2 + kk) * 1024 + lane * 16) // 4),
                                           vec_width=4, dtype=fx.Int32, cache_modifier=2))
