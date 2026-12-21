@@ -36,17 +36,17 @@ every gathered token, RCCL reduce-scatter.
 
 | T per rank | 1 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 |
 |---|---|---|---|---|---|---|---|---|---|
-| fused uniform | 87 | 188 | 198 | 200 | 233 | 254 | 321 | 507 | 906 |
-| fused zipf | 67 | 154 | 167 | 224 | 255 | 356 | 521 | 916 | 1732 |
+| fused uniform | 86 | 189 | 196 | 201 | 234 | 253 | 322 | 489 | 841 |
+| fused zipf | 66 | 154 | 167 | 223 | 251 | 349 | 489 | 858 | 1648 |
 | staged uniform | 118 | 230 | 258 | 291 | 339 | 389 | 716 | 1370 | 2669 |
 | staged zipf | 102 | 184 | 260 | 353 | 344 | 443 | 828 | 1591 | 3157 |
 
-1.19-2.95x. From T 32 every local expert is read once per call (1 GB per rank); from T 256 the return of unreduced
+1.19-3.17x. From T 32 every local expert is read once per call (1 GB per rank); from T 256 the return of unreduced
 route rows (T 1024: 134 MB per rank) over xGMI binds.
 
 `w2_rows` (w2 in the row layout; the same weights in both layouts, two A B B A rounds in one process, two runs, uniform
-and zipf): -2.3..+0.7% a call at T 1024, -1.4..+0.2% at 384, +0.0..+1.8% at 138, +0.6..+0.9% at 36 with `rows_hint` 180
-(the bm-32 / 512-workgroup tier); run-to-run spread up to ~3%.
+and zipf): -0.1..+0.9% a call at T 1024, +0.5..+2.0% at 384, +1.2..+2.3% at 138, +1.5..+1.6% at 36 with `rows_hint` 180
+(the bm-32 / 512-workgroup tier); run-to-run spread up to ~1%.
 
 ## Tests
 
@@ -57,4 +57,4 @@ torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096
 PYTHONPATH=. torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/sweep_dispatch.py
 ```
 
-Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`); the package's tests take ~7 min.
+Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`); the package's tests take ~9 min.
