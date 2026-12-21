@@ -34,17 +34,20 @@ The last workgroup to retire resets the counters (a two-level ticket). A call en
 finished, so no rank starts the next call's dispatch while a peer still reads its arena; a call needs no fences (every
 cross-rank store is a system-scope write-through store whose completion is waited for before its flag).
 
-Shared expert (``compile_fused(shared_expert=True)``, MXFP8 input, tiers up to ``SHARED_MAX_BM`` rows): the weights
-hold the layer's FP8 e4m3 shared expert after the local experts (``host.fp8_shared_layout``: two expert slots of
-weights, one of 1x32 e8m0 scales), which the launch runs on the rank's ``m`` own rows with weight 1. The plan counts it
-as its first expert, with ``m`` rows, so its tiles are ordinary queue items and its blocks come first in the queues (an
-FP8 item takes about twice a routed item's time). Its items run a second copy of the two tile bodies with 8-dword FP8
-weight operands: GEMM1 reads the rank's own input rows (no dispatch, no records), GEMM2 returns to inbox row 6 of the
-own pool, which the combine adds after the routed slots (one rounding). Its rows need no dispatch, so with at most
-``SHARED_EARLY`` blocks the workgroups that do not dispatch run its GEMM1 tiles before the arrival wait (non-temporal
-weight loads) and the queue skips them; the XCD runs are then split over the routed blocks only. A pool with the shared
-expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed rows keep
-their places, row 6 is not read), so the ranks need not agree on which calls run it.
+Shared expert (``compile_fused(shared_expert=True)``, MXFP8 input, every tier): the weights hold the layer's FP8 e4m3
+shared expert after the local experts (``host.fp8_shared_layout``: two expert slots of weights, one of 1x32 e8m0
+scales), which the launch runs on the rank's ``m`` own rows with weight 1. The plan counts it as its first expert, with
+``m`` rows in blocks of the launch's rows up to ``SHARED_MAX_BM`` (64 in the 128-row tier: the 128-row FP8 bodies
+spill; its blocks then come first in the GEMM2 operand scratch), so its tiles are ordinary queue items and its blocks
+come first in the queues (an FP8 item takes about twice a routed item's time). Its items run a second copy of the two
+tile bodies with 8-dword FP8 weight operands: GEMM1 reads the rank's own input rows (no dispatch, no records), GEMM2
+returns to inbox row 6 of the own pool, which the combine adds after the routed slots (one rounding). Its rows need no
+dispatch, so with at most ``SHARED_EARLY`` blocks the workgroups that do not dispatch run its GEMM1 tiles before the
+arrival wait (non-temporal weight loads) and the queue skips them; the XCD runs are then split over the routed blocks
+only. In the 128-row tier all of its GEMM1 tiles run there (cached weight loads, its blocks share them; its FP8 GEMM1
+body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies. A pool with the
+shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
+rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
 """
 import functools
 
@@ -98,7 +101,9 @@ SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are c
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
 LATE_CLAIM = 160  # from this many tokens per rank a route's record slot is claimed once its rows are acknowledged
-SHARED_MAX_BM = 64  # the shared expert's largest tier: its 128-row FP8 bodies spill
+SHARED_MAX_BM = 64  # the shared expert's largest block: its 128-row FP8 bodies spill (the 128-row tier runs it in
+# 64-row blocks, the 64-row tier's FP8 bodies with that tier's ring stages SHARED_NB1 / SHARED_NB2)
+SHARED_NB1, SHARED_NB2 = 4, 6  # GEMM1 / GEMM2 ring stages of its 64-row bodies in a launch of larger blocks
 SHARED_PF1, SHARED_PF2 = 1, 3  # K-step prefetch of its GEMM1 / GEMM2 bodies: deeper GEMM1 / shallower GEMM2 spill
 SHARED_TILE_TID = 64  # TILE_TID of its bodies (the 64-row tier spills without)
 SHARED_EARLY = 4  # up to this many shared blocks run GEMM1 before the arrival wait (2 and 8 measured slower)
@@ -1266,13 +1271,21 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
                            shared=shared_expert, nslot=nslot)
     c2 = H // tn2
+    # the shared expert's block rows: the launch's, at most SHARED_MAX_BM (a 128-row launch runs 64-row shared blocks)
+    sbm = min(bm, SHARED_MAX_BM)
+    # with smaller shared blocks than the launch's, every shared GEMM1 tile runs before the arrival wait: the FP8 GEMM1
+    # body inside the work loop makes the 128-row routed GEMM1 body spill (scratch reloads in its K loop, +18-27 us)
+    early_all = shared_expert and sbm < bm
     if shared_expert:
-        assert not quant_in and epr < NE_MAX and bm <= SHARED_MAX_BM
-        sh1 = dict(world=world, epr=epr, kw=kw, pf=SHARED_PF1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot, shared=True,
+        assert not quant_in and epr < NE_MAX and bm % sbm == 0
+        snb1, snb2 = (nb1, nb2) if sbm == bm else (SHARED_NB1, SHARED_NB2)
+        sh1 = dict(world=world, epr=epr, kw=kw, pf=SHARED_PF1, bm=sbm, ni=ni, nbuf=snb1, nwv=nwv, hot=hot, shared=True,
                    fp8=True)
         g1s, tn1s, lds1s = _gemm1_tile(**sh1)
-        g1e, _, _ = _gemm1_tile(**sh1, early=True)
-        g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=SHARED_PF2, nbuf=nb2, signal=c1, hot=hot,
+        # its early tiles: non-temporal weight loads, cached where every shared block runs early (the blocks of a
+        # column tile run on one XCD and share its weights in L2; 2-4 us faster than non-temporal at 576-768 tokens)
+        g1e = g1s if early_all else _gemm1_tile(**sh1, early=True)[0]
+        g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
                                  nwv=nwv, shared=True, fp8=True, nslot=nslot)
         assert tn1s == tn1 and lds1s <= lds1 and lds2s <= lds2
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in)
@@ -1286,7 +1299,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
-            + ("_shared" if shared_expert else "_s7" if nslot > TOPK else ""))
+            + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else ""))
 
     @fx.struct
     class Shared:
@@ -1321,11 +1334,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             dispatch(plan, bid, me, m, ep, par, X, XS, TID, TW, pools, ctls, loc)
         _trace(loc, bid, 1)
         if const_expr(shared_expert):
-            ns = (m + (bm - 1)) // bm  # the shared expert's blocks, the plan's first
-            # with at most SHARED_EARLY of them, workgroup nd + j runs a GEMM1 tile of column group g = j / (8 npre)
+            ns = (m + (sbm - 1)) // sbm  # the shared expert's blocks (sbm rows), the plan's first
+            # with at most SHARED_EARLY of them (every one when early_all), workgroup nd + j (j < nw - nd, then
+            # j + nw - nd, ...) runs a GEMM1 tile of column group g = j / (8 npre)
             # (8 column tiles, the last group cw <= 8): column tile 8 g + w % cw of block w / cw, w = j % (8 npre). A
             # full group's XCD runs every block of its column tiles, a partial group's blocks spread over the XCDs.
-            npre = (ns <= SHARED_EARLY).select(ns, fx.Int32(0))
+            npre = ns if early_all else (ns <= SHARED_EARLY).select(ns, fx.Int32(0))
             jp = bid - nd
             while (jp >= 0) & (jp < npre * c1):
                 grp = jp // (XCDS * npre)
@@ -1335,8 +1349,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 sbp = wp // cw
                 nbp = grp * XCDS + wp % cw
                 nrp = (m - sbp + ns - 1) // ns
-                nrp = (nrp < fx.Int32(bm)).select(nrp, fx.Int32(bm))
-                g1e(base, sbp, sbp * (bm // 16), nbp, fx.Int32(epr), sbp, ns, m, ns > 1, _uniform((nrp + 15) // 16),
+                nrp = (nrp < fx.Int32(sbm)).select(nrp, fx.Int32(sbm))
+                g1e(base, sbp, sbp * (sbm // 16), nbp, fx.Int32(epr), sbp, ns, m, ns > 1, _uniform((nrp + 15) // 16),
                     _tensor_addr(X), _tensor_addr(XS), pool + layout["meta"], W13, WS13, Q, S, rows, ready)
                 fx.gpu.barrier()
                 jp = jp + (nw - nd)
@@ -1381,7 +1395,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 pc = pfi - pe * c1
                 pe_ok = pe < epr
                 if const_expr(shared_expert):
-                    pe = pe - (m + (bm - 1)) // bm  # the shared blocks first
+                    pe = pe - (m + (sbm - 1)) // sbm  # the shared blocks first
                     pe_ok = (pe >= 0) & (pe < epr)
                 wpf = buffer_ops.create_buffer_resource(
                     W13, max_size=False, num_records_bytes=2 * I * H // 2,
@@ -1416,6 +1430,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             else:
                 c = (lane < epr).select(_load_sys(ctl + CTL_CNT + (par * 64 + lane) * CNT_STRIDE), fx.Int32(0))
             blocks = (c + (bm - 1)) // bm
+            if const_expr(shared_expert and sbm != bm):
+                blocks = (lane == 0).select((c + (sbm - 1)) // sbm, blocks)  # the shared expert's blocks have sbm rows
             end = _wave_incl_scan(blocks)
             if const_expr(xs):
                 llvm.StoreOp(_raw(_wave_incl_scan((c > 0).select(fx.Int32(1), fx.Int32(0)))),
@@ -1450,7 +1466,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
 
         def q_lo(y):
             if const_expr(shared_expert):
-                # the shared blocks whose GEMM1 ran early (queue-first, in run 0) do not count in the split
+                # the shared blocks whose GEMM1 ran early (queue-first, in run 0) do not count in the split (with every
+                # shared block early, XCD 0 runs all of their GEMM2 tiles and shares their weights in its L2; splitting
+                # them over the runs measured 0.4-3.9 us slower at 576-768 tokens)
                 return (y * (nblk - npre)) // XCDS + (fx.Int32(y) > 0).select(npre, fx.Int32(0))
             return (y * nblk) // XCDS
 
@@ -1560,6 +1578,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             cnt = plan_word(e)
             multi = (plan_word(64 + e) - fb) > 1
             ub = mb * (bm // 16)
+            if const_expr(shared_expert and sbm != bm):
+                # the shared blocks (sbm rows each) come first in the operand scratch, the routed blocks after them
+                ub = (e == 0).select(mb * (sbm // 16), ub - plan_word(64) * ((bm - sbm) // 16))
             # rows j0, j0 + js, ... below cnt: a prefix of the block's rows
             nrow = (cnt - j0 + js - 1) // js
             nrow = (nrow < fx.Int32(bm)).select(nrow, fx.Int32(bm))
@@ -1571,9 +1592,10 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 e = sh.select(fx.Int32(epr), e - 1)
                 if is1:
                     if sh:
-                        if mb >= npre:  # the early blocks' GEMM1 ran before the arrival wait
-                            g1s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, _tensor_addr(X), _tensor_addr(XS),
-                                meta, W13, WS13, Q, S, rows, ready)
+                        if const_expr(not early_all):  # (else every shared GEMM1 tile ran early)
+                            if mb >= npre:  # the early blocks' GEMM1 ran before the arrival wait
+                                g1s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, _tensor_addr(X), _tensor_addr(XS),
+                                    meta, W13, WS13, Q, S, rows, ready)
                     else:
                         g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
