@@ -18,7 +18,7 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   weight 1, its slot added last (`reference.ep_reference(shared_expert=...)`), up to `host.SHARED_TOKENS` tokens.
 - `fp8_return` (experimental): a call where every rank runs the 128-row tier returns the routed rows as MXFP8 (e8m0
   per 32 columns; `reference.ep_reference(mxfp8_return=True)`). Validate the model's accuracy before use.
-- `fp4_dispatch` (experimental): a call whose rows hint is above `host.FP4_DISPATCH_HINT` (512) sends the routed rows
+- `fp4_dispatch` (experimental): a call whose rows hint is above `host.FP4_DISPATCH_HINT` (160) sends the routed rows
   as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
   disagree traps). Validate the model's accuracy before use.

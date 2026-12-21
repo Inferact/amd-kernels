@@ -48,9 +48,9 @@ def sized_tokens(m: int, rows_hint=None) -> int:
 FP8_RETURN_BM = 128
 
 
-# with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 64- / 128-row
-# tier boundary, so every rank runs the 128-row tier, whose GEMM1 bodies take MXFP4 rows
-FP4_DISPATCH_HINT = DISPATCH[-2][0]
+# with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
+# tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
+FP4_DISPATCH_HINT = DISPATCH[3][0]
 
 
 def _fp4_call(rows_hint) -> bool:
@@ -262,7 +262,7 @@ class ExpertParallel:
         with a hint above ``FP4_DISPATCH_HINT``) once on batches nobody routes, so nothing compiles while serving."""
         dev = self.device
         first = {}
-        hints = (None, MAX_TOKENS) if self.fp4_dispatch else (None,)
+        hints = (None, FP4_DISPATCH_HINT + 1) if self.fp4_dispatch else (None,)
         for hint in hints:
             for m in range(1, MAX_TOKENS + 1):  # a tier the shared bound splits is warmed with and without it
                 first.setdefault((config_for(sized_tokens(m, hint)),
@@ -311,7 +311,7 @@ class ExpertParallel:
         if self.fp8_return and bm >= FP8_RETURN_BM:
             kwargs["retfp8"] = True
         if self.fp4_dispatch and _fp4_call(rows_hint):
-            assert bm == DISPATCH[-1][1][0]
+            assert bm >= 64
             kwargs["a4"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)

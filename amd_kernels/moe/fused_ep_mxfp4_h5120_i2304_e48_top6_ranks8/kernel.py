@@ -58,7 +58,7 @@ every rank's call returns MXFP8 (one decision for the whole call, the same on ev
 may run different tiers.
 
 MXFP4 dispatch (``compile_fused(a4=True)``, the calls of ``ExpertParallel(fp4_dispatch=True)`` with a rows hint above
-``host.FP4_DISPATCH_HINT``, so the 128-row tier on every rank): the dispatch quantizes each routed row to MXFP4 (per 32
+``host.FP4_DISPATCH_HINT``, so the 64- or 128-row tier on every rank): the dispatch quantizes each routed row to MXFP4 (per 32
 columns the e8m0 of ``ceil_pow2(amax * fp32(1 / 6))`` from two threads' amax, e2m1 codes nearest even; bf16 rows
 directly, MXFP8 rows from their values) and pushes 2560 code bytes and 160 e8m0 bytes per row (5120 and 160 as MXFP8)
 into arena rows of ``H / 2`` bytes; the routed GEMM1 reads them as the FP4 operand of the scaled MFMA (FP4 x FP4, half

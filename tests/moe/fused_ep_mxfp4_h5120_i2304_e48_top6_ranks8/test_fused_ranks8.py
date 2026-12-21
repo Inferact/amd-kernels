@@ -434,12 +434,15 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
         MlirCompiler.compile = orig
 
 
-# hints above FP4_DISPATCH_HINT (uniform, all-to-rank-0, skewed 1024, just above it with nearly idle ranks), the ranks'
-# own counts (no hint: MXFP8 rows), and hints at and below it
+# hints above FP4_DISPATCH_HINT: the 128-row tier (uniform, all-to-rank-0, skewed 1024, just above 512 with nearly idle
+# ranks) and the 64-row tier (uniform 432, all-to-rank-0 300, just above the bound with idle ranks); the ranks' own
+# counts (no hint: MXFP8 rows), and hints at and below the bound
 FP4_CASES = [("uniform", [768] * WORLD, True), ("hot", [600, 0, 5, 300, 64, 1, 128, 33], True),
              ("skew", [1024] * WORLD, True), ("uniform", [513, 3, 470, 0, 449, 500, 17, 96], True),
+             ("uniform", [432] * WORLD, True), ("hot", [300, 0, 5, 161, 64, 1, 128, 33], True),
+             ("skew", [161, 3, 40, 0, 100, 12, 17, 96], True),
              ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
-             ("uniform", [512, 3, 470, 0, 449, 500, 17, 96], True), ("skew", [96] * WORLD, True)]
+             ("uniform", [160, 3, 47, 0, 100, 12, 17, 96], True), ("skew", [96] * WORLD, True)]
 FP4_GRAPH = [768, 600, 0, 7, 200, 48, 513, 96]
 
 
@@ -452,4 +455,9 @@ def test_ranks8_fp4_dispatch_fp8_return():
 
 
 def test_ranks8_fp4_dispatch_bf16():
-    run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[:4] + FP4_CASES[-1:], FP4_GRAPH, False, False, timeout=1800)
+    run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[:7] + FP4_CASES[-1:], FP4_GRAPH, False, False, timeout=1800)
+
+
+def test_ranks8_fp4_dispatch_64_row_graph():
+    # a graph of the 64-row tier with MXFP4 rows (the group's hint 384)
+    run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[4:5], [384, 300, 0, 7, 200, 48, 161, 96], True, False, timeout=1800)
