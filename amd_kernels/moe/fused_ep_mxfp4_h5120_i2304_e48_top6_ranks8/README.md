@@ -19,6 +19,11 @@ MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts. Option `fp8_return`
 rank runs the 128-row tier returns the routed rows as MXFP8 (e8m0 per 32 columns, 5280 instead of 10240 bytes per
 row; `reference.ep_reference(mxfp8_return=True)`), else bf16; on DeepSeek-V4.1-Flash weights 2.2-2.5 % relative
 RMS error of the layer output, the size of the MXFP8 input's own error: validate the model's accuracy before use.
+Option `fp4_dispatch` (experimental): a call whose rows hint is above `host.FP4_DISPATCH_HINT` (512, so every rank runs
+the 128-row tier; the ranks must pass the same hint) sends the routed rows as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per
+32 columns, as AITER's MegaMoE a4w4 dispatch; 2720 instead of 5280 bytes per row) and runs GEMM1 as FP4 x FP4; GEMM2's
+input and the shared expert's rows stay MXFP8 (`reference.ep_reference(mxfp4_dispatch=True)`): validate the model's
+accuracy before use.
 
 ## Entry points
 
@@ -27,7 +32,8 @@ RMS error of the layer output, the size of the MXFP8 input's own error: validate
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
   process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows (`shared_expert=True`: + shared;
   `runs_shared_expert` says per call whether it runs, else call with `w.routed()`; `fp8_return=True`, also through
-  `moe.prepare_expert_parallel`: MXFP8 returns in the 128-row tier).
+  `moe.prepare_expert_parallel`: MXFP8 returns in the 128-row tier; `fp4_dispatch=True`: MXFP4 rows above the hint
+  bound).
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
 
 `host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count: tiles are sized for twice the rank's tokens
@@ -71,6 +77,17 @@ with `fp8_return`.
 | uniform, routed | 268.5 / 249.2 | 292.8 / 268.9 | 315.3 / 288.3 |
 | zipf, routed + shared expert | 398.7 / 376.4 | 449.2 / 419.0 | 479.8 / 445.9 |
 | zipf, routed | 391.7 / 366.8 | 439.6 / 404.5 | 468.7 / 430.4 |
+
+`fp4_dispatch` in the 128-row tier (8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch,
+MXFP8 rows, rows hint = T, graph replay over 40 weight sets, us per call (event time), the mean of two same-session
+runs of each arm in ABBA order; popularity = DeepSeek-V4.1-Flash decode expert counts through the placement): without
+/ with `fp4_dispatch`. In `vllm bench forward` (DEP8, DeepSeek-V4.1-Flash, 612-720 tokens per rank) the fused MoE takes
+0.8-1.0 ms less per step (40 layers).
+
+| T per rank | 612 | 666 | 720 |
+|---|---|---|---|
+| popularity | 312.2 / 292.6 | 327.4 / 306.5 | 341.7 / 320.8 |
+| uniform | 289.0 / 272.3 | 301.5 / 284.8 | 308.1 / 292.8 |
 
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
