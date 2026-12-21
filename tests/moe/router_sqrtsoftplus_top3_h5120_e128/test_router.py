@@ -11,6 +11,7 @@ import pytest
 import torch
 from amd_kernels.moe import router_sqrtsoftplus_top3_h5120_e128 as rt
 from amd_kernels.moe.router_sqrtsoftplus_top3_h5120_e128 import (
+    eplb_place_reference,
     logits_reference,
     router_topk,
     score_reference,
@@ -254,35 +255,21 @@ def test_warmup_no_compile_after():
     assert rt.__name__.endswith("e128")
 
 
-def eplb_tables(seed, redundant=8):
-    """An EP8 placement with ``redundant`` extra slots: every expert once, ``redundant`` of them twice."""
+def eplb_tables(seed, redundant=8, hot=None):
+    """An EP8 placement with ``redundant`` extra slots: every expert once, ``redundant`` of them twice; expert ``hot``
+    takes three of the extra slots (4 replicas, as dynamic EPLB can give a hot expert)."""
     g = torch.Generator().manual_seed(seed)
     p = E + redundant
-    p2l = torch.cat([torch.arange(E), torch.randperm(E, generator=g)[:redundant]])[torch.randperm(p, generator=g)]
+    extra = torch.randperm(E, generator=g)
+    if hot is not None:
+        extra = torch.cat([torch.full((3,), hot), extra[extra != hot]])
+    p2l = torch.cat([torch.arange(E), extra[:redundant]])[torch.randperm(p, generator=g)]
     mapping = torch.full((E, redundant + 1), -1, dtype=torch.int64)
     replicas = torch.zeros(E, dtype=torch.int64)
     for slot, e in enumerate(p2l.tolist()):
         mapping[e, replicas[e]] = slot
         replicas[e] += 1
     return mapping.cuda(), replicas.cuda(), torch.zeros(p, dtype=torch.int32, device="cuda")
-
-
-def eplb_reference(ids, mapping, replicas, load_size, record, unpadded):
-    """vLLM's ``eplb_map_and_record`` on the logical ids."""
-    m = ids.shape[0]
-    t = torch.arange(m, device=ids.device, dtype=torch.int64)[:, None].expand_as(ids)
-    valid = (ids >= 0) & (ids < E)
-    safe = torch.where(valid, ids, 0).long()
-    rc = replicas[safe]
-    valid = valid & (rc > 0)
-    rc = torch.where(valid, rc, 1)
-    phys = mapping[safe, ((t * 2654435769) & 0xFFFFFFFF) % rc]
-    phys = torch.where(valid, phys, -1)
-    count = valid & (phys >= 0) & (phys < load_size) & record
-    if unpadded is not None:
-        count &= t < unpadded
-    load = torch.bincount(phys[count], minlength=load_size).int()
-    return phys.int(), load
 
 
 @pytest.mark.parametrize("m", (1, 17, 132, 198, 1024, 2049))
@@ -293,12 +280,14 @@ def test_eplb_matches_vllm_mapping(m, record, unpadded):
     x, w, bias = make(m, 100 + m)
     pad = torch.zeros(m, dtype=torch.bool, device="cuda")
     pad[m // 2:: 5] = True
-    mapping, replicas, load = eplb_tables(m)
     unp = None if unpadded is None else torch.tensor(max(m // 2, 1), dtype=torch.int32, device="cuda")
     rec = torch.tensor(record, device="cuda")
     (lw, li), _ = run(x, w, bias, is_padding=pad)
+    picked = li[li >= 0]  # m = 1 is a padding row
+    mapping, replicas, load = eplb_tables(m, hot=int(picked.mode().values) if picked.numel() else 0)
     (pw, pi), _ = run(x, w, bias, is_padding=pad, eplb=(mapping, replicas, load, rec, unp))
-    ref_ids, ref_load = eplb_reference(li, mapping, replicas, load.numel(), record, None if unp is None else int(unp))
+    ref_ids, ref_load = eplb_place_reference(li, mapping, replicas, load.numel(), record,
+                                             None if unp is None else int(unp))
     assert torch.equal(pw, lw), "weights"
     assert torch.equal(pi, ref_ids), "physical ids"
     assert torch.equal(load, ref_load), "load"
@@ -331,8 +320,9 @@ def test_eplb_graph_replay():
     torch.cuda.synchronize()
     assert torch.equal(ti, want_ids)
     assert torch.equal(load, one * 3)
-    # in-place mutation of mapping, replicas, and unpadded between replays
-    mapping2, replicas2, _ = eplb_tables(19)
+    # in-place mutation of mapping, replicas, and unpadded between replays, the most picked expert now on 4 replicas
+    hot = int(li.flatten().mode().values)
+    mapping2, replicas2, _ = eplb_tables(19, hot=hot)
     mapping.copy_(mapping2)
     replicas.copy_(replicas2)
     unp.fill_(m // 2)
@@ -341,8 +331,9 @@ def test_eplb_graph_replay():
     ti.fill_(-7)
     g.replay()
     torch.cuda.synchronize()
-    ref_ids, ref_load = eplb_reference(li, mapping, replicas, load.numel(), True, m // 2)
+    ref_ids, ref_load = eplb_place_reference(li, mapping, replicas, load.numel(), True, m // 2)
     assert not torch.equal(ti, want_ids)
+    assert ti[li == hot].unique().numel() >= 3
     assert torch.equal(ti, ref_ids)
     assert torch.equal(load, ref_load)
     unp.fill_(0)
@@ -363,7 +354,7 @@ def test_eplb_record_tail_byte():
         flags[-1] = val
         load.zero_()
         (_, pi), _ = run(x, w, bias, eplb=(mapping, replicas, load, flags[-1], None))
-        ref_ids, ref_load = eplb_reference(li, mapping, replicas, load.numel(), val, None)
+        ref_ids, ref_load = eplb_place_reference(li, mapping, replicas, load.numel(), val, None)
         assert torch.equal(pi, ref_ids)
         assert torch.equal(load, ref_load)
 
@@ -382,7 +373,7 @@ def test_eplb_zero_replicas():
     hit = torch.isin(li, zero_ids)
     assert hit.any()
     assert (pi[hit] == -1).all()
-    ref_ids, ref_load = eplb_reference(li, mapping, replicas, load.numel(), True, None)
+    ref_ids, ref_load = eplb_place_reference(li, mapping, replicas, load.numel(), True, None)
     assert torch.equal(pi, ref_ids)
     assert torch.equal(load, ref_load)
     replicas.zero_()

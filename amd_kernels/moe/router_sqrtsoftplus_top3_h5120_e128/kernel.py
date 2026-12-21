@@ -21,6 +21,7 @@ token count. The ids written are then physical slots.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
+from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import const_expr, range_constexpr
@@ -186,28 +187,40 @@ def _atomic_add_i32(addr, v):
                       syncscope="agent", alignment=4)
 
 
-KNUTH = 2654435769  # floor(2^32 / phi), the multiplier of vLLM's eplb_map_and_record
+KNUTH = 2654435769 - 2**32  # floor(2^32 / phi) as int32, the multiplier of vLLM's eplb_map_and_record
 
 
-def _eplb_place(out_id, keep, t, arg_map, arg_rc, arg_rec, arg_unpad, i32_stride, i32_nphys, eplb):
-    """The physical slot of a lane's pick and whether to count it (the module docstring)."""
-    valid = keep & (out_id >= 0) & (out_id < E)
-    sid = valid.select(out_id, fx.Int32(0))
-    rcr = buffer_ops.create_buffer_resource_from_addr(arg_rc, num_records_bytes=E * 8)
-    mr = buffer_ops.create_buffer_resource_from_addr(arg_map, num_records_bytes=fx.Int64(E) * fx.Int64(i32_stride) * 8)
+def _eplb_preload(lane, epl, arg_rc, arg_rec, arg_unpad, eplb):
+    """The replica counts of the lane's experts, the record flag and the unpadded count, loaded with the partials so
+    the chain after the top-k is the map load alone."""
     # int64 tables: the low word holds the value (little endian, |value| < 2^31)
-    rc = fx.Int32(buffer_ops.buffer_load(rcr, sid * 2, vec_width=1, dtype=fx.Int32))
-    valid = valid & (rc > 0)
-    rc = valid.select(rc, fx.Int32(1))
-    slot = fx.Int32(((fx.Int64(t) * fx.Int64(KNUTH)) & fx.Int64(0xFFFFFFFF)) % fx.Int64(rc))
-    phys = fx.Int32(buffer_ops.buffer_load(mr, (sid * i32_stride + slot) * 2, vec_width=1, dtype=fx.Int32))
-    phys = valid.select(phys, fx.Int32(-1))
+    rcr = buffer_ops.create_buffer_resource_from_addr(arg_rc, num_records_bytes=E * 8)
+    v = [Vec(buffer_ops.buffer_load(rcr, lane * (2 * epl) + 4 * j, vec_width=4, dtype=fx.Int32))
+         for j in range(epl // 2)]
+    rcs = [fx.Int32(v[i // 2][2 * (i % 2)]) for i in range(epl)]
     rr = buffer_ops.create_buffer_resource_from_addr(arg_rec, num_records_bytes=1)
-    count = (fx.Int32(buffer_ops.buffer_load(rr, 0, vec_width=1, dtype=fx.Int8)) != 0) & (phys >= 0) & (
-        phys < i32_nphys)
+    rec = fx.Int32(buffer_ops.buffer_load(rr, 0, vec_width=1, dtype=fx.Int8)) != 0
+    unpad = None
     if eplb == 2:
         ur = buffer_ops.create_buffer_resource_from_addr(arg_unpad, num_records_bytes=4)
-        count = count & (t < fx.Int32(buffer_ops.buffer_load(ur, 0, vec_width=1, dtype=fx.Int32)))
+        unpad = fx.Int32(buffer_ops.buffer_load(ur, 0, vec_width=1, dtype=fx.Int32))
+    return rcs, rec, unpad
+
+
+def _eplb_place(out_id, rc, keep, t, arg_map, rec, unpad, i32_stride, i32_nphys):
+    """The physical slot of a lane's pick and whether to count it (the module docstring)."""
+    valid = keep & (out_id >= 0) & (out_id < E) & (rc > 0)
+    sid = valid.select(out_id, fx.Int32(0))
+    rc = valid.select(rc, fx.Int32(1))
+    # the hash is below 2^32 and 0 < rc < 2^31: a wrapping 32-bit multiply and an unsigned remainder
+    hashed = _arith.MulIOp(fx.as_ir_value(fx.Int32(t)), fx.as_ir_value(fx.Int32(KNUTH))).result
+    slot = fx.Int32(_arith.RemUIOp(hashed, fx.as_ir_value(rc)).result)
+    mr = buffer_ops.create_buffer_resource_from_addr(arg_map, num_records_bytes=fx.Int64(E) * fx.Int64(i32_stride) * 8)
+    phys = fx.Int32(buffer_ops.buffer_load(mr, (sid * i32_stride + slot) * 2, vec_width=1, dtype=fx.Int32))
+    phys = valid.select(phys, fx.Int32(-1))
+    count = rec & (phys >= 0) & (phys < i32_nphys)
+    if unpad is not None:
+        count = count & (t < unpad)
     return phys, count
 
 
@@ -252,6 +265,8 @@ def compile_router_topk(ksp: int, has_padding: bool, eplb: int = 0):
 
             parts = [load_lane(lr, (p * i32_m + t) * E + lane * EPL) for p in range_constexpr(ksp)]
             bias = load_lane(br, lane * EPL)
+            if const_expr(eplb):
+                rcs, rec, unpad = _eplb_preload(lane, EPL, arg_rc, arg_rec, arg_unpad, eplb)
             ch = []
             for i in range_constexpr(EPL):
                 x = parts[0][i]
@@ -263,6 +278,7 @@ def compile_router_topk(ksp: int, has_padding: bool, eplb: int = 0):
             total = fx.Float32(0.0)
             out_id = fx.Int32(0)
             out_w = fx.Float32(0.0)
+            out_rc = fx.Int32(1)
             for k in range_constexpr(TOPK):
                 mv = ch[0]
                 bi = fx.Int32(0)
@@ -281,6 +297,11 @@ def compile_router_topk(ksp: int, has_padding: bool, eplb: int = 0):
                 for i in range_constexpr(1, EPL):
                     bsel = (bi == i).select(bias[i], bsel)
                 w = fx.Int32(fx.rocdl.readlane(T.i32, (mv - bsel).bitcast(fx.Int32), win)).bitcast(fx.Float32)
+                if const_expr(eplb):
+                    rsel = rcs[0]
+                    for i in range_constexpr(1, EPL):
+                        rsel = (bi == i).select(rcs[i], rsel)
+                    out_rc = (lane == k).select(fx.Int32(fx.rocdl.readlane(T.i32, rsel, win)), out_rc)
                 hit = lane == win
                 for i in range_constexpr(EPL):
                     ch[i] = (hit & (bi == i)).select(neg_inf, ch[i])
@@ -297,8 +318,7 @@ def compile_router_topk(ksp: int, has_padding: bool, eplb: int = 0):
                 out_w = pad.select(fx.Float32(0.0), out_w)
                 out_id = pad.select(fx.Int32(-1), out_id)
             if const_expr(eplb):
-                out_id, count = _eplb_place(out_id, keep, t, arg_map, arg_rc, arg_rec, arg_unpad, i32_stride, i32_nphys,
-                                            eplb)
+                out_id, count = _eplb_place(out_id, out_rc, keep, t, arg_map, rec, unpad, i32_stride, i32_nphys)
                 if count:
                     _atomic_add_i32(arg_load + fx.Int64(out_id) * 4, 1)
             buffer_ops.buffer_store(out_w, wr, t * TOPK + lane, mask=keep)
