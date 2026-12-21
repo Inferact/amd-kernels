@@ -13,7 +13,8 @@ import torch.distributed as dist
 from amd_kernels.common import hip_runtime as ops
 from amd_kernels.common.tensor_shim import _run_compiled
 
-from .kernel import (CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile_fused, max_blocks, pool_layout)
+from .kernel import (CTL_BYTES, E, H, I, LOC_PS, LOC_PS_HEAD, LOC_WORDS, NE_MAX, PS_LMAX, PS_ROWS, READY_STRIDE, TM,
+                     TOPK, TRACE_WORDS, XCDS, compile_fused, max_blocks, pool_layout)
 
 MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
@@ -38,6 +39,9 @@ assert len({cfg[5] for _, cfg in DISPATCH}) == 1
 # (an own 4-stage ring on the bm-16 tiers), so its stage count also sizes the weight ring's LDS.
 # Last tier 4 stages, not 6: 0.8 % faster at T 1024 and 48 KiB less LDS (benchmark_experts.py --w2-rows on).
 DISPATCH_W2R = DISPATCH[:-1] + ((MAX_TOKENS, DISPATCH[-1][1][:7] + (4,) + DISPATCH[-1][1][8:]),)
+# the local state: every tier's TRACE words (from word 4096, TRACE_WORDS per workgroup) end before the push words
+assert all(4096 + cfg[10] * TRACE_WORDS <= LOC_PS_HEAD for _, cfg in DISPATCH + DISPATCH_W2R)
+assert LOC_PS + XCDS * PS_LMAX <= LOC_WORDS
 
 
 def sized_tokens(m: int, rows_hint=None) -> int:
@@ -150,10 +154,16 @@ class ExpertParallel:
     capture). One per process serves every layer; two calls must not run concurrently on one device. Rank ``r`` owns
     the global experts ``epr * r`` .. ``epr * r + epr - 1``."""
 
-    def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E):
-        assert world in (2, 4, 8) and 1 <= epr <= NE_MAX
+    def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E, max_tokens: int = MAX_TOKENS,
+                 push: bool = True):
+        """``max_tokens``: the most tokens a rank passes in one call. ``push`` False: no call pushes its rows from
+        movers (e.g. every call returns MXFP8). The pool holds the movers' staging rows (256 MiB) only on 8 ranks with
+        ``push`` and enough tokens for a rank to receive ``PS_ROWS`` rows; otherwise every call stores its rows to the
+        owners from the tiles."""
+        assert world in (2, 4, 8) and 1 <= epr <= NE_MAX and 0 <= max_tokens <= MAX_TOKENS
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
-        self.layout = pool_layout(world, epr)
+        self.staged = push and world == 8 and world * max_tokens * TOPK >= PS_ROWS
+        self.layout = pool_layout(world, epr, self.staged)
         ptr, handle = _alloc_pool(self.layout["total"], device)
         ctl_ptr, ctl_handle = ops.allocate_shared_buffer_and_handle(CTL_BYTES)
         with torch.cuda.device(device):
@@ -164,7 +174,7 @@ class ExpertParallel:
         ctls = [ctl_ptr if r == rank else ops.open_mem_handle(h) for r, (_, h) in enumerate(peers)]
         self.pool_addrs = pools + [0] * (8 - world)
         self.ctl_addrs = ctls + [0] * (8 - world)
-        self.loc = torch.zeros(24576, dtype=torch.int32, device=device)
+        self.loc = torch.zeros(LOC_WORDS, dtype=torch.int32, device=device)
         self.ready = torch.zeros((max_blocks(world, 16, epr) + 1) * READY_STRIDE // 4, dtype=torch.int32, device=device)
         rows = max_blocks(world, 128, epr) * 128
         self.q = torch.empty(rows * I, dtype=torch.uint8, device=device)
@@ -219,7 +229,7 @@ class ExpertParallel:
         assert norm_scale.shape == (self.epr * self.world, H) and norm_scale.dtype == torch.float32
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, fp8_ret=fp8_return,
-                           w2r=int(w2r), sq_from=SQ_FROM)
+                           w2r=int(w2r), sq_from=SQ_FROM, push=self.staged)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w1.view(-1),
                       w.w1_scale.view(-1), self.q, self.s, w.w2.view(-1), w.w2_scale.view(-1), out,
                       norm_scale.contiguous().view(-1), self.loc, self.ready, self.rank, m, self._rows,

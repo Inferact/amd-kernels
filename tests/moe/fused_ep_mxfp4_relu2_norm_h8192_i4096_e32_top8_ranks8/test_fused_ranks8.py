@@ -3,7 +3,8 @@
 """``ExpertParallel`` on 8 GPUs: the fused dispatch / experts / normalizing combine of every rank's tokens equals
 ``reference.py`` (cosine >= 0.99999 over the output, each row >= 0.9999) for uniform, skewed and all-to-rank-0 routing,
 MXFP8 and bf16 rows, unequal and empty ranks, ids that are not routed, 32 and 33 experts per rank; two runs and a CUDA
-graph replay with new inputs are bitwise identical to the eager run; nothing compiles after the warm-up. With w2 in the
+graph replay with new inputs are bitwise identical to the eager run, also for calls in sequence that cross the row count
+from which a rank pushes its rows from movers, both ways; nothing compiles after the warm-up. With w2 in the
 row layout (``ExpertWeights.w2_rows``) every call and graph replay equals the shuffled layout's bit for bit. Owners
 that form their rows' square sums in the combine and owners that read the producers' partials mix in one call, and the
 calls after one where every owner formed its own still send partials to the owners that read them (combine inboxes
@@ -180,6 +181,10 @@ def test_ranks8_experts32(w2_rows):
         ("skew", [192] * WORLD, True, False),
         ("hot", [0, 5, 300, 64, 1, 0, 128, 33], True, False),
         ("uniform", [768] * WORLD, True, False),
+        ("uniform", [1024] * WORLD, True, False),
+        ("uniform", [64] * WORLD, True, False),
+        ("uniform", [1024] * WORLD, False, False),
+        ("hot", [1024] * WORLD, True, False),  # one rank receives every route: staged and direct row blocks in one call
     ]
     graphs = [[64] * WORLD, [768] * WORLD, [768, 1, 0, 33, 200, 64, 5, 3]]
     run_on_8_gpus(worker, 32, cases, graphs, False, w2_rows, timeout=2400)
@@ -200,6 +205,7 @@ def test_ranks8_partials_after_all_owners_formed_their_own():
         ("uniform", [1024] * WORLD, False, False),
         ("uniform", [1024, 6, 6, 6, 6, 6, 6, 6], True, False),
         ("uniform", [300, 6, 6, 6, 6, 6, 6, 6], False, False),
+        ("uniform", [1024] * 7 + [6], False, False),  # pushing ranks beside a 4-wave owner that reads their partials
     ]
     run_on_8_gpus(worker, 32, cases, [], False, True, True, timeout=2400)
 

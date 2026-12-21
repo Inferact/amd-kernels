@@ -44,6 +44,13 @@ first dispatch workgroup says so with the form word ``2 (ep + 1) + 1`` (``ep`` t
 its arrival flag on every rank; GEMM2 tiles store partials only when some source's word is not this call's. The word is
 odd, so the zeroed control words never match, and a word left by an earlier call does not match until the count wraps
 (2^31 calls).
+
+On the 8-wave tier with bf16 rows, on 8 ranks whose pools hold the staging rows (``ExpertParallel``'s ``push``), a rank
+that receives at least ``PS_ROWS`` rows pushes its GEMM2 rows from dedicated workgroups: its tiles store the remote rows
+into staging rows of its own pool (local write acknowledgements) and count each position of their XCD's GEMM2 walk;
+``PS_MOVERS`` workgroups per XCD leave the item loop after their first GEMM2 tile and copy each position's rows to the
+owners' inboxes once its 4 tiles are counted, and the finish words count their row groups with the blocks. The last
+workgroup resets the claim heads and counters.
 """
 import functools
 
@@ -92,20 +99,36 @@ NPART = H // 128  # square-sum partials per inbox row: one per GEMM2 column tile
 MCOPY_WAVE = 128
 MCOPY_BLOCK = 8 * MCOPY_WAVE
 
+# 8-wave tier with bf16 rows, a call whose rank receives at least PS_ROWS rows: the GEMM2 tiles store their remote rows
+# into a staging region of this rank's pool, and the workgroups that pop the first PS_MOVERS GEMM2 items of each XCD
+# leave the item loop after them and copy the staged rows to the owners' inboxes (the movers, ``_mover_for``)
+PS_ROWS = 3072
+PS_MOVERS = 4
+PS_UNITS = 2  # row groups (8 rows x the XCD's 4 column tiles) a mover wave claims and copies at once
+PS_SCAP_BLK = 256  # staged row blocks; the tiles of later blocks store to the owners themselves
+PS_LMAX = 1088  # readiness counters per XCD: one per position of its GEMM2 walk (>= max_blocks(8, 64, NE_MAX))
+LOC_PS_HEAD = 20480  # LOC words: the XCDs' claim heads, 16 words apart (past every tier's TRACE words)
+LOC_PS = LOC_PS_HEAD + XCDS * 16  # LOC words: XCD x's readiness counters from LOC_PS + x * PS_LMAX
+LOC_WORDS = 32768  # the local state's i32 words
 
-def pool_layout(world: int, epr: int = E) -> dict:
+
+def pool_layout(world: int, epr: int = E, staged: bool = True) -> dict:
     """Byte offsets of a rank's pool: receive rows, their scales, route records, combine inbox and its rows'
-    square-sum partials, and the 8-wave tier's per-block copies of the route words (``mcopy``, read by this rank
-    only). The inbox holds bf16 rows, or MXFP8 rows (``fp8_ret``: e4m3 codes, then from ``slots + TM * TOPK * H``
-    their e8m0 scales per 32 columns)."""
+    square-sum partials, the 8-wave tier's per-block copies of the route words (``mcopy``, read by this rank
+    only) and its staging rows (``stg``: row ``64 b + r`` of row block ``b``, the inbox's column layout; in ``total``
+    only when ``staged``, the pools of ranks that push from movers). The inbox holds bf16 rows, or MXFP8 rows
+    (``fp8_ret``: e4m3 codes, then from ``slots + TM * TOPK * H`` their e8m0 scales per 32 columns)."""
     rx = 0
     rxs = rx + world * TM * H
     meta = rxs + (world * TM * (H // 32) + 4095) // 4096 * 4096
     slots = meta + (epr * world * TM * 8 + 4095) // 4096 * 4096
     ssq = slots + TM * TOPK * H * 2
     mcopy = (ssq + TM * TOPK * NPART * 4 + 4095) // 4096 * 4096
-    total = mcopy + max_blocks(world, 64, epr) * MCOPY_BLOCK
-    return {"rx": rx, "rxs": rxs, "meta": meta, "slots": slots, "ssq": ssq, "mcopy": mcopy, "total": total}
+    end = mcopy + max_blocks(world, 64, epr) * MCOPY_BLOCK
+    stg = (end + 65535) // 65536 * 65536
+    total = stg + PS_SCAP_BLK * 64 * H * 2 if staged else end
+    return {"rx": rx, "rxs": rxs, "meta": meta, "slots": slots, "ssq": ssq, "mcopy": mcopy, "stg": stg,
+            "total": total}
 
 
 def max_blocks(world: int, block_m: int, epr: int = E) -> int:
@@ -238,12 +261,24 @@ def _atomic_agent(op, addr, value):
                                      syncscope="agent", alignment=4).result)
 
 
-def _lane0_add(addr, value):
+def _lane0_add(addr, value, live=None):
     """Thread 0's atomic add of ``value`` on the word at ``addr``, returning the old value (SC1; the other lanes'
     out-of-range offset drops theirs, so the atomic optimizer leaves it alone and nothing waits for the old value until
-    it is used)."""
+    it is used). ``live``: a uniform condition; thread 0's add is dropped too where it is false."""
     rsrc = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=8)
-    off = (fx.thread_idx.x == 0).select(fx.Int32(0), fx.Int32(0x7FFFFFF0))
+    own = fx.thread_idx.x == 0
+    if live is not None:
+        own = own & live
+    off = own.select(fx.Int32(0), fx.Int32(0x7FFFFFF0))
+    return fx.Int32(llvm.call_intrinsic(T.i32, "llvm.amdgcn.raw.ptr.buffer.atomic.add.i32",
+                                        [_raw(fx.Int32(value)), _raw(rsrc), _raw(off), _raw(fx.Int32(0)),
+                                         _raw(fx.Int32(SC1))], [], []))
+
+
+def _wave0_add(addr, value):
+    """``_lane0_add`` by lane 0 of every wave: each wave's own atomic, read with ``_uniform``."""
+    rsrc = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=8)
+    off = (fx.thread_idx.x % 64 == 0).select(fx.Int32(0), fx.Int32(0x7FFFFFF0))
     return fx.Int32(llvm.call_intrinsic(T.i32, "llvm.amdgcn.raw.ptr.buffer.atomic.add.i32",
                                         [_raw(fx.Int32(value)), _raw(rsrc), _raw(off), _raw(fx.Int32(0)),
                                          _raw(fx.Int32(SC1))], [], []))
@@ -282,6 +317,15 @@ def _sload_glc(addr):
     return fx.Int32(llvm.InlineAsmOp(T.i32, [_raw(fx.Int64(addr))],
                                      "s_load_dword $0, $1, 0x0 glc\ns_waitcnt lgkmcnt(0)", "=s,s",
                                      has_side_effects=True).result)
+
+
+def _sload_glc8(addr, stride):
+    """The i32 words at the uniform ``addr + i * stride`` (``i`` 0 .. 7) by 8 scalar glc loads issued in one asm
+    statement and waited for once inside it: one round trip for 8 words on 8 lines."""
+    ty = ir.Type.parse("!llvm.struct<(" + ", ".join(["i32"] * 8) + ")>")
+    asm = "\n".join(f"s_load_dword ${i}, $8, {hex(i * stride)} glc" for i in range(8)) + "\ns_waitcnt lgkmcnt(0)"
+    res = llvm.InlineAsmOp(ty, [_raw(fx.Int64(addr))], asm, ",".join(["=&s"] * 8) + ",s", has_side_effects=True).result
+    return [fx.Int32(llvm.extractvalue(T.i32, res, [i])) for i in range(8)]
 
 
 def _sload8_glc(base, off, nbytes):
@@ -339,6 +383,13 @@ def _store128_sys(addr, data):
                      has_side_effects=True)
 
 
+def _store128_sys_ws(addr, data):
+    """``_store128_sys`` with its 2 wait states inside the asm: the data VGPRs are read after issue, and the compiler does
+    not guard an inline-asm store."""
+    llvm.InlineAsmOp(None, [_raw(fx.Int64(addr)), _raw(data)], "global_store_dwordx4 $0, $1, off sc0 sc1\ns_nop 1",
+                     "v,v", has_side_effects=True)
+
+
 def _store64_sys(addr, value):
     """System-scope write-through store of 8 bytes (a peer's inbox or route record)."""
     fx.generic_store(_gptr(addr, fx.Int64, 8), fx.Int64(value), memory_order=fx.AtomicOrdering.Monotonic,
@@ -359,6 +410,30 @@ def _retire_fin_for(world):
                 _atomic_agent(llvm.AtomicBinOp.xchg, addr + fx.Int64(4), 0)
                 blocks = _atomic_agent(llvm.AtomicBinOp.add, done, 1)
                 if blocks == nblk - 1:
+                    for r in range_constexpr(world):
+                        _atomic_sys_add(ctls[r] + (CTL_FIN + 64 * me), 1)
+
+    return retire
+
+
+@functools.cache
+def _retire_ps_for(world):
+    @flyc.jit
+    def retire(addr, consumers, done, target, ctls, me, unit, uadd):
+        """``retire`` of a tile on the push tier: thread 0 adds 1 to its walk position's readiness counter at ``unit``
+        (``uadd`` uniform; the old value is not read) and counts the tile, both adds in flight at once (the atomic
+        optimizer's single-lane form would wait for the first before issuing the second); the block count fires the
+        finish words at ``target`` (with the movers' row groups counted there too when they push)."""
+        _lane0_add(unit, 1, uadd)
+        oa = _lane0_add(addr + fx.Int64(4), 1)
+        fx.rocdl.sched_barrier(0)
+        old = _uniform(oa)
+        if fx.thread_idx.x == 0:
+            if old == consumers - 1:
+                _atomic_agent(llvm.AtomicBinOp.xchg, addr, 0)
+                _atomic_agent(llvm.AtomicBinOp.xchg, addr + fx.Int64(4), 0)
+                blocks = _atomic_agent(llvm.AtomicBinOp.add, done, 1)
+                if blocks == target - 1:
                     for r in range_constexpr(world):
                         _atomic_sys_add(ctls[r] + (CTL_FIN + 64 * me), 1)
 
@@ -661,10 +736,10 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False):
 
 
 @functools.cache
-def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False, w2r=0, nbw=4, sq=False):
+def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False, w2r=0, nbw=4, sq=False, ps=False):
     """The GEMM2 tile body ``tile(base, mb, nb, expert, j0, js, cnt, multi, meta, Q, QS, W, WS, pools, rows, ready,
-    done, nblk, ctls, me, anyp, qh, xcd, plan)`` of block ``mb`` (rows ``j0`` .. of ``expert``'s route records, ``cnt``
-    valid) and column tile ``nb``, and its LDS bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at
+    done, nblk, ctls, me, anyp, qh, xcd, plan[, stg, on, inc])`` of block ``mb`` (rows ``j0`` .. of ``expert``'s route
+    records, ``cnt`` valid) and column tile ``nb``, and its LDS bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at
     ``ready`` after its weight loads are in flight. The bf16 rows go through an LDS tile to 16-byte write-through stores
     of whole rows into row ``slot`` of token ``token`` in the combine inbox of the row's source rank (``pools`` the
     ranks' pool addresses), and each row's square sum over the tile into its partial ``nb`` beside it. ``multi``:
@@ -678,7 +753,11 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
     reach LDS by async DMA (through the activation ring's stages, or an ``nbw``-stage ring of their own without one)
     and the MFMAs by transposing reads that give the shuffled layout's operands in its K order: the same bits.
     ``sq``: the tile computes and stores the square-sum partials, after the rows, only when ``anyp`` (some source's
-    combine reads them) is set."""
+    combine reads them) is set.
+    ``ps`` (8-wave, bf16 rows): when ``on`` (call-uniform), the remote rows of a block below ``PS_SCAP_BLK`` go to its
+    staging rows at ``stg`` (local stores) instead, and the tile adds 1 to the readiness counter of its walk position (in
+    the local state, as ``done``) beside its retire count; the partials, if any, follow that add. ``inc``: the tile's
+    pop of the next item (0 for a mover's last item: it reads the head without taking an item)."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
@@ -707,6 +786,8 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
     ssq_off = pool_layout(world, epr)["ssq"]
     assert tpr <= 64 and 64 % tpr == 0  # a row's threads sit in one wave
     retire = _retire_fin_for(world)
+    retire_ps = _retire_ps_for(world)
+    assert not ps or (nwv == 8 and not fp8_ret)
     # 8-wave tier: READY by scalar reads, and the route words from the copy GEMM1's column tile 0 of the block wrote
     # before it counted (scalar reads of this GPU's writes; the records themselves are the peers')
     smem = nwv == 8
@@ -715,7 +796,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
 
     @flyc.jit
     def tile(base, mb, nb, expert, j0, js, cnt, multi, meta, A, AS, W, WS, pools, rows, ready, done, nblk, ctls, me,
-             anyp, qh, xcd, plan):
+             anyp, qh, xcd, plan, stg=None, on=None, inc=1):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
@@ -844,6 +925,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                         pool + ssq_off + (route * NPART + fx.Int64(nb)) * 4)
 
             epi_dst = []
+            rem = [fx.Int32(0)]  # ps: pass rr's source rank in bits 4 rr .. (one VGPR across the K loop)
             if const_expr(smem):
                 wsc = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(wave)))  # scalar: the copy's offset, the poller
                 counter = ready + fx.Int64(mb) * READY_STRIDE
@@ -876,7 +958,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
             if const_expr(smem):
                 # the next item's queue head (thread 0's old value), issued after the split; the item is formed from it
                 # at the tile's end, as arithmetic here would wait for the pop before the activation ring's first stages
-                head = _lane0_add(qh, 1)
+                head = _lane0_add(qh, inc)
                 _await_s(counter, signal, wsc)
                 # this wave's 8 route words (pass p, half h: word 2 p + h), issued here and waited for at their first
                 # use, after the activation ring's first stages are in flight
@@ -917,7 +999,12 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                 for rr in range_constexpr(bm // rpp):
                     row = rr * rpp + tx // tpr
                     ok = (j0 + row * js) < cnt
-                    epi_dst.append(dst_of(ok, lo.select(fx.Int32(words[2 * rr]), fx.Int32(words[2 * rr + 1]))))
+                    w0 = lo.select(fx.Int32(words[2 * rr]), fx.Int32(words[2 * rr + 1]))
+                    epi_dst.append(dst_of(ok, w0))
+                    if const_expr(ps):
+                        # the row's source rank (dst_of's), kept as nibble rr of one register; the staging choice and
+                        # address are formed at the store
+                        rem[0] = rem[0] | (ok.select((w0 & 0xFFFFFF) // TM, fx.Int32(0)) << (4 * rr))
             for k in range_constexpr(KT2):
                 if const_expr(nbuf and not apipe):
                     fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1 - k))
@@ -1046,20 +1133,60 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                                      (fx.Int64(hi) << 32) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF)))
                         if tx % 4 == 0:
                             _store8_sys(sdst + (nb * tn + col) // 32, e)
+                    elif const_expr(ps):
+                        # a remote row of a staged block goes to its staging row 64 mb + row (local), else to dst
+                        st = (((rem[0] >> (4 * rr)) & 15) != me) & (on != 0) & (mb < PS_SCAP_BLK)
+                        srow = stg + (fx.Int64(mb) * 64 + fx.Int64(rr * rpp + _pin(tx) // tpr)) * (H * 2)
+                        _store128_sys(st.select(srow, dst) + (nb * tn + col) * 2, v)
                     else:
                         _store128_sys(dst + (nb * tn + col) * 2, v)
                     if const_expr(not sq):
                         if tx % tpr == 0:
                             _store32_sys(ssq_dst, part.bitcast(fx.Int32))
                 if const_expr(sq):
-                    if anyp != 0:  # call-uniform: some source's combine reads the partials
+                    # call-uniform: some source's combine reads the partials (with the movers, after the readiness add)
+                    now = (anyp != 0) & (on == 0) if ps else anyp != 0
+                    if now:
                         part = partial()
                         if ok:
                             if tx % tpr == 0:
                                 _store32_sys(ssq_dst, part.bitcast(fx.Int32))
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
-            retire(counter, H // tn, done, nblk, ctls, me)
+            if const_expr(ps):
+                # the tile's position p in its XCD's GEMM2 walk (compile_fused: block mb = (p + s xcd) mod nblk), whose
+                # counter reaches 4 once the 4 tiles of the XCD's column tiles of the block have stored their rows
+                s = _walk_shift(nblk)
+                p = mb - s * xcd
+                p = (p < 0).select(p + nblk, p)
+                unit = done + (fx.Int64(xcd) * PS_LMAX + fx.Int64(p) + (LOC_PS - LOC_DONE)) * 4
+                uadd = on != 0
+                if const_expr(sq):
+                    late = (anyp != 0) & (on != 0)
+                    uadd = uadd & (anyp == 0)
+                    if late:
+                        # the movers may start on the rows; the remote partials are counted with the tile
+                        _lane0_add(unit, 1)
+                        for rr in range_constexpr(bm // rpp):
+                            row = rr * rpp + tx // tpr
+                            ok, _, _, ssq_dst = epi_dst[rr]
+                            col = tx % tpr * 8
+                            vv = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16))
+                            part = fx.Float32(0.0)
+                            for jj in range_constexpr(4):
+                                dw = fx.Int32(vv[jj])
+                                for x in ((dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)):
+                                    part = fx.math.fma(x, x, part)
+                            for sh in range_constexpr(tpr.bit_length() - 1):
+                                part = part + part.shuffle_xor(1 << sh, 64)
+                            if ok:
+                                if tx % tpr == 0:
+                                    _store32_sys(ssq_dst, part.bitcast(fx.Int32))
+                        fx.rocdl.s_waitcnt(vmcnt=0)
+                        fx.gpu.barrier()
+                retire_ps(counter, H // tn, done, (on != 0).select(nblk * 65, nblk), ctls, me, unit, uadd)
+            else:
+                retire(counter, H // tn, done, nblk, ctls, me)
             if const_expr(smem):
                 if tx == 0:
                     llvm.StoreOp(_raw(xcd + XCDS * head), _lds_ptr(plan, 512), alignment=4)
@@ -1075,6 +1202,124 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
             run(2)
 
     return tile, lds
+
+
+@functools.cache
+def _mover_for(*, world, epr):
+    """The movers' loop ``mover(plan, xcd, nblk, me, ctls, done, stg, meta, loc)``. Each wave on its own claims
+    ``PS_UNITS`` row groups of its XCD's GEMM2 walk with one agent add on the XCD's claim head (ticket ``t = 8 p + g``:
+    row groups ``g`` .. of the block at walk position ``p``), waits for that position's readiness counter to read 4
+    (scalar glc reads in the spin), and copies the row groups (rows ``16 q + 2 g + h`` x the XCD's 4 column tiles, 16 KiB
+    each) from staging to the owners' inboxes: ``16 PS_UNITS`` local loads, one ``vmcnt(0)``, as many remote stores. The
+    next claim is issued before the loads, whose wait retires it. Destinations as the tile's (``dst_of``, the expert
+    from the plan); local, padding and unstaged rows are masked off. A wave whose list is exhausted reads the 8 claim
+    heads at once and claims on the nearest list that is not (heads only grow); it leaves when none is left, and counts
+    its row groups at ``done`` after its stores retire: the finish words go out at ``65 nblk`` (each block and its 64
+    row groups)."""
+    layout = pool_layout(world, epr)
+    slots_off = layout["slots"]
+    mcopy_off = layout["mcopy"] - layout["meta"]
+    stg_bytes = PS_SCAP_BLK * 64 * H * 2
+    u = PS_UNITS
+    assert u in (1, 2) and 8 % u == 0
+
+    def _pop(x):
+        return fx.Int64(llvm.call_intrinsic(T.i64, "llvm.ctpop.i64", [_raw(x)], [], []))
+
+    @flyc.jit
+    def mover(plan, xcd, nblk, me, ctls, done, stg, meta, loc):
+        tx = fx.thread_idx.x
+        lane = tx % 64
+        h = lane // 32
+        c16 = (lane % 32) * 16  # the lane's 16 bytes of a 512-byte row slice
+        voff = (h * (H * 2) + c16) // 4
+        lim = nblk * 8
+        s = _walk_shift(nblk)
+        heads = loc + LOC_PS_HEAD * 4
+        endv = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, 256 + lane * 4), alignment=4))
+        cntv = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, lane * 4), alignment=4))
+        sr = buffer_ops.create_buffer_resource_from_addr(stg, num_records_bytes=stg_bytes)
+        n = fx.Int32(0)
+        xl = xcd
+        t = _uniform(_wave0_add(heads + fx.Int64(xcd * 64), u))
+        live = fx.Int32(1)
+        while live != 0:
+            if t < lim:
+                p = t >> 3
+                g = t & 7
+                b = p + s * xl
+                b = (b >= nblk).select(b - nblk, b)
+                ca = loc + (fx.Int64(xl) * PS_LMAX + fx.Int64(p) + LOC_PS) * 4
+                got = _sload_glc(ca)
+                while got != 4:
+                    fx.rocdl.s_sleep(1)
+                    got = _sload_glc(ca)
+                # the next claim, ahead of this one's loads (their wait retires it)
+                tn = _wave0_add(heads + fx.Int64(xl * 64), u)
+                below = fx.Int64(fx.rocdl.ballot(T.i64, (lane < epr) & (endv <= b)))
+                e = fx.Int32(_pop(below))
+                fb = (e == 0).select(fx.Int32(0), _readlane(endv, (e > 0).select(e - 1, fx.Int32(0))))
+                eend = _readlane(endv, e)
+                ecnt = _readlane(cntv, e)
+                j0 = b - fb
+                js = eend - fb
+                staged = b < PS_SCAP_BLK
+                nbq = [((q * 8 + xl + e) & 31) * 512 for q in range_constexpr(4)]  # the XCD's 4 column tiles
+                push, dst, rbase = [], [], []
+                for k in range_constexpr(u):
+                    words = _sload8_glc(meta + mcopy_off + fx.Int64(b) * MCOPY_BLOCK, (g + k) * MCOPY_WAVE,
+                                        MCOPY_BLOCK)
+                    rbase.append(staged.select(b << 20, fx.Int32(0)) + (g + k) * (2 * H * 2))  # staging row 64 b + 2 g
+                    for pp in range_constexpr(4):
+                        row = 16 * pp + 2 * (g + k) + h
+                        ok = (j0 + row * js) < ecnt
+                        w0 = (h == 0).select(fx.Int32(words[2 * pp]), fx.Int32(words[2 * pp + 1]))
+                        token_row, slot = w0 & 0xFFFFFF, w0.shrui(fx.Int32(24))
+                        src = ok.select(token_row // TM, fx.Int32(0))
+                        push.append(ok & (src != me) & staged)
+                        route = fx.Int64(token_row % TM) * TOPK + fx.Int64(slot)
+                        pool = fx.Int64(llvm.load(T.i64, _lds_ptr(plan, PLAN_POOLS + src * 8), alignment=8))
+                        dst.append(pool + slots_off + route * (H * 2))
+                dd = []
+                for k in range_constexpr(u):
+                    for pp in range_constexpr(4):
+                        for q in range_constexpr(4):
+                            dd.append(buffer_ops.buffer_load(sr, voff, vec_width=4, dtype=fx.Int32, mask=push[4 * k + pp],
+                                                             cache_modifier=SYS,
+                                                             soffset_bytes=rbase[k] + pp * (16 * H * 2) + nbq[q]))
+                fx.rocdl.s_waitcnt(vmcnt=0)
+                # the next ticket, retired by that wait: read here, so no path carries it pending past the stores (a wait
+                # for it there would wait for their remote acks)
+                t = _uniform(tn)
+                for i in range_constexpr(4 * u):
+                    if push[i]:
+                        for q in range_constexpr(4):
+                            _store128_sys_ws(dst[i] + fx.Int64(nbq[q] + c16), dd[4 * i + q])
+                n = n + u
+            else:
+                # the list is exhausted: one read of the 8 claim heads, then a claim on the nearest list still open (a
+                # claim past its end drops that list); each claim is read here, before the walk joins the loop
+                hs = _sload_glc8(heads, 64)
+                j = fx.Int32(1)
+                while (t >= lim) & (j < XCDS):  # a loop, so the 7 claim addresses are not all formed (and held) ahead
+                    y = (xcd + j) & 7
+                    hy = hs[0]
+                    for i in range_constexpr(1, XCDS):
+                        hy = (y == i).select(hs[i], hy)
+                    if hy < lim:
+                        t = _uniform(_wave0_add(heads + fx.Int64(y * 64), u))
+                        xl = y
+                    j = j + 1
+                live = (t < lim).select(fx.Int32(1), fx.Int32(0))
+        fx.rocdl.s_waitcnt(vmcnt=0)
+        if lane == 0:
+            if n > 0:
+                old = _atomic_agent(llvm.AtomicBinOp.add, done, n)
+                if old + n == nblk * 65:
+                    for r in range_constexpr(world):
+                        _atomic_sys_add(ctls[r] + (CTL_FIN + 64 * me), 1)
+
+    return mover
 
 
 REDUCE_SPLIT = 4  # workgroups per token in the combine: one 8-column chunk per thread, 256 threads
@@ -1289,6 +1534,13 @@ def _uniform(v):
     return fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
 
 
+def _walk_shift(nblk):
+    """The blocks by which XCD x's GEMM2 walk starts after XCD x - 1's: min(nblk // 16, 8). The item loop, the tiles'
+    readiness positions and the movers must use the same value."""
+    s = fx.Int32(nblk >> 4)
+    return (s < 8).select(s, fx.Int32(8))
+
+
 def _readlane(v, i):
     """Lane ``i``'s ``v`` (``i`` the same in every lane), in SGPRs."""
     return fx.Int32(fx.rocdl.readlane(T.i32, _raw(fx.Int32(v)), _raw(fx.Int32(i))))
@@ -1489,22 +1741,28 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, sq_from=0):
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, fp8_ret=False,
-                  w2r=0, sq_from):
+                  w2r=0, sq_from, push=True):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine.
     ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``). On the 8-wave tier every work item comes from its XCD's
     queue (item ``8 k + xcd``), and expert e's GEMM2 tiles are rotated by e: each (expert, column tile) of the
     weights is read by one XCD, and every XCD gets every GEMM2 column offset over the experts. XCD x's GEMM2 walk
     starts s x blocks into the block list (wrapping). ``sq_from`` > 0 (8-wave tier): a rank with at least ``sq_from``
     tokens forms its square sums in the combine (``_reduce_sq_tile``) and says so in its form word; producers store the
-    partials only when some source's form word is not that."""
+    partials only when some source's form word is not that.
+    8-wave tier with bf16 rows on 8 ranks whose pools hold the staging rows (``push``; ``psk``): a rank that receives at
+    least ``PS_ROWS`` rows (call-uniform, from the plan)
+    stages its GEMM2 rows and pushes them from movers (``_mover_for``): the workgroups that pop XCD-local GEMM2 items 0
+    .. ``PS_MOVERS`` - 1 (with 4 movers, the tiles of walk position 0) leave the item loop after them."""
     nt = 64 * nwv
     xcdq = nwv == 8
     sq = xcdq and sq_from > 0
+    psk = push and xcdq and not fp8_ret and world == 8
     assert not sq or tn2 == SQ_GROUP
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot)
     c1 = I // tn1
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
-                           fp8_ret=fp8_ret, w2r=w2r, sq=sq)
+                           fp8_ret=fp8_ret, w2r=w2r, sq=sq, ps=psk)
+    mover = _mover_for(world=world, epr=epr) if psk else None
     c2 = H // tn2
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, sq_from=sq_from if sq else 0)
     red = _reduce_tile(world=world, epr=epr, tn2=tn2, nt=nt, fp8_ret=fp8_ret)
@@ -1512,6 +1770,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     layout = pool_layout(world, epr)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     assert not xcdq or nw % XCDS == 0  # workgroups on every XCD, the same number on each (round-robin placement)
+    # the push words sit past every tier's TRACE words and inside the local state; one counter per walk position
+    assert 4096 + nw * TRACE_WORDS <= LOC_PS_HEAD and LOC_PS + XCDS * PS_LMAX <= LOC_WORDS and PS_LMAX % 4 == 0
+    # the walk positions: GEMM1 takes the first nblk heads of each XCD's queue (c1 == 8), its 4 column tiles a block
+    assert not psk or (c1 == XCDS and c2 == 4 * XCDS and PS_LMAX >= max_blocks(world, bm, epr) and nt == 512)
+    # the movers wait for tiles that other workgroups take: each XCD keeps workgroups in the item loop beside them
+    assert not psk or nw // XCDS > PS_MOVERS
     lds = max(lds1, lds2)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_relu2_norm_h8192_i4096_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
@@ -1555,7 +1819,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             wave of pops does not contend on one word; the later ones from one global queue, or with ``xcdq`` from the
             XCD's queue too (on that tier the loop takes its next item with ``_lane0_add``). A workgroup that has
             started never waits for an item no running workgroup can take: every queue lists its GEMM1 items before its
-            GEMM2 items, and GEMM1 never waits."""
+            GEMM2 items, and GEMM1 never waits. The movers wait for tiles that other workgroups take; the persistent
+            launch keeps every workgroup resident."""
             it = xcd + XCDS * _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
             if const_expr(not xcdq):
                 if it >= nw:
@@ -1582,6 +1847,10 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             end = _wave_incl_scan(blocks)
             llvm.StoreOp(_raw(c), _lds_ptr(plan, lane * 4), alignment=4)
             llvm.StoreOp(_raw(end), _lds_ptr(plan, 256 + lane * 4), alignment=4)
+            if const_expr(psk):
+                rows_rx = _wave_incl_scan(c)  # the rows this rank receives
+                if lane == 63:
+                    llvm.StoreOp(_raw(rows_rx), _lds_ptr(plan, 532), alignment=4)
             if const_expr(sq):
                 wantp = (lane < world) & (form != 2 * (ep + 1) + 1)
                 anyp_w = (fx.Int64(fx.rocdl.ballot(T.i64, wantp)) != 0).select(fx.Int32(1), fx.Int32(0))
@@ -1611,6 +1880,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         meta = pool + layout["meta"]
         rx = pool + layout["rx"]
         rxs = pool + layout["rxs"]
+        if const_expr(psk):
+            on = (plan_word(133) >= PS_ROWS).select(fx.Int32(1), fx.Int32(0))  # this call pushes from movers
+            stg = pool + layout["stg"]
         _trace(loc, bid, 3)
 
         if (nblk == 0) & (bid == 0):
@@ -1620,8 +1892,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         item = plan_word(128)
         tg1 = fx.Int64(0)
         tg2 = fx.Int64(0)
+        mv = fx.Int32(0)  # psk: this workgroup moves rows after the loop
         while item < total:
             is1 = item < n1
+            if const_expr(psk):
+                # a mover: its item is one of the XCD's first PS_MOVERS GEMM2 items (head nblk + i); its pop in the tile
+                # adds 0 and it leaves the loop after the tile, so every XCD has PS_MOVERS of them
+                leave = (on != 0) & (item >= n1) & (item < n1 + XCDS * PS_MOVERS)
+                inc = leave.select(fx.Int32(0), fx.Int32(1))
             nxt = fx.Int32(0)
             if const_expr(not xcdq):
                 if tx == 0:
@@ -1632,8 +1910,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 # items in flight at once span ~8 s blocks and their rows' returns spread over the source ranks. s is
                 # at most 8, the blocks one XCD holds in flight (32 workgroups, 4 tiles a block), and at most
                 # nblk / 16, so every XCD starts in the first half of the list, away from the last GEMM1 tiles
-                s = fx.Int32(nblk >> 4)
-                s = (s < 8).select(s, fx.Int32(8))
+                s = _walk_shift(nblk)
                 per = c2 // XCDS
                 q = (j2 >> 3) + per * s * xcd
                 q = (q >= per * nblk).select(q - per * nblk, q)
@@ -1674,8 +1951,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     if tx == 0:
                         llvm.StoreOp(_raw(xcd + XCDS * head), _lds_ptr(plan, 512), alignment=4)
             else:
-                g2(base, mb, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready, done, nblk, ctls, me,
-                   anyp, qh, xcd, plan)
+                if const_expr(psk):
+                    g2(base, mb, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready, done, nblk, ctls,
+                       me, anyp, qh, xcd, plan, stg, on, inc)
+                else:
+                    g2(base, mb, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready, done, nblk, ctls,
+                       me, anyp, qh, xcd, plan)
             if const_expr(not xcdq):
                 if tx == 0:
                     llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
@@ -1688,12 +1969,18 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 else:
                     tg2 = tg2 + (t_b - t_a)
             item = plan_word(128)
+            if const_expr(psk):
+                item = leave.select(total, item)  # a mover's tile stored another workgroup's head there
+                mv = leave.select(fx.Int32(1), mv)
 
         _trace(loc, bid, 4)
         if const_expr(TRACE):
             if tx == 0:
                 fx.generic_store(_gptr(loc + (4096 + bid * TRACE_WORDS + 16) * 4, fx.Int64, 8), tg1)
                 fx.generic_store(_gptr(loc + (4096 + bid * TRACE_WORDS + 18) * 4, fx.Int64, 8), tg2)
+        if const_expr(psk):
+            if mv != 0:
+                mover(plan, xcd, nblk, me, ctls, done, stg, meta, loc)
         if tx < world:
             got = _load_sys(ctl + CTL_FIN + tx * 64)
             while (got - (ep + 1)) < 0:
@@ -1732,6 +2019,22 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + (LOC_RETIRE_G + 16 * tx) * 4, 0)
             if tx < XCDS:
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + (LOC_QH + 16 * tx) * 4, 0)
+            if const_expr(psk):
+                # every push word back to 0 (after every mover's last claim and poll: a wave's claims precede its
+                # count at the finish words or, for a wave with no row groups, its workgroup's barrier before the retire
+                # count), in the form the movers read them: the claim heads by agent exchange, the call's readiness
+                # counters (16-byte groups) by write-through stores
+                if tx < XCDS:
+                    _atomic_agent(llvm.AtomicBinOp.xchg, loc + (LOC_PS_HEAD + 16 * tx) * 4, 0)
+                if on != 0:
+                    ngx = PS_LMAX // 4  # 16-byte groups per XCD
+                    ng = (nblk + 3) >> 2
+                    for k in range_constexpr(-(-XCDS * ngx // nt)):
+                        i = tx + k * nt
+                        gq = i % ngx
+                        if (i < XCDS * ngx) & (gq < ng):
+                            _store128_sys(loc + fx.Int64((i // ngx) * PS_LMAX + gq * 4 + LOC_PS) * 4,
+                                          Vec.filled(4, 0, fx.Int32))
             if tx == 0:
                 _atomic_agent(llvm.AtomicBinOp.xchg, done, 0)
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + LOC_RETIRE * 4, 0)

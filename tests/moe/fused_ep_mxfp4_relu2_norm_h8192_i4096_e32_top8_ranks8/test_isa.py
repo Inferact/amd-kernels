@@ -8,8 +8,11 @@ before that split); the scalar READY poll reloads the counter inside its spin lo
 spins on a stale value); no vector wait sits between a spin's exit and the activation ring's first stage (it would
 retire the tile's weight loads before any activation stage is issued); no VALU writes a store's data registers within 2
 wait states of a store of more than 64 bits (the data is read after issue, and the compiler does not guard inline-asm
-stores); and no ``v_readlane`` / ``v_writelane`` sits between two MFMAs of the GEMM2 tile (scalar registers spilled to
-vector lanes and reloaded among its MFMAs). Compiled in a subprocess, compile-only, cache off, ISA dumped."""
+stores); no ``v_readlane`` / ``v_writelane`` sits between two MFMAs of the GEMM2 tile (scalar registers spilled to
+vector lanes and reloaded among its MFMAs); and with bf16 rows, no vector wait sits on the movers' copy loop between its
+remote stores and the next row groups' loads, outside the exit walk (it would hold the loads until the stores' remote
+acknowledgements arrive; the compiler places one where a returning load is pending at a merge). Compiled in a
+subprocess, compile-only, cache off, ISA dumped."""
 
 import bisect
 import glob
@@ -80,16 +83,102 @@ def polls_in_loops(lines, span=40):
     return out
 
 
-def entry_waits(lines):
+_BRANCH = re.compile(r"s_(?:branch|cbranch_\w+) (\S+)$")
+
+
+class Program:
+    """The kernel body's instructions ``ins`` (line index, text) with their successors and predecessors."""
+
+    def __init__(self, lines):
+        self.ins, labels = [], {}
+        for i, line in enumerate(lines):
+            s = re.sub(r"\s+", " ", line.split(";")[0].strip())
+            if s.startswith(".Lfunc_end"):
+                break
+            if re.fullmatch(r"\.?[\w$.]+:", s):
+                labels[s[:-1]] = len(self.ins)
+            elif s and not s.startswith("."):
+                self.ins.append((i, s))
+        n = len(self.ins)
+        self.at = {i: k for k, (i, _) in enumerate(self.ins)}
+        self.succ = []
+        for k, (_, s) in enumerate(self.ins):
+            op, m = s.split(" ")[0], _BRANCH.match(s)
+            nxt = [k + 1] if k + 1 < n else []
+            if op == "s_endpgm":
+                self.succ.append([])
+            elif m:
+                self.succ.append([labels[m.group(1)]] + (nxt if op != "s_branch" else []))
+            else:
+                self.succ.append(nxt)
+        self.pred = [[] for _ in range(n)]
+        for k, ss in enumerate(self.succ):
+            for t in ss:
+                self.pred[t].append(k)
+
+    def walk(self, starts, forward, stop, avoid):
+        """The instructions reachable from ``starts`` along the successors (or the predecessors), not entering
+        ``avoid`` and not continuing past ``stop``."""
+        edges = self.succ if forward else self.pred
+        seen, todo = set(), list(starts)
+        while todo:
+            k = todo.pop()
+            if k in seen or k in avoid:
+                continue
+            seen.add(k)
+            if k not in stop:
+                todo.extend(edges[k])
+        return seen
+
+
+def ready_polls(lines, prog):
+    """The in-loop polls of the GEMM2 tiles' READY spins: those from which an MFMA is reachable (the movers' spin, after
+    the item loop, reaches none)."""
+    mfma = [k for k, (_, s) in enumerate(prog.ins) if s.startswith("v_mfma")]
+    before = prog.walk(mfma, False, set(), set())
+    return [p for p in polls_in_loops(lines) if prog.at[p] in before]
+
+
+def entry_waits(lines, prog=None):
     """For each in-loop READY poll: the index of the next activation stage issue (``... offen lds``, None if there is
     none) and the vmcnt waits between the poll and it."""
     out = []
-    for p in polls_in_loops(lines):
+    for p in ready_polls(lines, prog or Program(lines)):
         dma = next((k for k in range(p, len(lines)) if "offen lds" in lines[k]), None)
         end = len(lines) if dma is None else dma
         waits = [lines[k].strip() for k in range(p, end) if "s_waitcnt" in lines[k] and "vmcnt" in lines[k]]
         out.append((p, dma, waits))
     return out
+
+
+def mover_back_edge(lines, prog=None):
+    """The movers' copy loop: its stores are the inline-asm ``sc0 sc1`` dwordx4 stores followed by ``s_nop 1``, its first
+    load the first of as many ``offen sc0 sc1`` dwordx4 loads before them. Over the control-flow graph, the vmcnt waits
+    on the paths from a store around the loop to that load that do not pass the exit walk (the asm that reads the 8
+    claim heads, its claims retired inside it): such a wait holds the next row groups' loads until the stores' remote
+    acknowledgements arrive (the compiler does not count inline-asm stores). Returns (waits, the load reached, stores,
+    the walk found), or None without movers."""
+    prog = prog or Program(lines)
+    ins = prog.ins
+    st = [k for k, (_, s) in enumerate(ins) if re.fullmatch(r"global_store_dwordx4 v\[\d+:\d+\], v\[\d+:\d+\], off sc0 sc1", s)
+          and k + 1 < len(ins) and ins[k + 1][1] == "s_nop 1"]
+    if not st:
+        return None
+    lds = [k for k in range(st[0]) if re.fullmatch(r"buffer_load_dwordx4 v\[\d+:\d+\], v\d+, s\[\d+:\d+\], s\d+ offen sc0 sc1",
+                                                     ins[k][1])]
+    first = lds[-len(st)] if len(lds) >= len(st) else None
+    walk = [k for k in range(len(ins) - 8) if all(re.match(r"s_load_dword s\d+, s\[\d+:\d+\], 0x[0-9a-f]+ glc$", ins[k + i][1])
+                                                  for i in range(8))]
+    if first is None:
+        return [], False, len(st), bool(walk)
+    fwd = prog.walk([s for k in st for s in prog.succ[k]], True, {first}, set(walk))
+    bwd = prog.walk(prog.pred[first], False, set(st), set(walk))
+    waits = [(ins[k][0], ins[k][1]) for k in sorted(fwd & bwd) if _is_vmcnt(ins[k][1])]
+    return waits, first in fwd, len(st), bool(walk)
+
+
+def _is_vmcnt(s):
+    return s.startswith("s_waitcnt") and "vmcnt" in s
 
 
 def _vregs(tok):
@@ -124,12 +213,12 @@ def store_data_hazards(lines, wait_states=2):
     return out
 
 
-def gemm2_lane_ops(lines, gap=40):
+def gemm2_lane_ops(lines, gap=40, prog=None):
     """The ``v_readlane`` / ``v_writelane`` lines between two MFMAs at most ``gap`` instructions apart in the GEMM2 tile
     bodies (from each in-loop READY poll to the first remote row store after it), and the number of MFMAs there."""
     store = re.compile(r"\s*global_store_\w+ v\[\d+:\d+\], v[\[\d].*off sc0 sc1")
     ops, nmf = set(), 0
-    for p in polls_in_loops(lines):
+    for p in ready_polls(lines, prog or Program(lines)):
         end = next((k for k in range(p, len(lines)) if store.match(lines[k])), len(lines))
         ins = [(k, lines[k].split(";")[0].strip()) for k in range(p, end)]
         ins = [(k, x) for k, x in ins if x and not x.startswith(".") and not x.endswith(":")]
@@ -149,22 +238,30 @@ def test_8wave_gemm2_codegen_properties(tmp_path):
                FLYDSL_RUNTIME_ENABLE_CACHE="0")
     module = "tests.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8.test_isa"
     subprocess.run([sys.executable, "-m", module], cwd=root, env=env, check=True)
-    for exe in _launchers():
+    for (_, fp8, _), exe in zip(BUILDS, _launchers()):
         isa = sorted(glob.glob(f"{tmp_path}/{exe.kernel_name}/*final_isa*.s") or
                      glob.glob(f"{tmp_path}/{exe.kernel_name}/*.s"))
         assert isa, exe.kernel_name
         lines = Path(isa[-1]).read_text().splitlines()
+        prog = Program(lines)
         runs = store_runs(lines)
         assert runs, exe.kernel_name  # not vacuous
         for run, waits in runs:
             assert not waits, (exe.kernel_name, run[0], waits)
-        assert len(polls_in_loops(lines)) >= 2, exe.kernel_name  # one spin per copy of the tile body
-        for poll, dma, waits in entry_waits(lines):
+        assert len(ready_polls(lines, prog)) >= 2, exe.kernel_name  # one spin per copy of the tile body
+        for poll, dma, waits in entry_waits(lines, prog):
             assert dma is not None and not waits, (exe.kernel_name, poll, dma, waits)
         assert not store_data_hazards(lines), (exe.kernel_name, store_data_hazards(lines)[:4])
-        ops, nmf = gemm2_lane_ops(lines)
+        ops, nmf = gemm2_lane_ops(lines, prog=prog)
         assert nmf, exe.kernel_name  # not vacuous
         assert not ops, (exe.kernel_name, sorted(ops)[:4])
+        # the movers (bf16 rows): no vmcnt on the copy loop's back edge, the loop and the exit walk found
+        mv = mover_back_edge(lines, prog)
+        assert (mv is None) == fp8, exe.kernel_name
+        if mv is not None:
+            waits, reached, nst, walk = mv
+            assert reached and walk and nst >= 16, (exe.kernel_name, mv)
+            assert not waits, (exe.kernel_name, waits[:4])
 
 
 if __name__ == "__main__":
