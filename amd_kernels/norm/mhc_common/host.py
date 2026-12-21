@@ -37,12 +37,25 @@ def _seam(residual) -> str | None:
     return _residual("mhc_post_pre_rmsnorm", _SEAM, residual)
 
 
+# the no-post seam with a carried pre gate repeats bitwise up to this many rows (#77)
+_NOPOST_PRE_MAX_ROWS = 384
+
+
+def _nopost_pre(rows: int, sublayer_out, pre_mix) -> str | None:
+    if sublayer_out is None and pre_mix is not None and rows > _NOPOST_PRE_MAX_ROWS:
+        return (f"mhc_post_pre_rmsnorm: {rows} rows above {_NOPOST_PRE_MAX_ROWS} without the post-mix and with a "
+                "carried pre gate (not bitwise repeatable there, #77)")
+    return None
+
+
 def mhc_post_pre_rmsnorm_blocker(residual, fn_packed=None, hc_scale=None, hc_base=None, norm_weight=None, *,
-                                 aux_mean: bool = False, **kwargs) -> str | None:  # fmt: skip
+                                 aux_mean: bool = False, sublayer_out=None, pre_mix=None,
+                                 **kwargs) -> str | None:  # fmt: skip
     """None when a package serves the mHC seam of ``residual`` [rows, streams, hidden] bf16 and beats AITER's seam at
-    its row count (the variant that also emits the streams' mean, ``aux_mean``, wins at any row count; call it with
-    the post-mix above 384 rows: without it, it does not repeat bitwise there)."""
-    return first(_seam(residual), None if aux_mean else _SEAM_ROWS.blocker("mhc_post_pre_rmsnorm", residual.shape[0]))
+    its row count (the variant that also emits the streams' mean, ``aux_mean``, wins at any row count). Declines the
+    no-post call (no ``sublayer_out``) with a carried ``pre_mix`` above 384 rows, where it does not repeat bitwise."""
+    return first(_seam(residual), _nopost_pre(residual.shape[0], sublayer_out, pre_mix),
+                 None if aux_mean else _SEAM_ROWS.blocker("mhc_post_pre_rmsnorm", residual.shape[0]))
 
 
 def mhc_post_pre_rmsnorm(residual, fn_packed, hc_scale, hc_base, norm_weight, **kwargs):

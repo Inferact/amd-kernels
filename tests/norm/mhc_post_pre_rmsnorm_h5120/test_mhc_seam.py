@@ -112,15 +112,18 @@ def _repeats(m, post=False, n=3, **kw):
     return all(same(run(d, quant=True, **kw), out) for _ in range(n))
 
 
+@pytest.mark.parametrize("aux", (False, True))
 @pytest.mark.parametrize("m", (16, 256, 288, 384, 512, 576, 720))
-def test_nopost_pre_repeat_where_served(m):
-    """Wherever mhc_common serves the seam (mhc_post_pre_rmsnorm_blocker), the no-post call with a carried pre gate
-    repeats bitwise."""
+def test_nopost_pre_repeat_where_served(m, aux):
+    """Wherever mhc_common serves the no-post call with a carried pre gate (mhc_post_pre_rmsnorm_blocker given that
+    call), it repeats bitwise."""
     from amd_kernels.norm import mhc_post_pre_rmsnorm_blocker
 
-    if mhc_post_pre_rmsnorm_blocker(torch.empty(m, 4, H, dtype=torch.bfloat16, device="meta")) is not None:
-        pytest.skip(f"mhc_common does not serve the seam at {m} rows")
-    assert _repeats(m)
+    residual = torch.empty(m, 4, H, dtype=torch.bfloat16, device="meta")
+    pre_mix = torch.empty(m, 4, device="meta")
+    if mhc_post_pre_rmsnorm_blocker(residual, pre_mix=pre_mix, aux_mean=aux) is not None:
+        pytest.skip(f"mhc_common does not serve this call at {m} rows")
+    assert _repeats(m, aux_mean=aux)
 
 
 @pytest.mark.parametrize("m", (512, 720, 1024))
@@ -131,7 +134,7 @@ def test_post_aux_repeat(m):
 
 @pytest.mark.xfail(strict=True, reason="known defect: without the post-mix, the seam with a carried pre gate does not "
                                        "repeat in the tiers with 4-5 chunks per wave (from 385 rows); mhc_common "
-                                       "serves that call at 1-288 rows, but with aux_mean at any row count")
+                                       "declines that call there")
 @pytest.mark.parametrize("aux", (False, True))
 @pytest.mark.parametrize("m", (512, 576, 720))
 def test_nopost_pre_repeat_kernel_large_m(m, aux):
