@@ -9,22 +9,19 @@ own scale before the weighted top-k sum (Amazon Ergo); hidden 8192, intermediate
 `relu(g)^2` in fp32, requantized to MXFP8 in the GEMM1 epilogue, GEMM2, one bf16 rounding. The combine normalizes each
 slot over its row (`bf16(y * rsqrt(mean(y^2) + eps) * scale)`), weights it and sums a token's 8 slots in slot order
 (fp32). No output atomics: runs are bitwise repeatable, graph replay equals eager. Contract: `reference.py`.
-- Expert-parallel rank: 32 local experts (up to 64), local `topk_ids` (outside [0, E) contributes zero), FP32
-  `topk_weights` and `norm_scale [E, 8192]`, out bf16 `[n, 8192]` or the unnormalized slots; with `ring_tables`
-  (`reference.ring_slots`) global ids and copies of the previous rank's experts, which the sort launch places min-max
-  per step up to `host.PREFILL_ABOVE` tokens.
+- Expert-parallel rank: 32 local experts (up to 64), local `topk_ids` (ids outside [0, E) add zero), FP32 `topk_weights`
+  and `norm_scale [E, 8192]`, out bf16 `[n, 8192]` or unnormalized slots. `ring_tables` (`reference.ring_slots`): global
+  ids; the sort places copies of the previous rank's experts min-max per step up to `host.PREFILL_ABOVE` tokens.
 - Tensor-parallel rank, a slice of all 256 experts (`topk_ids` in [0, 256)): GEMM1 over its 512 / 1024 intermediate
-  columns; GEMM2 over its 1024 / 2048 hidden rows from the whole gathered intermediate, unnormalized; or the group's
-  whole chain.
+  columns, GEMM2 over its 1024 / 2048 hidden rows of the gathered intermediate (unnormalized), or the whole chain.
 
 ## Entry points
 
 - `ExpertWeights.from_row_major` / `.from_shuffled`: the kernel layouts once, or views of tensors already in them;
   `w2_shuffled_to_rows_` re-lays w2 in place to the row layout (`w2_rows`) whose decode GEMM2 skips dead K rows.
-- `mxfp4_experts` (`host.DISPATCH`), up to 32768 tokens: the sort, then GEMM1, GEMM2 and the combine in one launch
-  (`kernel.compile_experts`; one call at a time per device). From 449 tokens, and at 257-448 with 32 local experts (the
-  decode RMSNorm order), `prefill` (`host.PREFILL_CONFIG` / `host.SORTED_DECODE_CONFIG`): the many-workgroup sort, both
-  GEMMs into sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
+- `mxfp4_experts` (`host.DISPATCH`), up to 32768 tokens, one call at a time per device: the sort, then GEMM1, GEMM2 and
+  the combine in one launch (`kernel.compile_experts`). From 449 tokens, and at 257-448 with 32 local experts (the
+  decode RMSNorm order), `prefill` (`host.PREFILL_CONFIG` / `SORTED_DECODE_CONFIG`).
 - `relu2_gemm1_mxfp8` / `relu2_gemm2_mxfp8` (`host.TP_GEMM*_CONFIG`): a TP rank's GEMM1 into route-major MXFP8 rows;
   its GEMM2 from those rows or an all-gather's `[tp, routes, 4096 / tp]` K blocks (`kernel._gemm2_tile`'s `gather`).
 - `relu2_norm_tensor_parallel` (`tp.TensorParallelExperts`): a TP4 / TP8 group's 1-64-token steps in two launches.
@@ -48,8 +45,8 @@ past the MALL), median us per call; skewed: odds ~ 1 / (rank + 1). T 162-256: 64
 
 Limits: up to T 448 the HBM weight stream (T 72 uniform: 28 experts, 1.0 GB, at 88% of the 6.9 TB/s read ceiling). From
 T 8192 the prefill GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57%, held by the vector memory path (weights straight to
-VGPRs plus the activation DMA); the TP GEMM2 at 1.8-2.2 PFLOP/s, at most 2.5% slower on an all-gather's uncached K
-blocks. The TP8 sort + fused launches, uniform routes: 138.7 us per layer at T 28.
+VGPRs plus the activation DMA); the TP GEMM2 at 1.8-2.2 PFLOP/s, at most 2.5% slower on uncached K blocks. TP8 / TP4
+sort + fused launches (8 / 4 GPUs, max over ranks): 136.3 / 223.6 us per layer at T 28.
 
 ## Tests
 
