@@ -235,7 +235,6 @@ def prologue_body(
     rot,
     arg_mixed,
     i32_ldx,
-    i32_mixed_bytes,
     arg_rawg,
     i32_ldg,
     arg_beta,
@@ -280,9 +279,27 @@ def prologue_body(
     has_init = (enc >> 30) == 0
     first = t0 == 0
 
-    mr = buffer_ops.create_buffer_resource_from_addr(arg_mixed, num_records_bytes=i32_mixed_bytes)
-    gr = buffer_ops.create_buffer_resource_from_addr(arg_rawg, num_records_bytes=fx.Int32(0x7FFFFFF0))
-    br = buffer_ops.create_buffer_resource_from_addr(arg_beta, num_records_bytes=fx.Int32(0x7FFFFFF0))
+    cap_bytes = fx.Int64(0x7FFFFFF0)
+
+    def cap_rsrc_bytes(nbytes):
+        return (nbytes < cap_bytes).select(nbytes, cap_bytes)
+
+    rows_pos = fx.max(fx.Int32(0), rows)
+    s_base = fx.max(fx.Int32(0), t0 - fx.Int32(3))
+    mr_rows = fx.max(fx.Int32(0), (t0 + rows_pos) - s_base)
+    mr = buffer_ops.create_buffer_resource_from_addr(
+        arg_mixed + (fx.Int64(bos) + fx.Int64(s_base)) * fx.Int64(i32_ldx) * fx.Int64(2),
+        num_records_bytes=cap_rsrc_bytes(fx.Int64(mr_rows) * fx.Int64(i32_ldx) * fx.Int64(2)),
+    )
+    tok0 = fx.Int64(bos) + fx.Int64(t0)
+    gr = buffer_ops.create_buffer_resource_from_addr(
+        arg_rawg + tok0 * fx.Int64(i32_ldg) * fx.Int64(2),
+        num_records_bytes=cap_rsrc_bytes(fx.Int64(rows_pos) * fx.Int64(i32_ldg) * fx.Int64(2)),
+    )
+    br = buffer_ops.create_buffer_resource_from_addr(
+        arg_beta + tok0 * fx.Int64(i32_ldb) * fx.Int64(2),
+        num_records_bytes=cap_rsrc_bytes(fx.Int64(rows_pos) * fx.Int64(i32_ldb) * fx.Int64(2)),
+    )
     cwr = buffer_ops.create_buffer_resource_from_addr(arg_cw, num_records_bytes=3 * 4 * LP * 4)
     # the sequence's conv-state slot as its own resource, based with a 64-bit address: vLLM's hybrid cache pages give a
     # slot stride of ~10M bf16 (one ~21 MB page), so a 32-bit `slot * stride` offset overflows past slot ~100
@@ -290,7 +307,7 @@ def prologue_body(
         arg_cs + fx.Int64(slot) * fx.Int64(i32_cs_slot) * fx.Int64(2), num_records_bytes=fx.Int32(0x7FFFFFF0)
     )
     wsr = buffer_ops.create_buffer_resource_from_addr(
-        arg_ws + fx.Int64(h * i32_nc + cid) * fx.Int64(RECORD_BYTES), num_records_bytes=RECORD_BYTES
+        arg_ws + (fx.Int64(h) * fx.Int64(i32_nc) + fx.Int64(cid)) * fx.Int64(RECORD_BYTES), num_records_bytes=RECORD_BYTES
     )
 
     # ---- conv history of the sequence's slot (chunk 0 only) -> LDS [band][pos][128]
@@ -313,7 +330,7 @@ def prologue_body(
             s = t0 + r0 - 3 + j
             valid = (s >= 0) & (s < tn)
             rowsv.append(
-                Vec(buffer_ops.buffer_load(mr, ((bos + s) * i32_ldx + band * LP + h * D + cg * 8) // 2, vec_width=4, dtype=fx.Int32, mask=valid))
+                Vec(buffer_ops.buffer_load(mr, ((s - s_base) * i32_ldx + band * LP + h * D + cg * 8) // 2, vec_width=4, dtype=fx.Int32, mask=valid))
             )
         return rowsv
 
@@ -331,10 +348,10 @@ def prologue_body(
     graw = []
     for j in range_constexpr(4):
         live = (r0 + j) < rows
-        graw.append(Vec(buffer_ops.buffer_load(gr, ((bos + t0 + r0 + j) * i32_ldg + h * D + cg * 8) // 2, vec_width=4, dtype=fx.Int32, mask=live)))
+        graw.append(Vec(buffer_ops.buffer_load(gr, ((r0 + j) * i32_ldg + h * D + cg * 8) // 2, vec_width=4, dtype=fx.Int32, mask=live)))
     betas = []
     for j in range_constexpr(4):
-        bl = buffer_ops.buffer_load(br, (bos + t0 + r0 + j) * i32_ldb + h, vec_width=1, dtype=fx.Int16, mask=(r0 + j) < rows)
+        bl = buffer_ops.buffer_load(br, (r0 + j) * i32_ldb + h, vec_width=1, dtype=fx.Int16, mask=(r0 + j) < rows)
         betas.append(((r0 + j) < rows).select(sigmoid(((fx.Int32(bl) & 0xFFFF) << 16).bitcast(fx.Float32)), fx.Float32(0.0)))
     k_rows = band_rows(1)
 
@@ -691,6 +708,12 @@ def prologue_body(
 
     # ---- roll the conv state: the last 3 raw inputs of the sequence (chunk 0 only; history is in LDS)
     if first:
+        tail_s0 = fx.max(fx.Int32(0), tn - fx.Int32(3))
+        tail_rows = fx.max(fx.Int32(0), tn - tail_s0)
+        mr_tail = buffer_ops.create_buffer_resource_from_addr(
+            arg_mixed + (fx.Int64(bos) + fx.Int64(tail_s0)) * fx.Int64(i32_ldx) * fx.Int64(2),
+            num_records_bytes=cap_rsrc_bytes(fx.Int64(tail_rows) * fx.Int64(i32_ldx) * fx.Int64(2)),
+        )
         for it in range_constexpr(2):
             chn = tx + it * 256
             band = chn // 128
@@ -699,7 +722,7 @@ def prologue_body(
             dim = band * LP + h * D + cc
             for p in range_constexpr(3):
                 s = tn - 3 + p
-                rv = buffer_ops.buffer_load(mr, (bos + s) * i32_ldx + dim, vec_width=1, dtype=fx.Int16, mask=(s >= 0) & okc)
+                rv = buffer_ops.buffer_load(mr_tail, (s - tail_s0) * i32_ldx + dim, vec_width=1, dtype=fx.Int16, mask=(s >= 0) & okc)
                 hp = fx.min(fx.max(s + 3, fx.Int32(0)), fx.Int32(2))
                 hvv = fx.Int32(fx.Int16(lds_ld(base + R_HIST + ((band * 3 + hp) * 128 + cc) * 2, T.i16, 2)))
                 val = (s >= 0).select(fx.Int32(rv) & 0xFFFF, hvv & 0xFFFF)
@@ -714,11 +737,10 @@ def compile_prologue():
     class Shared:
         buf: fx.Array[fx.Uint8, LDS_BYTES, 16]
 
-    @flyc.kernel(name="kda_prefill_prologue_h12_d128", known_block_size=[256, 1, 1])
+    @flyc.kernel(name="kda_prefill_prologue_h96_d128", known_block_size=[256, 1, 1])
     def kernel(
         arg_mixed: fx.Int64,
         i32_ldx: fx.Int32,
-        i32_mixed_bytes: fx.Int32,
         arg_rawg: fx.Int64,
         i32_ldg: fx.Int32,
         arg_beta: fx.Int64,
@@ -738,14 +760,13 @@ def compile_prologue():
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         prologue_body(fx.Int32(fx.ptrtoint(smem.buf.ptr)), fx.Int32(fx.block_idx.x), fx.Int32(fx.block_idx.y), fx.Int32(fx.block_idx.x),
-                      arg_mixed, i32_ldx, i32_mixed_bytes, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs,
+                      arg_mixed, i32_ldx, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs,
                       i32_cs_slot, i32_cs_dim, i32_cs_pos, arg_tab, arg_ws, i32_nc, f32_lb, f32_scale)
 
     @flyc.jit
     def launch(
         arg_mixed: fx.Int64,
         i32_ldx: fx.Int32,
-        i32_mixed_bytes: fx.Int32,
         arg_rawg: fx.Int64,
         i32_ldg: fx.Int32,
         arg_beta: fx.Int64,
@@ -765,7 +786,7 @@ def compile_prologue():
         stream: fx.Stream,
     ):
         kernel(
-            arg_mixed, i32_ldx, i32_mixed_bytes, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs,
+            arg_mixed, i32_ldx, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs,
             i32_cs_slot, i32_cs_dim, i32_cs_pos, arg_tab, arg_ws, i32_nc, f32_lb, f32_scale,
         ).launch(grid=(fx.Int64(i32_nc), NH, 1), block=(256, 1, 1), stream=stream)
 
@@ -799,7 +820,7 @@ def prologue(mixed, raw_g, beta_logit, A_log, dt_bias, lower_bound, scale, conv_
         table = chunk_table(cu_seqlens, chunk_indices, state_indices, has_initial_state)
     _run_compiled(
         _launcher(),
-        mixed.data_ptr(), mixed.stride(0), mixed.shape[0] * mixed.stride(0) * 2,
+        mixed.data_ptr(), mixed.stride(0),
         raw_g.data_ptr(), raw_g.stride(-3) if raw_g.dim() > 2 else raw_g.stride(0), beta_logit.data_ptr(), beta_logit.stride(-2),
         A_log.data_ptr(), dt_bias.data_ptr(), conv_weight.data_ptr(), cs.data_ptr(), cs.stride(0), cs.stride(1), cs.stride(2),
         table.data_ptr(), ws.data_ptr(), nc, float(lower_bound), float(scale), torch.cuda.current_stream(),

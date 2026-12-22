@@ -56,7 +56,7 @@ def _bf16x8(v4):
 @launcher
 def compile_norm(waves: int, unroll: int, w_f32: bool, nt: int = 0):
     rows_per_cta = waves * unroll * 4
-    name = f"kda_prefill_gated_norm_h12_d128_w{waves}_u{unroll}" + ("_wf32" if w_f32 else "") + (f"_nt{nt}" if nt else "")
+    name = f"kda_prefill_gated_norm_h96_d128_w{waves}_u{unroll}" + ("_wf32" if w_f32 else "") + (f"_nt{nt}" if nt else "")
 
     @flyc.kernel(name=name, known_block_size=[64 * waves, 1, 1])
     def kernel(
@@ -66,7 +66,6 @@ def compile_norm(waves: int, unroll: int, w_f32: bool, nt: int = 0):
         arg_out: fx.Int64,
         i32_gstride: fx.Int32,
         i32_rows: fx.Int32,
-        i64_gbytes: fx.Int64,
         f32_eps: fx.Float32,
     ):
         tx = fx.thread_idx.x
@@ -74,9 +73,25 @@ def compile_norm(waves: int, unroll: int, w_f32: bool, nt: int = 0):
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         r4 = lane // 16
         c8 = lane % 16
-        o_r = buffer_ops.create_buffer_resource_from_addr(arg_o, num_records_bytes=i32_rows * (D * 2))
-        out_r = buffer_ops.create_buffer_resource_from_addr(arg_out, num_records_bytes=i32_rows * (D * 2))
-        g_r = buffer_ops.create_buffer_resource_from_addr(arg_g, num_records_bytes=i64_gbytes)
+        cta_row0 = fx.Int32(fx.block_idx.x) * rows_per_cta
+        rem_rows = fx.max(fx.Int32(0), fx.min(fx.Int32(rows_per_cta), i32_rows - cta_row0))
+        o_bytes = rem_rows * (D * 2)
+        o_r = buffer_ops.create_buffer_resource_from_addr(arg_o + fx.Int64(cta_row0) * fx.Int64(D * 2), num_records_bytes=o_bytes)
+        out_r = buffer_ops.create_buffer_resource_from_addr(arg_out + fx.Int64(cta_row0) * fx.Int64(D * 2), num_records_bytes=o_bytes)
+        tok_lo = cta_row0 // NH
+        last_row = cta_row0 + fx.max(fx.Int32(0), rem_rows - fx.Int32(1))
+        tok_hi = last_row // NH
+        ntok_cta = (rem_rows > 0).select(tok_hi - tok_lo + fx.Int32(1), fx.Int32(0))
+        g_span = (ntok_cta > 0).select(
+            (fx.Int64(ntok_cta - 1) * fx.Int64(i32_gstride) + fx.Int64(NH * D)) * fx.Int64(2),
+            fx.Int64(0),
+        )
+        g_cap = fx.Int64(0x7FFFFFF0)
+        g_bytes = (g_span < g_cap).select(g_span, g_cap)
+        g_r = buffer_ops.create_buffer_resource_from_addr(
+            arg_g + fx.Int64(tok_lo) * fx.Int64(i32_gstride) * fx.Int64(2),
+            num_records_bytes=g_bytes,
+        )
         w_r = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=D * (4 if w_f32 else 2))
         if const_expr(w_f32):
             wv = []
@@ -85,18 +100,19 @@ def compile_norm(waves: int, unroll: int, w_f32: bool, nt: int = 0):
             wv = [fx.Float32(x) for x in wv]
         else:
             wv = _bf16x8(Vec(buffer_ops.buffer_load(w_r, 4 * c8, vec_width=4, dtype=fx.Int32)))
-        row0 = (fx.block_idx.x * waves + wave) * (unroll * 4) + r4
+        lrow0 = wave * (unroll * 4) + r4
         loads = []
         for u in range_constexpr(unroll):
-            row = row0 + u * 4
-            live = row < i32_rows
+            lrow = lrow0 + u * 4
+            row = cta_row0 + lrow
+            live = lrow < rem_rows
             tok = row // NH
             head = row - tok * NH
-            ov = buffer_ops.buffer_load(o_r, row * (D // 2) + 4 * c8, vec_width=4, dtype=fx.Int32, mask=live, cache_modifier=nt)
-            gv = buffer_ops.buffer_load(g_r, (tok * i32_gstride + head * D + 8 * c8) // 2, vec_width=4, dtype=fx.Int32, mask=live,
+            ov = buffer_ops.buffer_load(o_r, lrow * (D // 2) + 4 * c8, vec_width=4, dtype=fx.Int32, mask=live, cache_modifier=nt)
+            gv = buffer_ops.buffer_load(g_r, ((tok - tok_lo) * i32_gstride + head * D + 8 * c8) // 2, vec_width=4, dtype=fx.Int32, mask=live,
                                         cache_modifier=nt)
-            loads.append((row, live, Vec(ov), Vec(gv)))
-        for row, live, ov, gv in loads:
+            loads.append((lrow, live, Vec(ov), Vec(gv)))
+        for lrow, live, ov, gv in loads:
             x = _bf16x8(ov)
             g = _bf16x8(gv)
             ss = x[0] * x[0]
@@ -108,7 +124,7 @@ def compile_norm(waves: int, unroll: int, w_f32: bool, nt: int = 0):
                 sig = _rcp(fx.Float32(1.0) + _exp2(g[i] * (-LOG2E)))
                 y.append(x[i] * rstd * wv[i] * sig)
             buffer_ops.buffer_store(Vec.from_elements(y, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32), out_r,
-                                    row * (D // 2) + 4 * c8, mask=live)
+                                    lrow * (D // 2) + 4 * c8, mask=live)
 
     @flyc.jit
     def launch(
@@ -118,11 +134,10 @@ def compile_norm(waves: int, unroll: int, w_f32: bool, nt: int = 0):
         arg_out: fx.Int64,
         i32_gstride: fx.Int32,
         i32_rows: fx.Int32,
-        i64_gbytes: fx.Int64,
         f32_eps: fx.Float32,
         stream: fx.Stream,
     ):
-        kernel(arg_o, arg_g, arg_w, arg_out, i32_gstride, i32_rows, i64_gbytes, f32_eps).launch(
+        kernel(arg_o, arg_g, arg_w, arg_out, i32_gstride, i32_rows, f32_eps).launch(
             grid=((i32_rows + (rows_per_cta - 1)) // rows_per_cta, 1, 1), block=(64 * waves, 1, 1), stream=stream)
 
     return launch

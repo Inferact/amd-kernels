@@ -34,7 +34,7 @@ LDS = max(LDS_BYTES, WALK_LDS, OUT_LDS)
 
 @launcher
 def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
-    name = "kda_prefill_mega_h12_d128" + ("_wf32" if w_f32 else "") + ("_ck" if ckpt else "") + ("_ts" if ts else "")
+    name = "kda_prefill_mega_h96_d128" + ("_wf32" if w_f32 else "") + ("_ck" if ckpt else "") + ("_ts" if ts else "")
 
     @fx.struct
     class Shared:
@@ -44,7 +44,6 @@ def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
     def kernel(
         arg_mixed: fx.Int64,
         i32_ldx: fx.Int32,
-        i32_mixed_bytes: fx.Int32,
         arg_rawg: fx.Int64,
         i32_ldg: fx.Int32,
         arg_beta: fx.Int64,
@@ -109,7 +108,7 @@ def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
             nrec = i32_nc * NH
             if idp < nrec:
                 fx.rocdl.s_setprio(0)
-                prologue_body(base, idp // NH, idp % NH, bid, arg_mixed, i32_ldx, i32_mixed_bytes, arg_rawg, i32_ldg, arg_beta, i32_ldb,
+                prologue_body(base, idp // NH, idp % NH, bid, arg_mixed, i32_ldx, arg_rawg, i32_ldg, arg_beta, i32_ldb,
                               arg_alog, arg_dtb, arg_cw, arg_cs, i32_cs_slot, i32_cs_dim, i32_cs_pos, arg_tab, arg_ws, i32_nc, f32_lb,
                               f32_scale, SC1, arg_flags)
                 if const_expr(ts):
@@ -125,7 +124,6 @@ def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
     def launch(
         arg_mixed: fx.Int64,
         i32_ldx: fx.Int32,
-        i32_mixed_bytes: fx.Int32,
         arg_rawg: fx.Int64,
         i32_ldg: fx.Int32,
         arg_beta: fx.Int64,
@@ -165,7 +163,7 @@ def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
         arg_ts: fx.Int64,
         stream: fx.Stream,
     ):
-        kernel(arg_mixed, i32_ldx, i32_mixed_bytes, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs, i32_cs_slot,
+        kernel(arg_mixed, i32_ldx, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs, i32_cs_slot,
                i32_cs_dim, i32_cs_pos, arg_tab, arg_ws, i32_nc, f32_lb, f32_scale, arg_state, i64_slot_bytes, arg_sidx, arg_has, arg_cu,
                arg_choff, arg_sb, i32_npairs, arg_ck, i64_ck_row_bytes, arg_ckoff, arg_ckrow, arg_out, i32_ostride, arg_gate, i32_gstride,
                arg_nw, f32_eps, arg_flags, i32_nwg, arg_ts).launch(

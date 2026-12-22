@@ -95,3 +95,42 @@ def test_no_compile_across_sizes(monkeypatch):
     for seq in ([1], [4096], [300, 5, 2000], [12288], [65] * 7):
         call(seq)
     assert not compiled, compiled
+
+
+@torch.inference_mode()
+def test_prologue_past_2gb():
+    """At T > 21747 with ROW = 49376, mixed and beta_logit span > 2 GiB: per-chunk 64-bit rebasing keeps offsets in range."""
+    require_gfx950()
+    seq = [21_800, 2_205]
+    c = make_case(seq, init=[True, True])
+    assert c["mixed"].shape[0] * c["mixed"].stride(0) * 2 > (1 << 31)
+    cu = c["cu_seqlens"]
+    table, _ = R.chunk_table(cu)
+    ci = torch.tensor([[n, k] for (n, k, _, _) in table], dtype=torch.int32, device="cuda")
+    cs = c["conv_state"].clone()
+    ws = P.prologue(c["mixed"], c["raw_g"], c["beta_logit"], c["A_log"], c["dt_bias"], c["lower_bound"], R.SCALE, c["conv_weight"], cs,
+                    c["state_indices"], c["has_initial_state"], cu, ci)
+    for cid in (0, 340, 341, 342, len(table) - 1):
+        n, k, tok0, rows = table[cid]
+        slot = int(c["state_indices"][n])
+        if k == 0:
+            hist = c["conv_state"][slot:slot + 1]
+            has1 = c["has_initial_state"][n:n + 1]
+        else:
+            hist = c["mixed"][tok0 - 3:tok0].t().unsqueeze(0).contiguous()
+            has1 = torch.ones(1, dtype=torch.bool, device="cuda")
+        cu1 = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+        sidx1 = torch.zeros(1, dtype=torch.int32, device="cuda")
+        conv1, _ = R.conv_reference(c["mixed"][tok0:tok0 + rows], c["conv_weight"], hist, sidx1, has1, cu1)
+        pro1 = R.prologue_reference(conv1[:, :R.LP], conv1[:, R.LP:2 * R.LP], conv1[:, 2 * R.LP:],
+                                    c["raw_g"][tok0:tok0 + rows], c["beta_logit"][tok0:tok0 + rows],
+                                    c["A_log"], c["dt_bias"], c["lower_bound"], R.SCALE, cu1)
+        want1 = R.unpack_workspace(R.pack_workspace(pro1))
+        got1 = R.unpack_record(ws[:, cid:cid + 1])
+        for key, tol in TOL.items():
+            assert not torch.isnan(got1[key]).any(), (cid, key)
+            assert rel(got1[key], want1[key]) <= tol, (cid, key, rel(got1[key], want1[key]))
+    for n in range(len(seq)):
+        t1 = int(cu[n + 1])
+        slot = int(c["state_indices"][n])
+        assert torch.equal(cs[slot], c["mixed"][t1 - 3:t1].t()), f"conv_state of sequence {n}"
