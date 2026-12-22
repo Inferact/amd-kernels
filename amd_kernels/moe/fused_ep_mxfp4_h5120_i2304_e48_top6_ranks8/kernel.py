@@ -45,7 +45,9 @@ returns to inbox row 6 of the own pool, which the combine adds after the routed 
 dispatch, so with at most ``SHARED_EARLY`` blocks the workgroups that do not dispatch run its GEMM1 tiles before the
 arrival wait (non-temporal weight loads) and the queue skips them; the XCD runs are then split over the routed blocks
 only. In the 128-row tier all of its GEMM1 tiles run there (cached weight loads, its blocks share them; its FP8 GEMM1
-body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies. A pool with the
+body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies; its GEMM2
+tiles then go to the 8 XCD queues by column tile (column c to queue c mod 8, all shared blocks of a column back to back,
+between the run's GEMM1 and routed GEMM2 tiles), so every FP8 w2 column tile is read on one XCD. A pool with the
 shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
 rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
 
@@ -1670,16 +1672,26 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             if tx < world:
                     _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
 
+        # with every shared GEMM1 tile early (the 128-row tier), the shared GEMM2 tiles go to every XCD queue by column
+        # tile, between the run's GEMM1 and routed GEMM2 tiles: each FP8 w2 column tile is read on one XCD, where the
+        # shared blocks of that column run back to back, and XCD 0 no longer drains last (-6..-9 us at 612-720 tokens)
+        shx = shared_expert and early_all
+
+        def q_sh(y):
+            """The shared GEMM2 tiles in XCD ``y``'s queue (``shx``): column tiles y, y + 8, .. of every shared block."""
+            return ((c2 - y + XCDS - 1) // XCDS) * npre if const_expr(shx) else fx.Int32(0)
+
         def q_size(y):
-            """Items of XCD ``y``'s queue: the GEMM1 tiles, then the GEMM2 tiles, of its run of consecutive blocks (an
-            expert's blocks stay on one or two XCDs, whose L2 then serves its weights to all of them)."""
-            return (q_lo(y + 1) - q_lo(y)) * (c1 + c2)
+            """Items of XCD ``y``'s queue: the GEMM1 tiles, then (``shx``) its shared GEMM2 tiles, then the routed GEMM2
+            tiles, of its run of consecutive blocks (an expert's blocks stay on one or two XCDs, whose L2 then serves
+            its weights to all of them)."""
+            return (q_lo(y + 1) - q_lo(y)) * (c1 + c2) + q_sh(y)
 
         def q_lo(y):
+            if const_expr(shx):  # routed blocks only: the shared ones are in every queue by column (q_sh)
+                return npre + (y * (nblk - npre)) // XCDS
             if const_expr(shared_expert):
-                # the shared blocks whose GEMM1 ran early (queue-first, in run 0) do not count in the split (with every
-                # shared block early, XCD 0 runs all of their GEMM2 tiles and shares their weights in its L2; splitting
-                # them over the runs measured 0.4-3.9 us slower at 576-768 tokens)
+                # the shared blocks whose GEMM1 ran early (queue-first, in run 0) do not count in the split
                 return (y * (nblk - npre)) // XCDS + (fx.Int32(y) > 0).select(npre, fx.Int32(0))
             return (y * nblk) // XCDS
 
@@ -1753,12 +1765,21 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 qy = item & (XCDS - 1)
                 qi = item >> 3
                 n1y = (q_lo(qy + 1) - q_lo(qy)) * c1
+                nshy = q_sh(qy)
                 is1 = (xm & (qi < n1y)) | (~xm & (item < n1))
                 jj = xm.select(q_lo(qy) * c1 + qi, item)
-                jj = is1.select(jj, xm.select(q_lo(qy) * c2 + qi - n1y, item - n1))
+                jj = is1.select(jj, xm.select(q_lo(qy) * c2 + qi - n1y - nshy, item - n1))
                 per = is1.select(fx.Int32(c1), fx.Int32(c2))
                 mb = jj // per
                 nbt = jj - mb * per
+                if const_expr(shx):  # the shared GEMM2 tiles: column tile qy + 8 c of shared block b
+                    so = qi - n1y
+                    shi = xm & (so >= 0) & (so < nshy)
+                    so = (so > 0).select(so, fx.Int32(0))
+                    npg = (npre > 0).select(npre, fx.Int32(1))
+                    sc = so // npg
+                    mb = shi.select(so - sc * npg, mb)
+                    nbt = shi.select(qy + XCDS * sc, nbt)
                 if const_expr(not late_pop):
                     nxt = pop_x()
                 else:
