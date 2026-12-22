@@ -21,7 +21,10 @@ Sort: workgroup ``SORT_WG`` loads the published routes until all carry the parit
 chunk, expert) by the 5 key-bit ballots of ``sort.py``, scans, and writes every route's row (route order, experts
 padded to ``block_m``), the padding rows, the block experts and the valid row count. Without the sort (``sort=False``,
 for callers that sort the top-8 themselves) the routes are not published and the launch ends with the top-8 and the
-quant. Tile-3 workgroups quantize their rows' K slice from the LDS tile after their partials are stored.
+quant. The quant reads the rows' K slice from the LDS tile after the partials are stored. From
+``SHARED_QUANT_FROM`` row fragments the 4 column tiles of a (K slice, row split), which hold the same tile, share the
+quant before the top-8: one lane per (row, 32-K group), 4 reads through the operand swizzle, the amax in the lane, each
+row's 128-K quad stored by one workgroup. Below it tile-3 workgroups quantize alone.
 """
 import functools
 
@@ -43,7 +46,7 @@ from .sort import _ballot, _below, _popc, _wave_incl_scan
 
 NB = H // 64
 MAX_GRID = 256
-MAX_M = 448
+MAX_M = 512
 SC1 = 0x10  # agent-scope (cross-XCD) stores and loads of the hand-off
 FLAG_WORDS = MAX_GRID  # one epoch word per workgroup
 KEY_BITS = (NE - 1).bit_length()
@@ -52,6 +55,7 @@ SORT_WG = 3  # tile 3, K slice 0, row split 0: present in every grid
 # cold gates (sweep in the benchmark directory)
 CONFIG = {mt: (16, 1) if mt == 1 else (16, 2) if mt == 2 else (8, 8) if mt == 14 else (16, 4)
           for mt in range(1, MAX_M // 16 + 1)}
+SHARED_QUANT_FROM = 14  # row fragments; below this the shared quant does not pay (sweep_decode.py --quant)
 DPP_TREE = (0xB1, 0x4E, 0x141, 0x140, 0x142, 0x143)
 
 
@@ -81,6 +85,14 @@ def _dpp(v, ctrl):
     return fx.Uint32(_rocdl_ods.update_dpp(T.i32, _raw(fx.Int32(0)), _raw(fx.Int32(v)), ctrl, 0xF, 0xF, True))
 
 
+def _amax(words):
+    """Largest bf16 magnitude (bits, as an unsigned 16-bit value) of the packed pairs in ``words``."""
+    m = [fx.Int32(w) & fx.Int32(0x7FFF7FFF) for w in words]
+    while len(m) > 1:
+        m = [_pk_umax16(m[i], m[i + 1]) for i in range(0, len(m), 2)]
+    return _umax(m[0] & 0xFFFF, (m[0] >> 16) & 0xFFFF)
+
+
 def _key(f):
     """Order-preserving unsigned key of an fp32 (0 below every finite value's key)."""
     b = f.bitcast(fx.Int32)
@@ -108,11 +120,14 @@ def _same_mask(k, r, routes):
 
 @functools.cache
 @launcher
-def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | None = None, sort: bool = True):
+def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | None = None, sort: bool = True,
+                         share_quant: bool | None = None):
     """The whole decode routing of ``16 (mt - 1) < M <= 16 mt`` rows (``sort``: with the local experts' sort in
     ``block_m``-row blocks); ``skel`` (floors, outputs meaningless) 1: no sort or quant, 3: no consumers either, 8: no
-    quant, 16: no sort."""
+    quant, 16: no sort; ``share_quant`` (default: from ``SHARED_QUANT_FROM`` row fragments) the column tiles share the
+    quant."""
     KS, MS, MTP, NBK = config(mt, split)
+    share_quant = mt >= SHARED_QUANT_FROM if share_quant is None else share_quant
     SR = slab_rows(mt, split)
     G = grid(mt, split)
     shift = block_m.bit_length() - 1
@@ -155,24 +170,33 @@ def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | No
         lds_base = fx.Int32(fx.ptrtoint(smem.buf.ptr))
 
         flags = buffer_ops.create_buffer_resource_from_addr(arg_flags, num_records_bytes=FLAG_WORDS * 4)
-        tag = fx.Int32(buffer_ops.buffer_load(flags, bid, vec_width=1, dtype=fx.Int32, cache_modifier=SC1 | 1)) + 1
-
         xr = buffer_ops.create_buffer_resource_from_addr(arg_x, num_records_bytes=i32_m * (H * 2))
         wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=E * H * 2)
         aux_x = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
+        # DMA d = wave + 4 i of a block: rows 16 (d // 2) + 8 (d % 2) .. + 7 of the workgroup's fragments (rows past M
+        # repeat the last row); each block issues exactly its XD DMAs
+        src = []
+        for i in range_constexpr(XPW):
+            d = wave + 4 * i
+            row = row0 + (d // 2) * 16 + (d % 2) * 8 + r8
+            row = (row < i32_m).select(row, i32_m - 1)
+            src.append(row * (H * 2) + ((lane % 8) ^ ((r8 // 2) + (d % 2) * 4)) * 16)
+
+        def x_dma(b, i):
+            dd = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_base + (b * MTP) * 2048 + (wave + 4 * i) * 1024))
+            lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(dd)))
+            _rocdl_ods.raw_ptr_buffer_load_async_lds(
+                xr, lp, fx.Int32(16).ir_value(), fx.Int32(src[i]).ir_value(),
+                fx.Int32((kz * NBK + b) * 128).ir_value(), fx.Int32(0).ir_value(), aux=aux_x)
+
         for b in range_constexpr(NBK):
-            blk = kz * NBK + b
             for i in range_constexpr(XPW):
-                d = wave + 4 * i
-                dc = (d < XD).select(d, fx.Int32(XD - 1))  # spare DMAs repeat the last one
-                row = row0 + (dc // 2) * 16 + (dc % 2) * 8 + r8
-                row = (row < i32_m).select(row, i32_m - 1)
-                src = row * (H * 2) + ((lane % 8) ^ ((r8 // 2) + (dc % 2) * 4)) * 16
-                dd = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_base + (b * MTP) * 2048 + dc * 1024))
-                lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(dd)))
-                _rocdl_ods.raw_ptr_buffer_load_async_lds(
-                    xr, lp, fx.Int32(16).ir_value(), fx.Int32(src).ir_value(),
-                    fx.Int32(blk * 128).ir_value(), fx.Int32(0).ir_value(), aux=aux_x)
+                if const_expr(4 * i + 4 <= XD):
+                    x_dma(b, i)
+                elif wave + 4 * i < XD:  # the last round when XD % 4 != 0: a wave-uniform branch
+                    x_dma(b, i)
+        # loaded after the DMAs, so its increment is not scheduled (with a wait) ahead of the gate loads
+        tag = fx.Int32(buffer_ops.buffer_load(flags, bid, vec_width=1, dtype=fx.Int32, cache_modifier=SC1 | 1)) + 1
         ef = 4 * tile + wave
         wv = [[Vec(buffer_ops.buffer_load(wr, (((ef * (H // 32) + (kz * NBK + b) * 2 + kk) * 1024 + lane * 16) // 4),
                                           vec_width=4, dtype=fx.Int32, cache_modifier=2))
@@ -209,8 +233,39 @@ def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | No
                                     cache_modifier=SC1)
         buffer_ops.buffer_store(tag, flags, bid, mask=tx == 0, cache_modifier=SC1)
 
+        if const_expr(share_quant and not skel & 9):
+            # unit v = (fragment v // NQ, 128-K quad v % NQ) of the (K slice, row split) goes to tile v % 4, wave slot
+            # v // 4; lane 16 p + r takes row r of the fragment and 32-K group 4 quad + p (16 rows a read phase)
+            NQ = NBK // 2
+            qcodes = buffer_ops.create_buffer_resource_from_addr(arg_xq, num_records_bytes=i32_m * H)
+            qscales = buffer_ops.create_buffer_resource_from_addr(arg_xs, num_records_bytes=i32_m * (H // 32))
+
+            def quant_unit(s):
+                v = s * 4 + tile
+                fm = v // NQ
+                j = (v % NQ) * 4 + g
+                qrow = row0 + fm * 16 + l16
+                qok = qrow < i32_m
+                at = lds_base + ((j // 2) * MTP + fm) * 2048 + hh * 1024 + r8r * 128
+                xw = [Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(at + (((j % 2) * 4 + q) ^ ((r8r // 2) + hh * 4)) * 16),
+                                    alignment=16)) for q in range_constexpr(4)]
+                e = _e8m0((_amax([w[i] for w in xw for i in range_constexpr(4)]) << 16).bitcast(fx.Float32))
+                scale = (e << 23).bitcast(fx.Float32)
+                cw = [_fp8_bf16(_fp8_bf16(fx.Int32(0), w[2 * h], scale, False), w[2 * h + 1], scale, True)
+                      for w in xw for h in range_constexpr(2)]
+                at = qrow * H + (kz * NBK * 2 + j) * 32
+                for h in range_constexpr(2):
+                    buffer_ops.buffer_store(Vec.from_elements(cw[4 * h:4 * h + 4], fx.Int32), qcodes, at + 16 * h,
+                                            offset_is_bytes=True, mask=qok)
+                buffer_ops.buffer_store(e.to(fx.Int8), qscales, qrow * (H // 32) + kz * NBK * 2 + j,
+                                        offset_is_bytes=True, mask=qok)
+
+            for it in range_constexpr(-(-MTP * NQ // 16)):
+                if (it * 4 + wave) * 4 + tile < MTP * NQ:
+                    quant_unit(it * 4 + wave)
+
         if tile == 3:
-            if const_expr(not skel & 9):
+            if const_expr(not share_quant and not skel & 9):
                 xqr = buffer_ops.create_buffer_resource_from_addr(arg_xq, num_records_bytes=i32_m * H)
                 xsr = buffer_ops.create_buffer_resource_from_addr(arg_xs, num_records_bytes=i32_m * (H // 32))
                 for m in range_constexpr(MTP):
