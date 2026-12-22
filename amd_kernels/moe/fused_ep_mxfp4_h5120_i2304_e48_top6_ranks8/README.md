@@ -15,7 +15,10 @@ calls every layer (idle ranks with 0 rows); a call returns only after every rank
 FP8 shared expert (checkpoint e4m3, e8m0 per 32 x 32 block) in the same launch on MXFP8 rows, weight 1, its slot added
 last (`reference.ep_reference(shared_expert=...)`), in every tier up to `host.SHARED_TOKENS` (1024) tokens and rows
 hint (in the 128-row tier in 64-row blocks whose GEMM1 tiles all run before the arrival wait); a pool with it takes
-MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
+MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts. Option `fp8_return` (experimental): a call where every
+rank runs the 128-row tier returns the routed rows as MXFP8 (e8m0 per 32 columns, 5280 instead of 10240 bytes per
+row; `reference.ep_reference(mxfp8_return=True)`), else bf16; on DeepSeek-V4.1-Flash weights 2.2-2.5 % relative
+RMS error of the layer output, the size of the MXFP8 input's own error: validate the model's accuracy before use.
 
 ## Entry points
 
@@ -23,7 +26,8 @@ MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
   expert, in new tensors: the load holds a transient copy of the local experts).
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
   process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows (`shared_expert=True`: + shared;
-  `runs_shared_expert` says per call whether it runs, else call with `w.routed()`).
+  `runs_shared_expert` says per call whether it runs, else call with `w.routed()`; `fp8_return=True`, also through
+  `moe.prepare_expert_parallel`: MXFP8 returns in the 128-row tier).
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
 
 `host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count: tiles are sized for twice the rank's tokens
@@ -57,9 +61,21 @@ and down GEMMs, SiLU-mul + quant, bf16 add) took 63-65 us at 576-768 tokens and 
 In the 128-row tier the shared GEMM1 tiles fit in the dispatch and arrival window (T 768: every rank's rows arrive at
 56 us with and without them); the GEMM2 tiles add the cost, at the tail of the queue.
 
+`fp8_return` in the 128-row tier (8 x MI355X, epr 49 with an EPLB placement, MXFP8 rows, rows hint = T, graph replay
+of 8 inputs, us per call (max over ranks), the mean of two same-session runs of each arm in ABBA order): without /
+with `fp8_return`.
+
+| T per rank | 576 | 672 | 768 |
+|---|---|---|---|
+| uniform, routed + shared expert | 282.5 / 268.7 | 305.5 / 286.8 | 329.0 / 305.0 |
+| uniform, routed | 268.5 / 249.2 | 292.8 / 268.9 | 315.3 / 288.3 |
+| zipf, routed + shared expert | 398.7 / 376.4 | 449.2 / 419.0 | 479.8 / 445.9 |
+| zipf, routed | 391.7 / 366.8 | 439.6 / 404.5 | 468.7 / 430.4 |
+
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
-T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 48-63 % of HBM).
+T 384 the return grows (T 576-768: a launch without the return stores is 35-52 us faster, without the xGMI hop
+22-38 us; most of the return overlaps the GEMM2 weight stream).
 Overlapping dispatch / return with the weight stream (expert-group dispatch, GEMM2 mixed into GEMM1) did not pay off.
 
 ## Tests
