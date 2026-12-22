@@ -38,6 +38,7 @@ moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8/test_warm_up.py	8
 moe/latent_moe_common/test_latent_tail_ranks8.py	8
 moe/latent_moe_common/test_layer_tail_ranks8.py	8
 moe/layer_tail_k2_h7168_ranks8/test_layer_tail.py	8
+moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_tp_fused.py	8
 norm/allreduce_attnres_rmsnorm_h7168_ranks8	8
 norm/attnres_rmsnorm_common/test_entry_ranks8.py	8
 
