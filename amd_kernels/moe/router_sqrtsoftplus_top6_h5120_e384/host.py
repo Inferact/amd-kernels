@@ -11,6 +11,7 @@ from amd_kernels.warm_up import entry
 from . import kernel as _kernel
 
 H, E, TOPK = _kernel.H, _kernel.E, _kernel.TOPK
+EPLB = True  # router_topk takes ``eplb=`` (read by ``RouterTopk.eplb``)
 
 
 @functools.cache
@@ -87,7 +88,8 @@ def _tile(m: int, shuffled: bool = False) -> tuple[int, int, int, int, int, int,
 
 def _check_eplb(eplb, device):
     """``eplb`` = (logical_to_physical int64 [384, S], replica_count int64 [384], expert_load int32 [P], record bool
-    scalar, num_unpadded_tokens int32 scalar or None); returns the topk kernel's variant."""
+    scalar, num_unpadded_tokens int32 scalar or None); returns the topk kernel's variant. The caller keeps
+    ``replica_count[id] <= S`` (as vLLM does): the kernel only knows the row stride."""
     mapping, replicas, load, record, unpadded = eplb
     assert (mapping.dtype == torch.int64 and mapping.ndim == 2 and mapping.shape[0] == E and mapping.shape[1] >= 1
             and mapping.stride(1) == 1)
@@ -146,7 +148,7 @@ def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None,
 
 
 def _mode(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None, weight_shuffled=False, eplb=None, **kw):
-    return (is_padding is not None, weight_shuffled, 0 if eplb is None else _check_eplb(eplb, x.device))
+    return (is_padding is not None, weight_shuffled, 0 if eplb is None else 1 if eplb[4] is None else 2)
 
 
 def _sizes(mode):

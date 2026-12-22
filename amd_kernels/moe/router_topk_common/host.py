@@ -53,7 +53,7 @@ class RouterTopk(Prepared):
     """The router bound to its shuffled gate and bias: ``h(x, routed_scaling_factor=1.5, **kwargs)``."""
 
     op = "router_topk"
-    eplb = True  # takes ``eplb=`` (the shape packages' ``router_topk``): physical slot ids and the load count
+    eplb = False  # takes ``eplb=`` (physical slot ids and the load count): set from the shape package's ``EPLB``
 
     def __init__(self, weight, bias, top_k: int):
         self.weight, self.bias, self.top_k = weight, bias, top_k
@@ -74,4 +74,6 @@ def prepare_router_topk(weight, bias, top_k: int) -> RouterTopk | str:
     if reason is not None:
         return reason
     warmup_router_topk(*key, weight.device)
-    return RouterTopk(router_shuffle_gate(weight, top_k), bias, top_k)
+    h = RouterTopk(router_shuffle_gate(weight, top_k), bias, top_k)
+    h.eplb = getattr(_ROUTES.package(key), "EPLB", False)
+    return h

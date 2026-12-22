@@ -52,6 +52,8 @@ def eplb_place_reference(ids, mapping, replicas, load_size, record, unpadded=Non
     - row ``t`` takes ``mapping[id, hash(t) % replicas[id]]``, ``hash(t) = (t * 2654435769) mod 2^32`` (Knuth's
       multiplicative hash of the row index);
     - padding (-1), out-of-range ids and ids with ``replicas[id] <= 0`` map to -1;
+    - the caller keeps ``replicas[id] <= mapping.shape[1]`` (as vLLM does): the kernel only knows the row stride, so a
+      larger count reads the next row's slot;
     - a pick is counted only while ``record`` is set, for ``0 <= phys < load_size``, on rows below ``unpadded`` (every
       row when None).
     """
