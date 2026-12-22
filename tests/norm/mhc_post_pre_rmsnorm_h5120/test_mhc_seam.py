@@ -103,6 +103,41 @@ def test_aux_mean(m):
     assert same(out[:5], run(d))
 
 
+def _repeats(m, post=False, n=3, **kw):
+    """The seam with a carried pre gate, MXFP8 on (without the post-mix: the Engram layers' attention seam): bitwise
+    equal over n repeats of the same inputs."""
+    d = make(m, post=post, pre=True)
+    out = run(d, quant=True, **kw)
+    torch.cuda.synchronize()
+    return all(same(run(d, quant=True, **kw), out) for _ in range(n))
+
+
+@pytest.mark.parametrize("m", (16, 256, 288, 384, 512, 576, 720))
+def test_nopost_pre_repeat_where_served(m):
+    """Wherever mhc_common serves the seam (mhc_post_pre_rmsnorm_blocker), the no-post call with a carried pre gate
+    repeats bitwise."""
+    from amd_kernels.norm import mhc_post_pre_rmsnorm_blocker
+
+    if mhc_post_pre_rmsnorm_blocker(torch.empty(m, 4, H, dtype=torch.bfloat16, device="meta")) is not None:
+        pytest.skip(f"mhc_common does not serve the seam at {m} rows")
+    assert _repeats(m)
+
+
+@pytest.mark.parametrize("m", (512, 720, 1024))
+def test_post_aux_repeat(m):
+    """mhc_common serves the aux_mean variant at any row count; with the post-mix it repeats bitwise there."""
+    assert _repeats(m, post=True, aux_mean=True)
+
+
+@pytest.mark.xfail(strict=True, reason="known defect: without the post-mix, the seam with a carried pre gate does not "
+                                       "repeat in the tiers with 4-5 chunks per wave (from 385 rows); mhc_common "
+                                       "serves that call at 1-288 rows, but with aux_mean at any row count")
+@pytest.mark.parametrize("aux", (False, True))
+@pytest.mark.parametrize("m", (512, 576, 720))
+def test_nopost_pre_repeat_kernel_large_m(m, aux):
+    assert _repeats(m, aux_mean=aux)
+
+
 def test_zero_rows_and_partial_block():
     d = make(20)
     d["residual"][3].zero_()
