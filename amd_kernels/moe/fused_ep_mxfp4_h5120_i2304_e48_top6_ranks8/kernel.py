@@ -79,10 +79,15 @@ CNT_STRIDE = 256  # bytes between two expert counters: one remote atomic stream 
 CTL_CNT = 0  # control words (uncached memory the peers write): per call parity 64 expert counters,
 CTL_ARRIVE = 2 * 64 * CNT_STRIDE  # the dispatch arrival flag of every source rank (64 B apart),
 CTL_FIN = CTL_ARRIVE + 16 * 64  # and its finish counter
-CTL_BYTES = 65536
+CTL_PLAN_RDY = CTL_FIN + 16 * 64  # control-plane (CTL_CNT) ready flag per source rank (bm == 64 overlap)
+CTL_EXP_RDY = CTL_PLAN_RDY + 16 * 64  # per-expert landed row counters (double-buffered by call parity, CNT_STRIDE apart)
+EXP_RDY_STRIDE = CNT_STRIDE
+CTL_BYTES = 131072
 ARRIVE_GROUPS = 16  # workgroups of the dispatch count themselves in this many groups, the last of each in a final counter
 LOC_EP, LOC_RETIRE, LOC_DONE = 0, 32, 48  # word indices of the local state
 LOC_QH = 2560  # the first-wave work-queue heads of the 8 XCDs (per-XCD queues: the queue heads), 16 words apart
+LOC_PLAN_ARR_G = 2816  # 16 * 16: two-level local ticket for CTL_PLAN_RDY
+LOC_PLAN_ARR = 3104
 LOC_QG = 96  # the work-queue head of the items after the first wave
 XCDS = 8
 LOC_RETIRE_G = 1024  # the retire counters of RETIRE_GROUPS workgroup groups, 16 words apart
@@ -1058,7 +1063,7 @@ ACKED = 1280  # byte offset in the plan region of LDS: per (token, route) the di
 
 
 @functools.cache
-def _dispatch_phase(*, world, epr, nd, nt, quant_in):
+def _dispatch_phase(*, world, epr, nd, nt, quant_in, overlap=False):
     """The dispatch of workgroup ``bid`` (tokens ``bid * tc`` .. of ``tc = ceil(m / nd)``). The last wave claims a
     record slot on the owner of every route of the workgroup's tokens through a remote counter and writes the record
     there (its atomics do not hold up the others); the other waves send each token's fp8 row and e8m0 scales to
@@ -1113,21 +1118,71 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
         per_row = 2 if quant_in else 1
         cur0 = load_row(tok0, (ntok > 0) & (tx < pw))
         late = m >= LATE_CLAIM
+        # Reuse the idle GEMM LDS scratch right below `plan` as a direct-indexed O(1) coalescing table
+        # (epr * world <= 512 i32 words = 2048 B); zero it while sending waves load token 0.
+        coal_tab = base - 2048
+        if const_expr(overlap):
+            if tx >= pw:
+                n_exp = epr * world
+                for ci in range_constexpr((n_exp + 63) // 64):
+                    slot_e = ci * 64 + r
+                    if slot_e < n_exp:
+                        llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(coal_tab, slot_e * 4), alignment=4)
         if tx < 64:
             llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(base, ACKED + tx * 4), alignment=4)
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         fx.gpu.barrier()
 
-        def claim_one():
+        pos_val = fx.Int32(0)
+        if tx >= pw:
+            if const_expr(overlap):
+                # Control-plane split with O(1) direct-indexed LDS coalescing: each active route
+                # increments coal_tab[eid] once; only the first lane (loc_rk == 0) per (WG, expert)
+                # issues one cross-xGMI CTL_CNT atomic_add(wg_cnt) and writes the base slot back.
+                in_b = ok & (eid >= 0) & (eid < epr * world)
+                loc_rk = fx.Int32(0)
+                if in_b:
+                    loc_rk = fx.Int32(llvm.AtomicRMWOp(
+                        llvm.AtomicBinOp.add, _lds_ptr(coal_tab, eid * 4),
+                        fx.Int32(1).ir_value(), llvm.AtomicOrdering.monotonic,
+                        syncscope="workgroup", alignment=4).result)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                if in_b & (loc_rk == 0):
+                    wg_cnt = fx.Int32(llvm.load(T.i32, _lds_ptr(coal_tab, eid * 4), alignment=4))
+                    dp = eid // epr
+                    lp = eid - dp * epr
+                    bp = _atomic_sys_add(_sel(ctls, dp) + (CTL_CNT + (par * 64 + lp) * CNT_STRIDE), wg_cnt)
+                    llvm.StoreOp(_raw(bp), _lds_ptr(coal_tab, eid * 4), alignment=4)
+                fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+                if in_b:
+                    bp_all = fx.Int32(llvm.load(T.i32, _lds_ptr(coal_tab, eid * 4), alignment=4))
+                    pos_val = bp_all + loc_rk
+                if tx == pw:
+                    g = bid & 15
+                    gl = loc + (LOC_PLAN_ARR_G + 16 * g) * 4
+                    if _atomic_agent(llvm.AtomicBinOp.add, gl, 1) == nd // 16 - 1:
+                        _atomic_agent(llvm.AtomicBinOp.xchg, gl, 0)
+                        if _atomic_agent(llvm.AtomicBinOp.add, loc + LOC_PLAN_ARR * 4, 1) == 15:
+                            _atomic_agent(llvm.AtomicBinOp.xchg, loc + LOC_PLAN_ARR * 4, 0)
+                            for r_p in range_constexpr(world):
+                                _store32_sys(ctls[r_p] + (CTL_PLAN_RDY + me * 64), ep + 1)
+
+        def claim_one(pos_in):
             dest = eid // epr
             le = eid - dest * epr
-            pos = _atomic_sys_add(_sel(ctls, dest) + (CTL_CNT + (par * 64 + le) * CNT_STRIDE), 1)
+            if const_expr(overlap):
+                pos = pos_in
+            else:
+                pos = _atomic_sys_add(_sel(ctls, dest) + (CTL_CNT + (par * 64 + le) * CNT_STRIDE), 1)
             rec = (fx.Int64(fx.Uint32(wbits)) << 32) | fx.Int64((me * TM + tok0 + tt) | (k << 24))
             _store64_sys(_sel(pools, dest) + layout["meta"] + (fx.Int64(le) * (world * TM) + fx.Int64(pos)) * 8, rec)
+            if late:
+                fx.rocdl.s_waitcnt(vmcnt=0)
+                _atomic_sys_add(_sel(ctls, dest) + (CTL_EXP_RDY + (par * 64 + le) * EXP_RDY_STRIDE), 1)
 
         if tx >= pw:
             if ok & (eid >= 0) & (eid < epr * world) & ~late:
-                claim_one()
+                claim_one(pos_val)
         if tx < pw:
             cur = cur0
             for i in range_constexpr(max_tok):
@@ -1225,7 +1280,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                     na = fx.Int32(llvm.load(T.i32, _lds_ptr(base, ACKED + slot_a * 4), alignment=4, volatile_=True))
                     rdy = pend & (na == pw // 64)
                     if rdy:
-                        claim_one()
+                        claim_one(pos_val)
                     pend = pend & ~rdy
                     if fx.rocdl.ballot(T.i64, pend) != 0:
                         fx.rocdl.s_sleep(1)
@@ -1236,6 +1291,14 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                                 llvm.inline_asm(None, [], "s_trap 2", "", has_side_effects=True)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
+        if ~late:
+            if tx >= pw:
+                if ok & (eid >= 0) & (eid < epr * world):
+                    dest_e = eid // epr
+                    le_e = eid - dest_e * epr
+                    _atomic_sys_add(_sel(ctls, dest_e) + (CTL_EXP_RDY + (par * 64 + le_e) * EXP_RDY_STRIDE), 1)
+            fx.rocdl.s_waitcnt(vmcnt=0)
+            fx.gpu.barrier()
         if tx == 0:
             last = fx.Int32(0)
             old = _atomic_agent(llvm.AtomicBinOp.add, loc + (LOC_ARR_G + 16 * (bid % ARRIVE_GROUPS)) * 4, 1)
@@ -1248,6 +1311,8 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
         if fx.Int32(llvm.load(T.i32, _lds_ptr(base, 520), alignment=4)) == 1:
             if tx < world:
                 _store32_sys(_sel(ctls, tx) + (CTL_ARRIVE + 64 * me), ep + 1)
+                if const_expr(not overlap):
+                    _store32_sys(_sel(ctls, tx) + (CTL_PLAN_RDY + 64 * me), ep + 1)
             if tx < ARRIVE_GROUPS:
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + (LOC_ARR_G + 16 * tx) * 4, 0)
             if tx == 0:
@@ -1259,7 +1324,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False):
+                  shared_expert=False, pf_steps=PF_STEPS):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
     expert, module docstring)."""
@@ -1288,18 +1353,21 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
                                  nwv=nwv, shared=True, fp8=True, nslot=nslot)
         assert tn1s == tn1 and lds1s <= lds1 and lds2s <= lds2
-    dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in)
+    overlap = (bm == 64) and (nwv == 8)
+    dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, overlap=overlap)
     red = _reduce_tile(world=world, epr=epr, nslot=nslot, shared=shared_expert)
     redw = _reduce_wide(world=world, epr=epr, nt=nt, nw=nw, nslot=nslot, shared=shared_expert)
     layout = pool_layout(world, epr, nslot)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     lds = max(lds1, lds2)
+    assert (not overlap) or (lds >= 2048 and epr * world <= 512)
     xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
-    pf_on = nwv == 8  # weight prefetch during the arrival wait
+    pf_on = (nwv == 8) and (not overlap) and (pf_steps > 0)  # overlap mode prefetches exact (expert, col-tile) on demand
     late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
-            + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else ""))
+            + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
+            + (f"_pfs{pf_steps}" if pf_steps != PF_STEPS else ""))
 
     @fx.struct
     class Shared:
@@ -1375,11 +1443,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(plan, ARRV), alignment=4)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
+        arr_base = CTL_PLAN_RDY if overlap else CTL_ARRIVE
         if wave == 0:
-            got = (lane < world).select(_load_sys(ctl + CTL_ARRIVE + lane * 64), ep + 1)
+            got = (lane < world).select(_load_sys(ctl + arr_base + lane * 64), ep + 1)
             while fx.rocdl.ballot(T.i64, (got - (ep + 1)) < 0) != 0:  # wrap-safe: the epoch counts every call
                 fx.rocdl.s_sleep(1)
-                got = (lane < world).select(_load_sys(ctl + CTL_ARRIVE + lane * 64), ep + 1)
+                got = (lane < world).select(_load_sys(ctl + arr_base + lane * 64), ep + 1)
             if const_expr(pf_on):
                 if tx == 0:
                     llvm.StoreOp(_raw(fx.Int32(1)), _lds_ptr(plan, ARRV), alignment=4)
@@ -1408,7 +1477,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 pacc = fx.Int32(0)
                 pk = fx.Int32(0)
                 arrv = pe_ok.select(fx.Int32(0), fx.Int32(1))
-                while (pk < PF_STEPS) & (arrv == 0):
+                while (pk < pf_steps) & (arrv == 0):
                     vs = [fx.Int32(buffer_ops.buffer_load(wpf, poff[j] + (pk + s) * 256, vec_width=1, dtype=fx.Int32,
                                                           mask=(pline[j] < lines) & (pk + s < KT1),
                                                           cache_modifier=0))
@@ -1533,6 +1602,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             return r
 
         item = plan_word(128)
+        arrived = fx.Int32(0)
         tg1 = fx.Int64(0)
         tg2 = fx.Int64(0)
         limit = fx.Int32(0x7FFFFFFF) if xs else total
@@ -1587,6 +1657,62 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             live = _uniform((nrow + 15) // 16)
             if const_expr(TRACE):
                 t_a = _rt()
+            if const_expr(overlap):
+                def _wait_exp_rdy(le_idx, cur_arr, do_pf=True):
+                    new_arr = cur_arr
+                    if cur_arr == 0:
+                        r_addr = ctl + fx.Int64(CTL_EXP_RDY + (par * 64 + le_idx) * EXP_RDY_STRIDE)
+                        if wave == 0:
+                            # One parallel wave-0 issue checks CTL_ARRIVE[0..world-1] and CTL_EXP_RDY[le_idx].
+                            # Once all ranks have arrived, latch arrived=1 so subsequent g1/g2 tiles pay 0 loads/barriers.
+                            v = ep + 1
+                            if lane <= world:
+                                a_addr = (lane < world).select(ctl + fx.Int64(CTL_ARRIVE + lane * 64), r_addr)
+                                v = _load_sys(a_addr)
+                            all_done = fx.rocdl.ballot(T.i64, (lane < world) & ((v - (ep + 1)) < 0)) == 0
+                            exp_rdy = fx.Int32(fx.rocdl.readlane(T.i32, _raw(v), _raw(fx.Int32(world)))) >= cnt
+                            st = all_done.select(fx.Int32(2), exp_rdy.select(fx.Int32(1), fx.Int32(0)))
+                            if tx == 0:
+                                llvm.StoreOp(_raw(st), _lds_ptr(plan, ARRV), alignment=4)
+                        fx.rocdl.s_waitcnt(lgkmcnt=0)
+                        fx.gpu.barrier()
+                        st_u = plan_word(ARRV // 4)
+                        if st_u == 2:
+                            new_arr = fx.Int32(1)
+                        elif st_u == 0:
+                            if wave == 0:
+                                if tx == 0:
+                                    got_r2 = _load_sys(r_addr)
+                                    while got_r2 < cnt:
+                                        fx.rocdl.s_sleep(2)
+                                        got_r2 = _load_sys(r_addr)
+                                    llvm.StoreOp(_raw(fx.Int32(1)), _lds_ptr(plan, ARRV), alignment=4)
+                            elif const_expr(do_pf and pf_steps > 0):
+                                wpf2 = buffer_ops.create_buffer_resource(
+                                    W13, max_size=False, num_records_bytes=2 * I * H // 2,
+                                    base_byte_offset=fx.Int64(le_idx) * (2 * I * H // 2))
+                                lines2 = tn1 * H // (KT1 * 64)
+                                npass2 = -(-lines2 // (64 * (nwv - 1)))
+                                pline2 = [(wave - 1) * 64 + lane + j * 64 * (nwv - 1) for j in range_constexpr(npass2)]
+                                poff2 = [(nbt * (tn1 * H) + (pline2[j] // 16) * (KT1 * 1024) + (pline2[j] % 16) * 64) // 4
+                                         for j in range_constexpr(npass2)]
+                                pacc2 = fx.Int32(0)
+                                pk2 = fx.Int32(0)
+                                arrv2 = fx.Int32(0)
+                                while (pk2 < pf_steps) & (arrv2 == 0):
+                                    vs2 = [fx.Int32(buffer_ops.buffer_load(
+                                        wpf2, poff2[j] + (pk2 + s) * 256, vec_width=1, dtype=fx.Int32,
+                                        mask=(pline2[j] < lines2) & (pk2 + s < KT1), cache_modifier=0))
+                                        for s in range_constexpr(PF_WIN) for j in range_constexpr(npass2)]
+                                    for v2 in vs2:
+                                        pacc2 = pacc2 ^ v2
+                                    pk2 = pk2 + PF_WIN
+                                    arrv2 = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(llvm.load(
+                                        T.i32, _lds_ptr(plan, ARRV), alignment=4, volatile_=True)))))
+                                llvm.StoreOp(_raw(pacc2), _lds_ptr(base, tx * 4), alignment=4)
+                            fx.rocdl.s_waitcnt(lgkmcnt=0)
+                            fx.gpu.barrier()
+                    return new_arr
             if const_expr(shared_expert):
                 sh = e == 0
                 e = sh.select(fx.Int32(epr), e - 1)
@@ -1597,18 +1723,26 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                                 g1s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, _tensor_addr(X), _tensor_addr(XS),
                                     meta, W13, WS13, Q, S, rows, ready)
                     else:
+                        if const_expr(overlap):
+                            arrived = _wait_exp_rdy(e, arrived, True)
                         g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
                     if sh:
                         g2s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
                             done, nblk, ctls, me)
                     else:
+                        if const_expr(overlap):
+                            arrived = _wait_exp_rdy(e, arrived, False)
                         g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
                            done, nblk, ctls, me)
             else:
                 if is1:
+                    if const_expr(overlap):
+                        arrived = _wait_exp_rdy(e, arrived, True)
                     g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
+                    if const_expr(overlap):
+                        arrived = _wait_exp_rdy(e, arrived, False)
                     g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready, done,
                        nblk, ctls, me)
             fx.gpu.barrier()
@@ -1658,6 +1792,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         if plan_word(129) == 1:
             if tx < epr:
                 _store32_sys(ctl + CTL_CNT + (par * 64 + tx) * CNT_STRIDE, 0)
+                _store32_sys(ctl + CTL_EXP_RDY + (par * 64 + tx) * EXP_RDY_STRIDE, 0)
             if tx < RETIRE_GROUPS:
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + (LOC_RETIRE_G + 16 * tx) * 4, 0)
             if tx < XCDS:
