@@ -72,7 +72,7 @@ def experts_on_routing(r, w, ns, n):
     return out
 
 
-@pytest.mark.parametrize("n", (7, 72, 144, 288, 448, 449, 1024, 2048))
+@pytest.mark.parametrize("n", (7, 72, 144, 288, 448, 449, 512, 513, 1024, 2048))
 def test_experts_take_the_routing(setup, n):
     ws, bias, w, ns = setup
     x = make_x(n, 11)

@@ -11,7 +11,7 @@ Contract: `reference.py` (ids equal outside choices within 1e-5, weights to 1e-6
 the experts' launches on these outputs give the bits of their own path). Deterministic, no atomics into outputs,
 CUDA-graph safe, one call at a time per device (the workspaces).
 
-n <= 448: one launch (`decode.py`: split-K GEMM over 64-256 workgroups, a parity-tagged partial hand-off, one wave per
+n <= 512: one launch (`decode.py`: split-K GEMM over 64-256 workgroups, a parity-tagged partial hand-off, one wave per
 token for the top-8, one workgroup for the sort, the quant from the GEMM's LDS tiles, shared by the 4 column-tile
 workgroups of a (K slice, row split) from 209 rows). Above: the routing launch
 (`prefill.py`: 64 rows per workgroup, all 256 experts, quant and top-8 fused, per-tile expert counts) and the sort
