@@ -160,6 +160,57 @@ def _kv_insert_row(r, lane, arg_kv, arg_pos, arg_cs, arg_slot, arg_cache, arg_ks
     _buffer_ops.buffer_store(codes, cr, lane * 2, mask=(slot >= 0) & (r < i32_nsl))
 
 
+class KvRowEarly:
+    """``_kv_insert_row`` for the one row ``r`` of a wave of a ``one_round`` launch (KV rows <= 4 x workgroups): the
+    row, position and slot loads go out in step K - 2, the cos / sin loads in step K - 1 (vector loads only: a scalar
+    load's lgkmcnt would hold up those steps' LDS waits), the arithmetic and the cache store after the q stores; the
+    bytes of ``_kv_insert_row``."""
+
+    N_FIRST = 3  # loads of ``first_thunks``
+
+    def __init__(self, r, lane, ks, arg_kv, arg_pos, arg_cs, arg_slot, arg_cache, i32_cs_rows, i32_n, i32_nsl,
+                 i64_page_b, block_size):  # fmt: skip
+        self.r, self.lane, self.ks = r, lane, ks
+        self.live = r < i32_n
+        self.nsl = i32_nsl
+        self.cache, self.page_b, self.bs = arg_cache, i64_page_b, block_size
+        self.xr = _buffer_ops.create_buffer_resource_from_addr(arg_kv + fx.Int64(r) * (D * 2), num_records_bytes=D * 2)
+        self.pos_r = _buffer_ops.create_buffer_resource_from_addr(arg_pos, num_records_bytes=fx.Int64(i32_n) * 8)
+        self.cs_r = _buffer_ops.create_buffer_resource_from_addr(
+            arg_cs, num_records_bytes=fx.Int64(i32_cs_rows) * (ROT * 4)
+        )
+        self.sl_r = _buffer_ops.create_buffer_resource_from_addr(arg_slot, num_records_bytes=fx.Int64(i32_n) * 8)
+        self.v = {}
+
+    def first_thunks(self):
+        def f():
+            ld = _buffer_ops.buffer_load
+            self.v["x"] = Vec(ld(self.xr, self.lane * 4, vec_width=4, dtype=fx.Int32, mask=self.live))
+            self.v["pos"] = fx.Int32(ld(self.pos_r, self.r * 2, vec_width=1, dtype=fx.Int32, mask=self.live))
+            self.v["slot"] = fx.Int32(ld(self.sl_r, self.r * 2, vec_width=1, dtype=fx.Int32, mask=self.live))
+
+        return [f]
+
+    def cs_thunks(self):
+        def f():
+            ld = _buffer_ops.buffer_load
+            jl = self.lane % 8
+            pos = self.v["pos"]
+            self.v["cv"] = Vec(ld(self.cs_r, pos * ROT + jl * 4, vec_width=4, dtype=T.f32, mask=self.live))
+            self.v["sv"] = Vec(ld(self.cs_r, pos * ROT + 32 + jl * 4, vec_width=4, dtype=T.f32, mask=self.live))
+
+        return [f]
+
+    def finish(self):
+        v = self.v
+        y = _clamp_scaled(_rope8(_unpack8(v["x"]), v["cv"], v["sv"], self.lane >= 56), fx.Float32(1.0) / self.ks)
+        codes = Vec.from_elements(_codes(y), fx.Int32)
+        slot = v["slot"]
+        rec = fx.Int64(self.cache) + fx.Int64(slot // self.bs) * self.page_b + fx.Int64(slot % self.bs) * D
+        cr = _buffer_ops.create_buffer_resource_from_addr(rec, num_records_bytes=D)
+        _buffer_ops.buffer_store(codes, cr, self.lane * 2, mask=(slot >= 0) & (self.r < self.nsl) & self.live)
+
+
 class StoreQRopeLds(StoreCLds):
     """``StoreCLds``'s LDS transpose (bf16 in, whole-row pieces out); the read side converts a lane's 8 bf16 columns
     to e4m3 codes (8 bytes into ``Q`` [rows, 32768]) or, in a RoPE quadrant, stores them as they are into ``R``
@@ -212,12 +263,85 @@ class StoreQRopeLds(StoreCLds):
         for t in self.thunks(c_frag, base_row, base_col, rope):
             t()
 
+    # ---- a workgroup's last tile (``one_round``): the RoPE applied on the read side, from cos / sin in VGPRs ----
 
-def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = False, grid_max: int = 256):
+    @staticmethod
+    def rope_of(base_col):
+        """The quadrant at ``base_col`` (this wave's columns) holds a head's RoPE columns."""
+        return (base_col & fx.Int32(D - 1)) >= fx.Int32(D - ROT)
+
+    def _rows(self, base_row):
+        """This lane's row of each read of a quadrant at ``base_row``, in (ti, h) order."""
+        return [base_row + fx.Int32(ti * 16 + h * self.rows_per_read) + self.lane_row
+                for ti in range(self.n_a) for h in range(self.slabs)]  # fmt: skip
+
+    def pos_thunks(self, pos_rsrc, base_row, base_col, holder):
+        """Thunks loading the position (low dword) of this lane's rows of the quadrant into ``holder``; masked off
+        (no traffic, still issued: the vmcnt counts stay static) outside the RoPE columns."""
+        rope = self.rope_of(base_col)
+        rows = self._rows(base_row)
+
+        def f(i, r):
+            holder[i] = fx.Int32(_buffer_ops.buffer_load(pos_rsrc, r * 2, vec_width=1, dtype=fx.Int32, mask=rope))
+
+        return [lambda i=i, r=r: f(i, r) for i, r in enumerate(rows)]
+
+    def cs_thunks(self, cs_rsrc, pos, base_col, holder):
+        """Thunks loading the 4 cos + 4 sin of this lane's 4 column pairs for each position of ``pos``."""
+        rope = self.rope_of(base_col)
+        pair = (((base_col & fx.Int32(D - 1)) - fx.Int32(D - ROT)) >> 1) + (self.lane_col >> 1)
+
+        def f(i):
+            p = pos[i]
+            cv = Vec(_buffer_ops.buffer_load(cs_rsrc, p * ROT + pair, vec_width=4, dtype=T.f32, mask=rope))
+            sv = Vec(_buffer_ops.buffer_load(cs_rsrc, p * ROT + 32 + pair, vec_width=4, dtype=T.f32, mask=rope))
+            holder[i] = (cv, sv)
+
+        return [lambda i=i: f(i) for i in range(len(pos))]
+
+    def _read_store_rope(self, base_row, base_col, ti, h, buf, cs, rope):
+        ptr = _llvm.inttoptr(
+            _lds_ptr_t(), fx.as_ir_value(self.r_off[h] + fx.Int32(buf * self.buf_bytes))
+        )
+        vec4 = _ir.VectorType.get([4], fx.Int32.ir_type)
+        data = Vec(_llvm.LoadOp(vec4, ptr, alignment=16).result)
+        row = base_row + fx.Int32(ti * 16 + h * self.rows_per_read) + self.lane_row
+        col = base_col + self.lane_col
+        cv, sv = cs[ti * self.slabs + h]
+        # the tail's arithmetic (``_rope_tile``) on the same bf16 values; outside the RoPE columns the values as
+        # they are (``_read_store``)
+        y = _clamp_scaled(_rope8(_unpack8(data), cv, sv, rope), self.qsi)
+        _buffer_ops.buffer_store(Vec.from_elements(_codes(y), fx.Int32), self.q_rsrc, row * N + col,
+                                 offset_is_bytes=True, cache_modifier=self.cpol)  # fmt: skip
+
+    def store_rope(self, c_frag, base_row, base_col, cs):
+        """``store`` of a quadrant that may hold RoPE columns, all codes into ``Q`` (no side buffer); ``cs`` from
+        ``cs_thunks``."""
+        rope = self.rope_of(base_col)
+        order = [("w", 0)]
+        for b in range(1, self.n_a):
+            order += [("w", b), ("r", b - 1)]
+        order.append(("r", self.n_a - 1))
+        for kind, ti in order:
+            if kind == "w":
+                for tj in range(self.n_b):
+                    self._write(c_frag, ti, tj, ti % 2)
+            else:
+                for h in range(self.slabs):
+                    self._read_store_rope(base_row, base_col, ti, h, ti % 2, cs, rope)
+
+
+def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = False, grid_max: int = 256,
+                        one_round: bool = False, kv_early: bool = False):  # fmt: skip
     """The GEMM + epilogue over the work items ``(tile_off, n_work)`` of the 256x256 parent grid (as
     ``mxfp8_gemm_4wave.compile_mxfp8_gemm_4w``; ``tiles`` = (n_a, n_b) per wave quadrant); ``top``: only the
     sub-tiles of a parent's first 128 rows are work items (a row range of at most 128 rows); ``block_size``: cache
-    rows per page. The code stores are non-temporal (-2.6 us at 666 rows against cached stores)."""
+    rows per page. The code stores are non-temporal (-2.6 us at 666 rows against cached stores). ``one_round``: a
+    launch of at most ``grid_max`` work items (one tile per workgroup): the last two K-steps load no next tile, and
+    the RoPE quadrants leave after the K loop with the RoPE applied on the read side of the LDS transpose, from
+    positions / cos / sin loaded during those two steps: no side buffer, no RoPE tail (``R`` is not used);
+    ``kv_early`` (with ``one_round``; at most 4 KV rows per workgroup): the KV row's loads go out in those steps too
+    (``KvRowEarly``)."""
     use_xcd_remap = True
     N_TILES_A, N_TILES_B = tiles
     assert N_TILES_A in (2, 4) and N_TILES_B in (2, 4)
@@ -246,7 +370,12 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
     BS = block_size
     name = (f"mxfp8_q_rope_fp8_kv_insert_h{H}_d{D}_rot{ROT}_k{K}_p{BS}" + ("_top" if top else "")
             + ("" if grid_max == 256 else f"_g{grid_max}")
-            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else ""))  # fmt: skip
+            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else "")
+            + ("_r1" if one_round else "") + ("kv" if kv_early else ""))  # fmt: skip
+    ONE_ROUND = one_round
+    KV_EARLY = kv_early
+    assert one_round or not kv_early
+    assert not one_round or UNROLL == 2, UNROLL
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
 
@@ -430,6 +559,9 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
             read_block,
             zero_acc=False,
             extra=None,
+            top_vmcnt=_MAIN_VMCNT,
+            mid_vmcnt=_SEG2_VMCNT,
+            next_reads=True,
         ):
             """One K-step: this step's 64 MFMAs with, interleaved, the LDS reads for the next
             step, the global loads ``load`` of the step after (the resolved (a0, a1, b0,
@@ -439,7 +571,9 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
             ``extra(g, c00f, c01f)`` (called before group g = 0..3 with the accumulators
             finished so far, None before) returns more thunks for that group: the stores
             of this tile's c00 / c01 in the last step, of the previous tile's c10 / c11
-            in the first."""
+            in the first. A workgroup's last two steps (``one_round``) pass ``load`` /
+            ``gather`` / ``read_block`` None (no next tile), their own vmcnt counts, and
+            in the last step ``next_reads`` False (no LDS reads for a step after it)."""
             ac0, ac1, an0, an1, bc0, bc1, bn0, bn1 = bufs
             saR0, saR1, sbC0, sbC1 = sc
             c00f, c01f, c10f, c11f = accs
@@ -447,34 +581,38 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
             _a0n = [None] * N_TILES_A
             _b0n = [None] * N_TILES_B
             _b1n = [None] * N_TILES_B
-            a0_off, a1_off, b0_off, b1_off = load
+            a0_off, a1_off, b0_off, b1_off = load if load is not None else (None, None, None, None)
+            _g2s = (lambda g2s, dst, off, n: _g2s_thunks(g2s, dst, off, n)) if load is not None else (lambda *a: [])
+            _nxt = (lambda s2r, src, holder, n, pre: _s2r_thunks(s2r, src, holder, n, pre)) if next_reads else (
+                lambda *a: [])  # fmt: skip
             _scn = [None, None, None, None]
-            _rd_scn = _read_scale_thunks(read_block, _scn) if parity == 1 else []
+            _rd_scn = _read_scale_thunks(read_block, _scn) if parity == 1 and read_block is not None else []
             _sc_gather = (
                 []
-                if parity == 1
+                if parity == 1 or gather is None
                 else [lambda: scale_gather.gather_soff(gather[0], gather[1])]
             )
             ex = extra if extra is not None else (lambda g, c00, c01: ())
 
-            wait_barrier(_MAIN_VMCNT)
+            wait_barrier(top_vmcnt)
             il = _riffle(
-                _g2s_thunks(a_g2s, ac0, a0_off, N_TILES_A),
+                _g2s(a_g2s, ac0, a0_off, N_TILES_A),
                 _s2r_thunks(a_s2r, ac1, _a1, N_TILES_A, False),
             ) + list(ex(0, None, None))
             c00f = mfma.call(
                 a0f, b0f, c00f, saR0, sbC0, parity, interleave=il, zero_acc=zero_acc
             )
             il = _riffle(
-                _g2s_thunks(b_g2s, bc0, b0_off, N_TILES_B), list(ex(1, c00f, None))
+                _g2s(b_g2s, bc0, b0_off, N_TILES_B), list(ex(1, c00f, None))
             )
             c01f = mfma.call(
                 a0f, b1f_in, c01f, saR0, sbC1, parity, interleave=il, zero_acc=zero_acc
             )
             a1f = _a1
 
-            wait_barrier(_SEG2_VMCNT)
-            il = (_riffle(_g2s_thunks(b_g2s, bc1, b1_off, N_TILES_B), _s2r_thunks(a_s2r, an0, _a0n, N_TILES_A, False))
+            if const_expr(mid_vmcnt is not None):
+                wait_barrier(mid_vmcnt)
+            il = (_riffle(_g2s(b_g2s, bc1, b1_off, N_TILES_B), _nxt(a_s2r, an0, _a0n, N_TILES_A, False))
                   + _sc_gather + _rd_scn[:2] + list(ex(2, c00f, c01f)))  # fmt: skip
             c10f = mfma.call(
                 a1f, b0f, c10f, saR1, sbC0, parity, interleave=il, zero_acc=zero_acc
@@ -482,9 +620,9 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
             a0nf = _a0n
             il = (
                 _riffle(
-                    _g2s_thunks(a_g2s, ac1, a1_off, N_TILES_A),
-                    _s2r_thunks(b_s2r, bn0, _b0n, N_TILES_B, True)
-                    + _s2r_thunks(b_s2r, bn1, _b1n, N_TILES_B, True),
+                    _g2s(a_g2s, ac1, a1_off, N_TILES_A),
+                    _nxt(b_s2r, bn0, _b0n, N_TILES_B, True)
+                    + _nxt(b_s2r, bn1, _b1n, N_TILES_B, True),
                 )
                 + _rd_scn[2:]
                 + list(ex(3, c00f, c01f))
@@ -494,7 +632,7 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
             )
             b0nf, b1nf = _b0n, _b1n
 
-            sc_next = (_scn[0], _scn[1], _scn[2], _scn[3]) if parity == 1 else sc
+            sc_next = (_scn[0], _scn[1], _scn[2], _scn[3]) if parity == 1 and read_block is not None else sc
             new_bufs = (an0, an1, ac0, ac1, bn0, bn1, bc0, bc1)
             return a0nf, b0nf, b1nf, sc_next, (c00f, c01f, c10f, c11f), new_bufs
 
@@ -549,8 +687,17 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
         b_g2s.load(b_next0, s1[2])
         b_g2s.load(b_next1, s1[3])
         a_g2s.load(a_next1, s1[1])
+        if const_expr(KV_EARLY):
+            ks_r = _buffer_ops.create_buffer_resource_from_addr(arg_ks, num_records_bytes=4)
+            kv_scale = fx.Int32(_buffer_ops.buffer_load(ks_r, 0, vec_width=1, dtype=fx.Int32, is_scalar=True))
         # 2 gathers + 32 loads in flight: a_cur0 landed at vmcnt(28), b_cur0 / b_cur1 at 20
         wait_barrier((3 * N_TILES_A) + (4 * N_TILES_B))
+        if const_expr(ONE_ROUND):
+            # q_scale_inv's first use is in the last step: without a use here its scalar load sinks into that step
+            # and its lgkmcnt wait stalls the MFMAs (this wait has drained it already)
+            _llvm.inline_asm(None, [fx.as_ir_value(qsi)], "; q_scale_inv in $0", "s", has_side_effects=True)
+        if const_expr(KV_EARLY):
+            _llvm.inline_asm(None, [fx.as_ir_value(kv_scale)], "; kv_scale in $0", "s", has_side_effects=True)
         a0_frag = a_s2r.load(a_cur0)
         wait_barrier((3 * N_TILES_A) + (2 * N_TILES_B))
         b0_frag = b_s2r.load(b_cur0, preshuffled=True)
@@ -561,6 +708,116 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
         zero4 = Vec.filled(4, 0.0, fx.Float32)
         c10_prev = [zero4] * N_ACCUMS
         c11_prev = [zero4] * N_ACCUMS
+
+        if const_expr(ONE_ROUND):
+            # ---- one tile per workgroup (n_work <= GRID_MAX): steps 0 .. K - 3 as in the tile loop; step K - 2
+            # loads no next tile but the positions of this lane's rows of the RoPE quadrants, step K - 1 their
+            # cos / sin (and stores c00); after the loop c10, then c01 / c11 with the RoPE applied on the read side
+            # (no side buffer, no RoPE tail), then the KV rows ----
+            def _pack_k(a0f, b0f, b1f, sc, accs):
+                return ([_R(x) for x in a0f] + [_R(x) for x in b0f] + [_R(x) for x in b1f] + _flat_sc(sc)
+                        + [_R(x) for q in accs for x in q])  # fmt: skip
+
+            def _unpack_k(st):
+                o = 0
+                a0f = list(st[o : o + n_a])
+                o += n_a
+                b0f = list(st[o : o + n_b])
+                o += n_b
+                b1f = list(st[o : o + n_b])
+                o += n_b
+                sc = _unflat_sc(st[o : o + n_sc])
+                o += n_sc
+                q = [list(st[o + i * N_ACCUMS : o + (i + 1) * N_ACCUMS]) for i in range(4)]
+                return a0f, b0f, b1f, sc, (q[0], q[1], q[2], q[3])
+
+            r1_row = ti0 * BLOCK_M + wave_i * (N_TILES_A * 16)
+            r1_col = tj0 * BLOCK_N + wave_j * (N_TILES_B * 16)
+            r1_col1 = r1_col + LDS_BLOCK_N  # the c01 / c11 quadrants: the only ones that can hold RoPE columns
+            r1_accs = ([None] * N_ACCUMS, [None] * N_ACCUMS, [None] * N_ACCUMS, [None] * N_ACCUMS)
+            a0f, b0f, b1f, sc, accs, bufs = _one_step(
+                0, a0_frag, b0_frag, b1_frag, sc0, r1_accs, bufs0, _g2s_bases(bases0, 2), (_gm0_s[1], 256), None,
+                zero_acc=True,
+            )  # fmt: skip
+            a0f, b0f, b1f, sc, accs, bufs = _one_step(1, a0f, b0f, b1f, sc, accs, bufs, _g2s_bases(bases0, 3), None, 1)
+            for kk, state in range(2, K_ITERS - 2, 2, init=_pack_k(a0f, b0f, b1f, sc, accs)):
+                a0f, b0f, b1f, sc, accs = _unpack_k(state)
+                bufs = bufs0
+                for u in range_constexpr(2):
+                    kc = fx.Int32(kk) + fx.Int32(u)
+                    block = kc // fx.Int32(2) + fx.Int32(1)
+                    gath = None
+                    if const_expr(u == 0):
+                        gath = (
+                            fx.as_ir_value(fx.Int32(scale_gather._wave_base_s)
+                                           + (block % fx.Int32(2)) * fx.Int32(_SCALE_SLOT_BYTES)),
+                            block * fx.Int32(256),
+                        )  # fmt: skip
+                    rslot = None
+                    if const_expr(u == 1):
+                        rslot = block % fx.Int32(2)
+                    a0f, b0f, b1f, sc, accs, bufs = _one_step(
+                        u, a0f, b0f, b1f, sc, accs, bufs, _g2s_bases(bases0, kc + fx.Int32(2)), gath, rslot
+                    )
+                state = yield _pack_k(a0f, b0f, b1f, sc, accs)
+            a0f, b0f, b1f, sc, accs = _unpack_k(state)
+
+            r1_pos_rsrc = _buffer_ops.create_buffer_resource_from_addr(arg_pos, num_records_bytes=fx.Int64(c_m) * 8)
+            r1_cs_rsrc = _buffer_ops.create_buffer_resource_from_addr(
+                arg_cs, num_records_bytes=fx.Int64(i32_cs_rows) * (ROT * 4)
+            )
+            n_rd = N_TILES_A * store_c.slabs  # reads (rows) of a quadrant per lane
+            pos01, pos11 = [None] * n_rd, [None] * n_rd
+            cs01, cs11 = [None] * n_rd, [None] * n_rd
+            pos_th = store_c.pos_thunks(r1_pos_rsrc, r1_row, r1_col1, pos01) + store_c.pos_thunks(
+                r1_pos_rsrc, r1_row + LDS_BLOCK_M, r1_col1, pos11
+            )
+            cs_th01 = store_c.cs_thunks(r1_cs_rsrc, pos01, r1_col1, cs01)
+            cs_th11 = store_c.cs_thunks(r1_cs_rsrc, pos11, r1_col1, cs11)
+            r1_wave = fx.Int32(fx.rocdl.readfirstlane(_T.i32, fx.as_ir_value(fx.Int32(fx.thread_idx.x // 64))))
+            kv_first, kv_cs = [], []
+            if const_expr(KV_EARLY):
+                kv_row = KvRowEarly(wg * _N_WAVES + r1_wave, lane_id, kv_scale.bitcast(fx.Float32), arg_kv, arg_pos,
+                                    arg_cs, arg_slot, arg_cache, i32_cs_rows, i32_kv_rows, i32_nsl, i64_page_b, BS)
+                kv_first, kv_cs = kv_row.first_thunks(), kv_row.cs_thunks()
+            n_pos = len(pos_th) + (KvRowEarly.N_FIRST if KV_EARLY else 0)  # loads of step K - 2's extras
+
+            def _pos_extra(g, c00, c01):
+                if const_expr(g == 0):
+                    return pos_th + kv_first
+                return ()
+
+            # step K - 2: the positions before the mid-step wait (which then allows step K - 3's ac1 and them)
+            a0f, b0f, b1f, sc, accs, bufs = _one_step(
+                0, a0f, b0f, b1f, sc, accs, bufs0, None, None, None, extra=_pos_extra, mid_vmcnt=N_TILES_A + n_pos
+            )
+            n_t3 = (store_c.n_thunks + 2) // 3
+
+            def _last_extra_r1(g, c00, c01):
+                if const_expr(g == 0):
+                    return ()
+                t00 = store_c.thunks(c00, r1_row, r1_col)
+                if const_expr(g == 1):
+                    return t00[:n_t3]
+                if const_expr(g == 2):
+                    return t00[n_t3 : 2 * n_t3] + cs_th01
+                return t00[2 * n_t3 :] + cs_th11 + kv_cs
+
+            # step K - 1: nothing in flight at its top but the positions (step K - 2 loaded no operands)
+            a0f, b0f, b1f, sc, accs, bufs = _one_step(
+                1, a0f, b0f, b1f, sc, accs, bufs, None, None, None, extra=_last_extra_r1, top_vmcnt=0,
+                mid_vmcnt=None, next_reads=False,
+            )  # fmt: skip
+            store_c.store(accs[2], r1_row + LDS_BLOCK_M, r1_col)
+            store_c.store_rope(accs[1], r1_row, r1_col1, cs01)
+            store_c.store_rope(accs[3], r1_row + LDS_BLOCK_M, r1_col1, cs11)
+            if const_expr(KV_EARLY):
+                kv_row.finish()
+                return
+            for r in range(wg * _N_WAVES + r1_wave, i32_kv_rows, grid * _N_WAVES):
+                _kv_insert_row(r, lane_id, arg_kv, arg_pos, arg_cs, arg_slot, arg_cache, arg_ks, i32_cs_rows,
+                               i32_kv_rows, i32_nsl, i64_page_b, BS)  # fmt: skip
+            return
 
         # ---- the tile loop: state = fragments of the tile's step 0, its scale block 0, the
         # previous tile's c10 / c11 (stored during this tile's first step), the tile index
