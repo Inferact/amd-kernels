@@ -1358,17 +1358,116 @@ def _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave):
     fx.gpu.barrier()
 
 
+@flyc.jit
+def _ring_plan_cost(smem, RING, tids, n_pairs, e_off, layer, tx, wave):
+    """``_ring_plan`` with the experts weighted by their cost: a picked expert with n picks weighs
+    ``16 + 10 (ceil(n / 16) - 1) + n // 2``, integers, so that every rank derives the same plan. ``flow[b]``, what
+    block b hands to rank b + 1, is ``_ring_plan``'s minimal flow of the block weights at the bound T itself (no search
+    over T); each block then moves the subset of its copied picked experts (at most 8, in index order) whose weight is
+    nearest to ``flow[b]`` (ties: the smallest subset code). ``smem.ids`` is scratch here: words [0, 256) the weights,
+    [256, 264) the block weights."""
+    nb, blk_e = RING_NB, RING_BLOCK
+    cnt, pv, sc = smem.flag.ptr, smem.pv.ptr, smem.ids.ptr
+    lane = tx % 64
+    blk = lane % nb
+    i = tx % blk_e
+    mw = [fx.Int32(RING[T_MASK + (q * RING_LAYERS + layer) * nb + blk]) for q in range_constexpr(2)]
+    sw = [fx.Int32(RING[T_SLOT + (q * RING_LAYERS + layer) * blk_e + i]) for q in range_constexpr(2)]
+    half = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.as_ir_value(fx.Int32(RING[T_PHASE]))))
+    cnt[tx] = 0
+    fx.gpu.barrier()
+    for k, e in enumerate(tids):
+        if (tx + k * THREADS < n_pairs) & (e >= 0) & (e < RING_E):  # padding rows carry -1
+            _lds_atomic_add_i32(cnt + e, 1)
+    fx.gpu.barrier()
+    rank = e_off // blk_e
+    prev = (rank + (nb - 1)) % nb
+    h1 = half == 1
+    n_e = fx.Int32(cnt[tx])
+    w_e = (n_e > 0).select(6 + 10 * ((n_e + 15) >> 4) + (n_e >> 1), fx.Int32(0))
+    sc[tx] = w_e
+    tot = w_e
+    for sh in range_constexpr(5):
+        tot = tot + tot.shuffle_xor(1 << sh, 64)
+    if i == 0:
+        sc[RING_E + tx // blk_e] = tot
+    fx.gpu.barrier()
+    if wave == 0:
+        pinc = _wave_incl_scan((lane < 2 * nb).select(fx.Int32(sc[RING_E + blk]), fx.Int32(0)))
+        n = lane // nb + 1
+        arc = _bpermute(blk + nb, pinc) - _bpermute(blk + nb - n, pinc)
+        rcp = fx.Int32(_RCP16[nb])
+        for d in range_constexpr(2, nb):
+            rcp = (n + 1 == d).select(fx.Int32(_RCP16[d]), rcp)
+        reach = fx.min(n + 1, fx.Int32(nb))
+        tm = ((arc + reach - 1) * rcp) >> 16
+        for off in range_constexpr(6):
+            tm = fx.max(tm, _bpermute(lane ^ (1 << off), tm))
+        flow = arc - n * tm
+        for off in range_constexpr(3, 6):
+            flow = fx.max(flow, _bpermute(lane ^ (1 << off), flow))
+        flow = fx.max(flow, fx.Int32(0))
+        hw = h1.select(mw[1], mw[0])
+        # lanes [0, 32): this rank's block, [32, 64): block rank - 1's
+        j = lane % blk_e
+        w_l = fx.Int32(sc[(lane < blk_e).select(rank, prev) * blk_e + j])
+        for side in range_constexpr(2):
+            b = prev if side else rank
+            hm = fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(hw), fx.as_ir_value(b)))
+            f_b = fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(flow), fx.as_ir_value(b)))
+            left = _ballot((lane // blk_e == side) & (w_l > 0) & (((hm >> j) & 1) != fx.Int32(0)))
+            pos, wj = [], []
+            for _ in range_constexpr(8):
+                p = _ctpop64((left & (fx.Int64(0) - left)) - fx.Int64(1)) & 63  # the lowest candidate's lane
+                some = left != fx.Int64(0)
+                v = fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(w_l), fx.as_ir_value(p)))
+                wj.append(some.select(v, fx.Int32(0)))
+                pos.append(some.select(fx.Int64(1) << fx.Int64(p % blk_e), fx.Int64(0)))
+                left = left & (left - fx.Int64(1))
+            # the 256 subsets, 4 a lane: bits 0-5 the lane, bits 6-7 the round
+            part = fx.Int32(0)
+            for q in range_constexpr(6):
+                part = part + (((lane >> q) & 1) != fx.Int32(0)).select(wj[q], fx.Int32(0))
+            best = fx.Int32(0x7FFFFFFF)
+            for r in range_constexpr(4):
+                d = part - f_b
+                if const_expr(r & 1):
+                    d = d + wj[6]
+                if const_expr(r & 2):
+                    d = d + wj[7]
+                best = fx.min(best, (fx.max(d, fx.Int32(0) - d) << 8) | (r << 6) | lane)
+            for sh in range_constexpr(6):
+                best = fx.min(best, best.shuffle_xor(1 << sh, 64))
+            mv = fx.Int64(0)
+            for q in range_constexpr(8):
+                mv = mv | (((best >> q) & 1) != fx.Int32(0)).select(pos[q], fx.Int64(0))
+            if lane == 0:
+                pv[side] = fx.Int32(mv)
+    fx.gpu.barrier()
+    # one thread an expert (THREADS == RING_E)
+    b = tx // blk_e
+    mv_own = ((fx.Int32(pv[0]) >> i) & 1) != fx.Int32(0)
+    mv_prev = ((fx.Int32(pv[1]) >> i) & 1) != fx.Int32(0)
+    slot = h1.select(sw[1], sw[0])
+    m1 = (b == prev).select(mv_prev.select(blk_e + slot, fx.Int32(-1)), fx.Int32(-1))
+    mine = (b == rank).select(mv_own.select(fx.Int32(-1), i), m1)
+    smem.emap.ptr[tx] = mine
+    if (n_e != 0) & (mine >= 0):
+        _atomic_agent(llvm.AtomicBinOp.add, _tensor_addr(RING) + fx.Int64(T_COUNT + layer * RING_E + tx) * 4, 1)
+    fx.gpu.barrier()
+
+
 @functools.cache
 @launcher
-def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False):
+def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False, by_cost=False):
     """Workgroup 0: histogram, padded-count scan and placement of at most ``max_tokens * 8`` pairs into blocks of
     ``block_m`` rows. Outputs: ``ids[row] = token | slot << 24`` (padding rows: token ``n_tokens``), ``w[row]``
     (padding 0), ``eids[block]``, ``nv[0]`` = padded row count. Rows of an expert come out in LDS-atomic arrival
     order; a pair owns its GEMM2 output row, so the order cannot change any bit. ``quant``: workgroups 1..n_tokens
     quantize the bf16 activation rows ``X`` into ``XQ`` / ``XS`` (``_quant_tile``) in the same launch. ``ring``: ids
     are global; workgroup 0 first plans the step's ring placement from the table ``RING`` of MoE layer ``layer``
-    (``_ring_plan``; rank ``e_off // RING_BLOCK``), writes every pair's local slot (-1: another rank runs it) to ``RID``
-    and adds the picked experts it runs to the layer's counts."""
+    (``_ring_plan``, ``by_cost``: ``_ring_plan_cost``; rank ``e_off // RING_BLOCK``), writes every pair's local slot
+    (-1: another rank runs it) to ``RID`` and adds the picked experts it runs to the layer's counts."""
     assert block_m in (16, 32, 64, 128)
     pairs = max_tokens * TOPK
     ppt = (pairs + THREADS - 1) // THREADS
@@ -1377,6 +1476,9 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False):
     ms = nb * block_m
     shift = block_m.bit_length() - 1
     name = f"moe_sort_e{ne}_top8_bm{block_m}_ppt{ppt}" + ("_quant" if quant else "") + ("_ring" if ring else "")
+    if by_cost:
+        assert ring and block_m == 16 and max_tokens <= 256  # the total weight stays below 2^13 (``_RCP16``)
+        name += "_cost"
 
     @fx.struct
     class Shared:
@@ -1411,7 +1513,10 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False):
                 for k in range_constexpr(ppt):
                     p = tx + k * THREADS
                     tids.append(fx.Int32(TID[(p < n_pairs).select(p, n_pairs - 1)]))
-                _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave)
+                if const_expr(by_cost):
+                    _ring_plan_cost(smem, RING, tids, n_pairs, e_off, layer, tx, wave)
+                else:
+                    _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave)
             for k in range_constexpr(ppt):
                 p = tx + k * THREADS
                 pc = (p < n_pairs).select(p, n_pairs - 1)

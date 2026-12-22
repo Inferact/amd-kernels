@@ -56,11 +56,13 @@ def tables(masks, slots, rank, half, seed):
 
 @pytest.mark.parametrize("hot", [4, 8, 32])
 @pytest.mark.parametrize("dist", ["uniform", "skew"])
-@pytest.mark.parametrize("n", [1, 7, 21, 28, 56, 128, 448])
+@pytest.mark.parametrize("n,by_cost", [(n, False) for n in (1, 7, 21, 28, 56, 128, 448)]
+                         + [(n, True) for n in (72, 128, 200, 256)])
 @torch.inference_mode()
-def test_sort_places_like_reference(n, dist, hot):
-    """Every rank's local slots equal the reference plan in either table half (padding ids -1 map to -1); each rank
-    counts the picked experts it runs, so the ranks' counts sum to the step's picks."""
+def test_sort_places_like_reference(n, by_cost, dist, hot):
+    """Every rank's local slots equal the reference plan (expert counts, or costs ``by_cost``) in either table half
+    (padding ids -1 map to -1); each rank counts the picked experts it runs, so the ranks' counts sum to the step's
+    picks."""
     require_gfx950()
     ids, wt = routes(n, dist, seed=n * 7 + hot)
     masks, slots = placement(hot, seed=n + hot)
@@ -73,8 +75,8 @@ def test_sort_places_like_reference(n, dist, hot):
         t = tables(masks, slots, rank, half, seed=rank)
         got = torch.empty_like(ids)
         host.moe_sort(ids, wt, 16, ne=BLOCK + min(hot + 1, BLOCK), expert_offset=BLOCK * rank, ring_tables=t,
-                      ring_layer=LAYER, slots=got)
-        want = ref.ring_slots(ids.cpu(), masks, slots[(rank - 1) % RANKS], rank)
+                      ring_layer=LAYER, slots=got, by_cost=by_cost)
+        want = ref.ring_slots(ids.cpu(), masks, slots[(rank - 1) % RANKS], rank, by_cost=by_cost)
         assert torch.equal(got.cpu(), want), rank
         ran = torch.zeros(GLOBAL, dtype=torch.int32)
         ran[flat[want.flatten() >= 0]] = 1
@@ -148,10 +150,11 @@ def _rank_ring_setup(raw, ns, slots, rank, hot):
     return sliced, ns_ring
 
 
-@pytest.mark.parametrize("n", [28, 200, 300, 1024])
+@pytest.mark.parametrize("n", [28, 71, 72, 256, 257, 1024])
 @torch.inference_mode()
 def test_ring_with_w2_rows_equals_shuffled(ring_weights, n):
-    """Ring placement with ``w2_rows=True`` matches shuffled bit for bit across all dispatch tiers."""
+    """Ring placement with ``w2_rows=True`` matches the shuffled layout on the same slots bit for bit across all
+    dispatch tiers, and counts the experts it ran. The fused tier plans by cost in the row layout only."""
     raw, ns = ring_weights
     hot, rank = 8, 3
     masks, slots = placement(hot, seed=n + 100)
@@ -160,16 +163,21 @@ def test_ring_with_w2_rows_equals_shuffled(ring_weights, n):
     sliced, ns_ring = _rank_ring_setup(raw, ns, slots, rank, hot)
     w_shuf = ExpertWeights.from_row_major(*sliced, w2_rows=False)
     w_rows = ExpertWeights.from_row_major(*sliced, w2_rows=True)
-    t_shuf = tables(masks, slots, rank, 0, seed=rank)
-    t_rows = tables(masks, slots, rank, 0, seed=rank)
-    a = mxfp4_experts(xc, xs, w_shuf, wt, ids, ns_ring, EPS, expert_offset=BLOCK * rank, ring_tables=t_shuf,
-                      ring_layer=LAYER)
-    b = mxfp4_experts(xc, xs, w_rows, wt, ids, ns_ring, EPS, expert_offset=BLOCK * rank, ring_tables=t_rows,
-                      ring_layer=LAYER)
-    assert torch.equal(a.float(), b.float()), (a.float() - b.float()).abs().max()
-    assert torch.equal(t_shuf[K.T_COUNT:], t_rows[K.T_COUNT:])
+    t = tables(masks, slots, rank, 0, seed=rank)
+    got = mxfp4_experts(xc, xs, w_rows, wt, ids, ns_ring, EPS, expert_offset=BLOCK * rank, ring_tables=t,
+                        ring_layer=LAYER)
+    counts = t[K.T_COUNT:].view(K.RING_LAYERS, GLOBAL)
     if n > host.PREFILL_ABOVE:
-        assert not t_rows[K.T_COUNT:].any()
+        want = mxfp4_experts(xc, xs, w_shuf.first(BLOCK), wt, ids, ns_ring[:BLOCK], EPS, expert_offset=BLOCK * rank)
+        assert not counts.any()
+    else:
+        want_ids = ref.ring_slots(ids.cpu(), masks, slots[(rank - 1) % RANKS], rank,
+                                  by_cost=72 <= n <= 256).cuda()
+        ran = torch.zeros(GLOBAL, dtype=torch.int32, device="cuda")
+        ran[ids[want_ids >= 0].long()] = 1
+        assert torch.equal(counts[LAYER], ran) and counts.sum() == ran.sum()
+        want = mxfp4_experts(xc, xs, w_shuf, wt, want_ids, ns_ring, EPS)
+    assert torch.equal(got, want)
 
 
 @torch.inference_mode()
