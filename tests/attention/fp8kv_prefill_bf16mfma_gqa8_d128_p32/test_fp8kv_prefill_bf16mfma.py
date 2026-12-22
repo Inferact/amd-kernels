@@ -91,7 +91,7 @@ def test_ragged_batch():
     _check(out, ref, cu)
 
 
-@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+@pytest.mark.parametrize("splits", [1, 2, 4, 5, 7, 8, 16])
 def test_splits(splits):
     seqs = [(2048, 32768), (700, 9000)]
     q, kv, bt, cu, sl, mq, mk = _problem(seqs, seed=2)
@@ -179,7 +179,7 @@ def test_new_kv_single_sequence(new, prefix):
     _check(out, ref, cu, rows)
 
 
-@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+@pytest.mark.parametrize("splits", [1, 2, 4, 5, 7, 8, 16])
 def test_new_kv_ragged_splits_strided(splits):
     seqs = [(1000, 5000), (2048, 70001), (300, 0), (17, 40000), (2500, 1), (1, 9000), (64, 63), (65, 64), (100, 0), (5, 0)]
     q, kv, bt, cu, sl, mq, mk = _problem(seqs, seed=12)

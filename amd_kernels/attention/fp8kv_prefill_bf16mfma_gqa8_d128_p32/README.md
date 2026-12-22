@@ -16,8 +16,9 @@ in `reference.py` (fp64 reference; relative L2 <= 0.006, cosine >= 0.99998; two 
 ## Entry points
 
 - `amd_kernels.attention.fp8kv_prefill`: the attention for bf16 queries (routed here by `fp8kv_prefill_common`);
-  split-K chosen per launch from the batch, query and KV lengths (`host.plan_splits`).
-- `amd_kernels.attention.fp8kv_prefill_warm_up`: compiles every variant (4 split counts, with and without `k_new`).
+  split-K (1-16) chosen per launch from the batch, query and KV lengths and the packed row count
+  (`host.plan_splits`).
+- `amd_kernels.attention.fp8kv_prefill_warm_up`: compiles every variant (16 split counts, with and without `k_new`).
 - `fp8kv_prefill_reference`: the torch contract.
 
 ## Performance
