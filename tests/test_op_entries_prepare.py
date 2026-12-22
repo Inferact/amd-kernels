@@ -143,6 +143,9 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     monkeypatch.setattr(router._ROUTES, "package", lambda key: pkg)
     h = moe.prepare_router_topk(meta(384, 5120), meta(384, dtype=torch.float32), 6)
     assert h.weight == "shuffled" and h(meta(4, 5120)) == {"weight_shuffled": True}
+    assert h.eplb is False  # a package without ``EPLB`` does not take ``eplb=``
+    pkg.EPLB = True
+    assert moe.prepare_router_topk(meta(384, 5120), meta(384, dtype=torch.float32), 6).eplb is True
     assert "no kernel" in moe.prepare_router_topk(meta(256, 7168), meta(256, dtype=torch.float32), 8)
     ep = SimpleNamespace(host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024),
                          ExpertParallel=lambda *a, **kw: ("ep", a, kw))

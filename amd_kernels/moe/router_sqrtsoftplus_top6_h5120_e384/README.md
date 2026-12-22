@@ -16,12 +16,13 @@ checkpoint has neither). Given the same logits, the ids and weights equal that o
 above-switch logits; exp is the fast exp2, log and sqrt the accurate ones). The logits sum k-slices of the GEMM in a
 fixed order that depends on the row-count bucket, so their last fp32 bits (about 3e-7 relative to the largest logit)
 differ from the served GEMM's: a row's ids differ from the served pair's only where the 6th and 7th `score + bias`
-are within 1e-5. Graph-capture safe, no atomics, bitwise repeatable.
+are within 1e-5. Graph-capture safe, bitwise repeatable. Optional `eplb`: physical-slot ids and the load counts of
+vLLM's EPLB, bit for bit as `eplb_map_and_record` (`eplb_place_reference`).
 
 ## Entry points
 
 - `router_topk`: ids and weights of a row block; outputs and the fp32 partials scratch may be the caller's buffers.
-- `warmup_router_topk`: compiles every row-count bucket, with and without padding and the shuffled gate, before capture.
+- `warmup_router_topk`: compiles every row-count bucket, with and without padding, the shuffled gate and `eplb`.
 - `shuffle_gate`: the gate in the load-time layout `[expert tile, k step, lane, 8]` (a bit-exact permutation, once at
   weight load; every weight fragment of the GEMM is one coalesced 1 KB run) for `router_topk` with `weight_shuffled`;
   same contract, its own tile table. The plain layout stays supported.
@@ -54,4 +55,5 @@ python3 benchmarks/moe/router_sqrtsoftplus_top6_h5120_e384/sweep_tiles.py --rows
 ```
 
 One GPU: 20 row counts (1-2049) against the reference and the served op pair, ties, above-switch logits, padding, row
-strides, non-finite inputs, caller buffers, graph replay with poisoned outputs, determinism, no compile after warm-up.
+strides, non-finite inputs, caller buffers, graph replay with poisoned outputs, determinism, no compile after warm-up;
+`eplb` against `eplb_place_reference`, including in-place table rewrites between graph replays.

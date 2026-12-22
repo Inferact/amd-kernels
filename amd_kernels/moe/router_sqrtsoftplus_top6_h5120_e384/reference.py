@@ -43,3 +43,28 @@ def topk_reference(logits, bias, routed_scaling_factor=1.5, is_padding=None):
 
 def router_topk_reference(x, weight, bias, routed_scaling_factor=1.5, is_padding=None):
     return topk_reference(logits_reference(x, weight), bias, routed_scaling_factor, is_padding)
+
+
+def eplb_place_reference(ids, mapping, replicas, load_size, record, unpadded=None):
+    """The ``eplb`` contract, vLLM's ``eplb_map_and_record`` on the logical ``ids``: (physical ids int32, int32 load of
+    ``load_size`` slots).
+
+    - row ``t`` takes ``mapping[id, hash(t) % replicas[id]]``, ``hash(t) = (t * 2654435769) mod 2^32`` (Knuth's
+      multiplicative hash of the row index);
+    - padding (-1), out-of-range ids and ids with ``replicas[id] <= 0`` map to -1;
+    - the caller keeps ``replicas[id] <= mapping.shape[1]`` (as vLLM does): the kernel only knows the row stride, so a
+      larger count reads the next row's slot;
+    - a pick is counted only while ``record`` is set, for ``0 <= phys < load_size``, on rows below ``unpadded`` (every
+      row when None).
+    """
+    t = torch.arange(ids.shape[0], device=ids.device, dtype=torch.int64)[:, None].expand_as(ids)
+    valid = (ids >= 0) & (ids < mapping.shape[0])
+    safe = torch.where(valid, ids, 0).long()
+    rc = replicas[safe]
+    valid = valid & (rc > 0)
+    phys = mapping[safe, ((t * 2654435769) & 0xFFFFFFFF) % torch.where(valid, rc, 1)]
+    phys = torch.where(valid, phys, -1)
+    count = valid & (phys >= 0) & (phys < load_size) & record
+    if unpadded is not None:
+        count &= t < unpadded
+    return phys.int(), torch.bincount(phys[count], minlength=load_size).int()

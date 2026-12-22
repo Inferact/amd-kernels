@@ -33,7 +33,7 @@ def router_topk_blocker(x, weight=None, bias=None, top_k: int | None = None, rou
 
 def router_topk(x, weight, bias, top_k: int, routed_scaling_factor: float = 1.5, **kwargs):
     """``(topk_weights, topk_ids)`` of each row; keyword arguments (``is_padding``, output buffers,
-    ``weight_shuffled``) as the shape package's ``router_topk``."""
+    ``weight_shuffled``, ``eplb``) as the shape package's ``router_topk``."""
     check(router_topk_blocker(x, weight, bias, top_k))
     return _ROUTES.package((x.shape[1], bias.shape[0], top_k)).router_topk(x, weight, bias, routed_scaling_factor,
                                                                             **kwargs)
@@ -53,6 +53,7 @@ class RouterTopk(Prepared):
     """The router bound to its shuffled gate and bias: ``h(x, routed_scaling_factor=1.5, **kwargs)``."""
 
     op = "router_topk"
+    eplb = False  # takes ``eplb=`` (physical slot ids and the load count): set from the shape package's ``EPLB``
 
     def __init__(self, weight, bias, top_k: int):
         self.weight, self.bias, self.top_k = weight, bias, top_k
@@ -73,4 +74,6 @@ def prepare_router_topk(weight, bias, top_k: int) -> RouterTopk | str:
     if reason is not None:
         return reason
     warmup_router_topk(*key, weight.device)
-    return RouterTopk(router_shuffle_gate(weight, top_k), bias, top_k)
+    h = RouterTopk(router_shuffle_gate(weight, top_k), bias, top_k)
+    h.eplb = getattr(_ROUTES.package(key), "EPLB", False)
+    return h

@@ -11,6 +11,7 @@ import pytest
 import torch
 from amd_kernels.moe import router_sqrtsoftplus_top6_h5120_e384 as rt
 from amd_kernels.moe.router_sqrtsoftplus_top6_h5120_e384 import (
+    eplb_place_reference,
     logits_reference,
     router_topk,
     score_reference,
@@ -212,32 +213,194 @@ def test_caller_buffers_and_graph():
 
 def test_warmup_no_compile_after():
     require_gfx950()
+    from amd_kernels import warm_up
     from flydsl.compiler.jit_function import MlirCompiler
 
-    warmup_router_topk()
-    for m in ROWS:
-        x, w, bias = make(m, 3)
-        router_topk(x, w, bias, SCALE)
-        router_topk(x, w, bias, SCALE, is_padding=torch.zeros(m, dtype=torch.bool, device="cuda"))
-        ws = shuffle_gate(w)
-        router_topk(x, ws, bias, SCALE, weight_shuffled=True)
-        router_topk(x, ws, bias, SCALE, is_padding=torch.zeros(m, dtype=torch.bool, device="cuda"), weight_shuffled=True)
-    torch.cuda.synchronize()
-    orig = MlirCompiler.compile
-
-    def unexpected(*a, **kw):
-        raise AssertionError("compile after warm-up")
-
-    MlirCompiler.compile = unexpected
+    mapping, replicas, load = eplb_tables(3)
+    rec = torch.tensor(False, device="cuda")
+    unp = torch.tensor(1, dtype=torch.int32, device="cuda")
+    eplb_modes = (None, (mapping, replicas, load, rec, None), (mapping, replicas, load, rec, unp))
+    warm_up.set_auto(True)
     try:
+        warmup_router_topk()
         for m in ROWS:
             x, w, bias = make(m, 3)
-            router_topk(x, w, bias, SCALE)
-            router_topk(x, w, bias, SCALE, is_padding=torch.zeros(m, dtype=torch.bool, device="cuda"))
             ws = shuffle_gate(w)
-            router_topk(x, ws, bias, SCALE, weight_shuffled=True)
-            router_topk(x, ws, bias, SCALE, is_padding=torch.zeros(m, dtype=torch.bool, device="cuda"), weight_shuffled=True)
+            pad = torch.zeros(m, dtype=torch.bool, device="cuda")
+            for p in (None, pad):
+                for eplb in eplb_modes:
+                    router_topk(x, w, bias, SCALE, is_padding=p, eplb=eplb)
+                    router_topk(x, ws, bias, SCALE, is_padding=p, weight_shuffled=True, eplb=eplb)
         torch.cuda.synchronize()
+        orig = MlirCompiler.compile
+
+        def unexpected(*a, **kw):
+            raise AssertionError("compile after warm-up")
+
+        MlirCompiler.compile = unexpected
+        try:
+            for m in ROWS:
+                x, w, bias = make(m, 3)
+                ws = shuffle_gate(w)
+                pad = torch.zeros(m, dtype=torch.bool, device="cuda")
+                for p in (None, pad):
+                    for eplb in eplb_modes:
+                        router_topk(x, w, bias, SCALE, is_padding=p, eplb=eplb)
+                        router_topk(x, ws, bias, SCALE, is_padding=p, weight_shuffled=True, eplb=eplb)
+            torch.cuda.synchronize()
+        finally:
+            MlirCompiler.compile = orig
     finally:
-        MlirCompiler.compile = orig
+        warm_up.set_auto(False)
     assert rt.__name__.endswith("e384")
+
+
+def eplb_tables(seed, redundant=8, hot=None):
+    """An EP8 placement with ``redundant`` extra slots: every expert once, ``redundant`` of them twice; expert ``hot``
+    takes three of the extra slots (4 replicas, as dynamic EPLB can give a hot expert)."""
+    g = torch.Generator().manual_seed(seed)
+    p = E + redundant
+    extra = torch.randperm(E, generator=g)
+    if hot is not None:
+        extra = torch.cat([torch.full((3,), hot), extra[extra != hot]])
+    p2l = torch.cat([torch.arange(E), extra[:redundant]])[torch.randperm(p, generator=g)]
+    mapping = torch.full((E, redundant + 1), -1, dtype=torch.int64)
+    replicas = torch.zeros(E, dtype=torch.int64)
+    for slot, e in enumerate(p2l.tolist()):
+        mapping[e, replicas[e]] = slot
+        replicas[e] += 1
+    return mapping.cuda(), replicas.cuda(), torch.zeros(p, dtype=torch.int32, device="cuda")
+
+
+@pytest.mark.parametrize("m", (1, 17, 132, 198, 1024, 2049))
+@pytest.mark.parametrize("record", (True, False))
+@pytest.mark.parametrize("unpadded", (None, "half"))
+def test_eplb_matches_vllm_mapping(m, record, unpadded):
+    require_gfx950()
+    x, w, bias = make(m, 100 + m)
+    pad = torch.zeros(m, dtype=torch.bool, device="cuda")
+    pad[m // 2:: 5] = True
+    unp = None if unpadded is None else torch.tensor(max(m // 2, 1), dtype=torch.int32, device="cuda")
+    rec = torch.tensor(record, device="cuda")
+    (lw, li), _ = run(x, w, bias, is_padding=pad)
+    picked = li[li >= 0]  # m = 1 is a padding row
+    mapping, replicas, load = eplb_tables(m, hot=int(picked.mode().values) if picked.numel() else 0)
+    (pw, pi), _ = run(x, w, bias, is_padding=pad, eplb=(mapping, replicas, load, rec, unp))
+    ref_ids, ref_load = eplb_place_reference(li, mapping, replicas, load.numel(), record,
+                                             None if unp is None else int(unp))
+    assert torch.equal(pw, lw), "weights"
+    assert torch.equal(pi, ref_ids), "physical ids"
+    assert torch.equal(load, ref_load), "load"
+
+
+def test_eplb_graph_replay():
+    require_gfx950()
+    m = 132
+    x, w, bias = make(m, 7)
+    (_, li), _ = run(x, w, bias)
+    mapping, replicas, load = eplb_tables(7)
+    rec = torch.tensor(True, device="cuda")
+    unp = torch.tensor(m, dtype=torch.int32, device="cuda")
+    tw = torch.empty((m, 6), dtype=torch.float32, device="cuda")
+    ti = torch.empty((m, 6), dtype=torch.int32, device="cuda")
+    eplb = (mapping, replicas, load, rec, unp)
+    router_topk(x, w, bias, SCALE, topk_weights=tw, topk_ids=ti, eplb=eplb)
+    torch.cuda.synchronize()
+    want_ids, one = ti.clone(), load.clone()
+    load.zero_()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        router_topk(x, w, bias, SCALE, topk_weights=tw, topk_ids=ti, eplb=eplb)
+    load.zero_()
+    ti.fill_(-7)
+    for _ in range(3):
+        g.replay()
+    rec.fill_(False)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(ti, want_ids)
+    assert torch.equal(load, one * 3)
+    # in-place mutation of mapping, replicas, and unpadded between replays, the most picked expert now on 4 replicas
+    hot = int(li.flatten().mode().values)
+    mapping2, replicas2, _ = eplb_tables(19, hot=hot)
+    mapping.copy_(mapping2)
+    replicas.copy_(replicas2)
+    unp.fill_(m // 2)
+    rec.fill_(True)
+    load.zero_()
+    ti.fill_(-7)
+    g.replay()
+    torch.cuda.synchronize()
+    ref_ids, ref_load = eplb_place_reference(li, mapping, replicas, load.numel(), True, m // 2)
+    assert not torch.equal(ti, want_ids)
+    assert ti[li == hot].unique().numel() >= 3
+    assert torch.equal(ti, ref_ids)
+    assert torch.equal(load, ref_load)
+    unp.fill_(0)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(ti, ref_ids)
+    assert torch.equal(load, ref_load)
+
+
+def test_eplb_record_tail_byte():
+    require_gfx950()
+    m = 16
+    x, w, bias = make(m, 11)
+    mapping, replicas, load = eplb_tables(11)
+    (_, li), _ = run(x, w, bias)
+    for val in (False, True):
+        flags = torch.full((4096,), not val, dtype=torch.bool, device="cuda")
+        flags[-1] = val
+        load.zero_()
+        (_, pi), _ = run(x, w, bias, eplb=(mapping, replicas, load, flags[-1], None))
+        ref_ids, ref_load = eplb_place_reference(li, mapping, replicas, load.numel(), val, None)
+        assert torch.equal(pi, ref_ids)
+        assert torch.equal(load, ref_load)
+
+
+def test_eplb_zero_replicas():
+    require_gfx950()
+    m = 16
+    x, w, bias = make(m, 12)
+    mapping, replicas, load = eplb_tables(12)
+    (_, li), _ = run(x, w, bias)
+    zero_ids = li[:, 0].unique()[:4]
+    replicas[zero_ids] = 0
+    mapping[zero_ids, 0] = 3
+    rec = torch.tensor(True, device="cuda")
+    (_, pi), _ = run(x, w, bias, eplb=(mapping, replicas, load, rec, None))
+    hit = torch.isin(li, zero_ids)
+    assert hit.any()
+    assert (pi[hit] == -1).all()
+    ref_ids, ref_load = eplb_place_reference(li, mapping, replicas, load.numel(), True, None)
+    assert torch.equal(pi, ref_ids)
+    assert torch.equal(load, ref_load)
+    replicas.zero_()
+    mapping[:, 0] = 0
+    load.zero_()
+    (_, pi), _ = run(x, w, bias, eplb=(mapping, replicas, load, rec, None))
+    assert (pi == -1).all()
+    assert (load == 0).all()
+
+
+def test_eplb_validation():
+    require_gfx950()
+    m = 16
+    x, w, bias = make(m, 13)
+    mapping, replicas, load = eplb_tables(13)
+    rec = torch.tensor(True, device="cuda")
+    unp = torch.tensor(m, dtype=torch.int32, device="cuda")
+    empty_map = torch.empty((E, 0), dtype=torch.int64, device="cuda")
+    with pytest.raises(AssertionError):
+        router_topk(x, w, bias, SCALE, eplb=(empty_map, replicas, load, rec, None))
+    with pytest.raises(AssertionError):
+        router_topk(x, w, bias, SCALE, eplb=(mapping, replicas, load, rec.cpu(), None))
+    with pytest.raises(AssertionError):
+        router_topk(x, w, bias, SCALE, eplb=(mapping, replicas, load, rec, unp.cpu()))
+    with pytest.raises(AssertionError):
+        router_topk(x, w, bias, SCALE, eplb=(mapping.cpu(), replicas, load, rec, None))
+    with pytest.raises(AssertionError):
+        router_topk(x, w, bias, SCALE, eplb=(mapping, replicas.cpu(), load, rec, None))
+    with pytest.raises(AssertionError):
+        router_topk(x, w, bias, SCALE, eplb=(mapping, replicas, load.cpu(), rec, None))
