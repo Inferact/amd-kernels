@@ -36,17 +36,17 @@ every gathered token, RCCL reduce-scatter.
 
 | T per rank | 1 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 |
 |---|---|---|---|---|---|---|---|---|---|
-| fused uniform | 87 | 188 | 196 | 200 | 231 | 254 | 332 | 538 | 974 |
-| fused zipf | 66 | 154 | 167 | 224 | 252 | 363 | 575 | 998 | 1888 |
+| fused uniform | 87 | 189 | 196 | 200 | 232 | 253 | 327 | 524 | 945 |
+| fused zipf | 66 | 154 | 167 | 224 | 250 | 346 | 530 | 943 | 1809 |
 | staged uniform | 118 | 230 | 258 | 291 | 339 | 389 | 716 | 1370 | 2669 |
 | staged zipf | 102 | 184 | 260 | 353 | 344 | 443 | 828 | 1591 | 3157 |
 
-1.19-2.74x. From T 32 every local expert is read once per call (1 GB per rank); from T 256 the return of unreduced
+1.19-2.82x. From T 32 every local expert is read once per call (1 GB per rank); from T 256 the return of unreduced
 route rows (T 1024: 134 MB per rank) over xGMI binds.
 
 `w2_rows` (w2 in the row layout; the same weights in both layouts, two A B B A rounds in one process, two runs, uniform
-and zipf): -0.2..+1.0% a call at T 1024, +0.3..+1.1% at 384, +0.2..+2.1% at 138, +0.4..+0.7% at 36 with `rows_hint` 180
-(the bm-32 / 512-workgroup tier).
+and zipf): -0.4..+0.9% a call at T 1024, -0.4..+1.4% at 384, +1.5..+3.6% at 138, +1.3..+1.9% at 36 with `rows_hint` 180
+(the bm-32 / 512-workgroup tier); the line moves by up to ~3% between sessions.
 
 ## Tests
 
