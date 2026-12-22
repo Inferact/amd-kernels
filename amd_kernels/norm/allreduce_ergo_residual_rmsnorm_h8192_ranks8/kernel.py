@@ -24,6 +24,11 @@ of the own slice polls its world - 1 packets; the reduced packs go through LDS a
 mailbox region), every rank adds the world partial sums in rank order, and the owner sends the finished branch slice
 ``bf16(branch + bf16(shared * rsqrt(mean(shared^2) + eps) * shared_scale))`` instead of both reduced slices: one more
 hop, a third fewer bytes. Without it both reduced slices travel and every rank normalizes the shared row itself.
+
+``pushed`` (``combined``, 8 ranks): every rank's ``push_down.py`` launch has put its shared partials into phase 1's
+packets of input 1, its own slice included, so this launch sends the branch partials only. A push fills the packets of
+all rows at once, so a slot may hold one row per parity: ``PUSH_MAX_ROWS``. The slots' parity is still that of
+``counts``, which only this launch advances: no other call on the communicator may come between a push and its boundary.
 """
 import functools
 
@@ -54,6 +59,7 @@ STATS_BYTES = 2 * MAX_SLOTS * WORLD * 16  # [parity][slot][source rank]: one 16 
 BUF_BYTES = DATA_BYTES + STATS_BYTES
 WORLDS = (4, 8)
 EMPTY = -1
+PUSH_MAX_ROWS = 256  # two rows a slot (``grid_for``), one per parity
 NORMS = 4  # shared, branch, residual, shared slice
 
 
@@ -105,21 +111,27 @@ def grid_for(m: int) -> int:
     return -(-m // per)
 
 
+def packet_offset(phase, par, slot, world, src, inp):
+    """Byte offset of the (slot, source rank, input) slice in the mailbox set of ``phase`` (0, 1) and ``par``."""
+    slice_b = ROW_B // world
+    return (((phase * 2 + par) * MAX_SLOTS + slot) * world + src) * (MAX_INPUTS * slice_b) + inp * slice_b
+
+
 @functools.cache
 @launcher
-def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD, combined: bool = False):
+def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD, combined: bool = False,
+                                            pushed: bool = False):
     """``shared``: a second input (the shared expert's partial) is reduced and normalized into the branch.
     ``world``: the rank count (4 or 8). ``combined``: the owner normalizes the shared slice into the branch slice
-    before phase 2 (module docstring)."""
+    before phase 2 (module docstring). ``pushed``: the shared partials are in the mailboxes already."""
     assert world in WORLDS
     assert shared or not combined
+    assert not pushed or (combined and world == 8)
     nin = 2 if shared else 1
     nrecv = 1 if combined else nin  # inputs that travel in phase 2
     name = f"allreduce_ergo_residual_rmsnorm_h8192_ranks{world}" + ("_shared" if shared else "") + (
-        "_combined" if combined else "")
+        "_combined" if combined else "") + ("_pushed" if pushed else "")
     slice_t = POS // world  # packs of one rank's slice
-    slice_b = H * 2 // world
-    slot_b = MAX_INPUTS * slice_b  # one (slot, source) mailbox entry: the slices of both inputs
     pack_step = NT // slice_t  # slices between a thread's two packs
     sw0, sw1 = slice_t // 64, 2 * slice_t // 64  # waves of the shared-slice reducers (combined)
     npk = nrecv * slice_t  # packs this rank sends in phase 2
@@ -222,13 +234,13 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD, co
 
         def slot32(phase, par, src, inp):
             """Byte offset of the (slot, src, input) slice in the mailbox set of ``phase`` (0, 1) and ``par``."""
-            return (((phase * 2 + par) * MAX_SLOTS + g) * world + src) * slot_b + inp * slice_b
+            return packet_offset(phase, par, g, world, src, inp)
 
         def send_p1(kk):
             """Phase 1 of the workgroup's row ``kk``: this rank's partial slices to their owners."""
             par_k = (e0 + kk) & 1
             row_k = g + kk * i32_g
-            for i in range_constexpr(nin):
+            for i in range_constexpr(1 if pushed else nin):
                 xrow = at(inputs[i] + fx.Int64(row_k) * ROW_B, ROW_B)
                 for p in range_constexpr(PACKS):
                     v = pack(xrow, off[p])
@@ -264,11 +276,18 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD, co
             # the own slice: rank-order fp32 sum of the partials, one bf16 rounding (threads past the reducers load
             # nothing and store nothing)
             xr = at(red_base + fx.Int64(row) * ROW_B, ROW_B)
-            own_part = pack(xr, (i32_me * slice_t + idx) * 4, red_ok)
+            own_ok = red_ok
+            if const_expr(pushed):  # this rank's own shared partial is in the mailboxes too
+                own = [i32_me == s for s in range(world)]
+                roks = [red_ok & (i32_me != s) for s in range(world)]
+                own_ok = red_ok & (red_i == 0)
+                own, roks = [o & own_ok for o in own], [o | (red_ok & (red_i == 1)) for o in roks]
+            own_part = pack(xr, (i32_me * slice_t + idx) * 4, own_ok)
             raddrs = [slot32(0, par, s, red_i) + idx * 16 for s in range(world)]
-            roks = [red_ok & (i32_me != s) for s in range(world)]
+            if const_expr(not pushed):
+                roks = [red_ok & (i32_me != s) for s in range(world)]
             got = poll_all(raddrs, roks)
-            srcs = [(i32_me == s).select(own_part, got[s]) for s in range(world)]
+            srcs = [(own[s] if pushed else i32_me == s).select(own_part, got[s]) for s in range(world)]
             lo = (srcs[0] << 16).bitcast(fx.Float32)
             hi = (srcs[0] & -65536).bitcast(fx.Float32)
             for s in range_constexpr(1, world):

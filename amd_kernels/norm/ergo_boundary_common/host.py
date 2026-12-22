@@ -24,6 +24,8 @@ _ROWS = {
     (4, True): Rows((7, 288)),
     (4, False): Rows((7, 72)),
 }
+# push_shared, against the boundary that sends both partials (8 ranks)
+_PUSH_ROWS = Rows((18, 256))
 
 
 def ergo_boundary_comm(rank, group, device, *, hidden):
@@ -63,7 +65,8 @@ def allreduce_residual_norm_blocker(comm, partial, residual, post_weight, branch
     if partial.ndim != 2 or partial.shape[1] != h:
         return f"{_OP}: partial must be [rows, {h}]"
     m = partial.shape[0]
-    tensors = [partial, residual] + ([shared] if shared is not None else [])
+    sent = None if isinstance(shared, host.PushedShared) else shared  # the shared partial this call still sends
+    tensors = [partial, residual] + ([sent] if sent is not None else [])
     weights = [post_weight, branch_coef, residual_coef, next_weight]
     if shared is not None and shared_scale is not None:
         weights.append(shared_scale)
@@ -72,7 +75,7 @@ def allreduce_residual_norm_blocker(comm, partial, residual, post_weight, branch
         None if all(t.is_contiguous() and t.device == dev and tuple(t.shape) == (m, h) for t in tensors) else
         f"{_OP}: partials and residual must be contiguous [rows, {h}] on the communicator device",
         None if partial.dtype == torch.bfloat16 and residual.dtype == torch.float32
-        and (shared is None or shared.dtype == torch.bfloat16) else
+        and (sent is None or sent.dtype == torch.bfloat16) else
         f"{_OP}: partials bf16, residual fp32",
         None if shared is None or shared_scale is not None else f"{_OP}: a shared partial needs shared_scale",
         None if all(w is not None and w.numel() == h and w.dtype == torch.float32
@@ -85,4 +88,25 @@ def allreduce_residual_norm_blocker(comm, partial, residual, post_weight, branch
                                        and next_input.device == dev and tuple(next_input.shape) == (m, h)) else
         f"{_OP}: next_input must be contiguous bf16 [rows, {h}] on the communicator device",
         _ROWS[(comm.world, shared is not None)].blocker(_OP, m),
+    )
+
+
+def push_shared_blocker(comm, act, down) -> str | None:
+    """None when ``comm.push_shared(act, down)`` serves these arguments and beats the boundary that sends both partials,
+    else why not. It reads what is equal on all ranks: they decide alike."""
+    op = "push_shared"
+    if not routes.available():
+        return f"{op}: needs gfx950 with FlyDSL"
+    key = _ROUTES.owner(type(comm))
+    if key is None or not comm.bufs:
+        return f"{op}: no open boundary communicator"
+    h, w = key[0], comm.world
+    return first(
+        None if act.device == down.device == comm.device else f"{op}: act and down must be on the communicator device",
+        None if w == 8 else f"{op}: {w} ranks (the kernel takes 8)",
+        None if act.dtype == down.dtype == torch.bfloat16 and act.is_contiguous() and down.is_contiguous() else
+        f"{op}: act and down must be contiguous bf16",
+        None if act.ndim == 2 and act.shape[1] == h // w and tuple(down.shape) == (h, h // w) else
+        f"{op}: act [rows, {h // w}] and down [{h}, {h // w}]",
+        _PUSH_ROWS.blocker(op, act.shape[0]),
     )

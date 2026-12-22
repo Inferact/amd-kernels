@@ -13,6 +13,8 @@ Ergo layer's row-parallel partials fused with its sublayer boundary), keyed by (
   counts where the stock all-reduces and the separate boundary kernel are faster (`_ROWS`, from the package README:
   8 ranks with the shared expert 1-32768 rows, branch only 4-144 and 2048-32768);
   `allreduce_residual_norm_shapes`.
+- `comm.push_shared(...)`: the shared expert's down projection sent ahead of its boundary call, checked by
+  `push_shared_blocker` (`_PUSH_ROWS`).
 
 Callers import the names from the category (`amd_kernels.norm`).
 
