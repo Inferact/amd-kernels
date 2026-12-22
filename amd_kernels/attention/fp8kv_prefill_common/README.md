@@ -20,6 +20,9 @@ Keyword-only `seq_lens_host` (the blocker takes it too): host copies `(new token
 values of `cu_seqlens_q` and `seq_lens`), passed to the routed package, which may then plan one launch per sequence (the
 bf16 package does).
 
+Keyword-only `k_norm` (the blocker takes it too): a limit on the L2 norm of every key row. The bf16 package then skips
+its softmax's overflow guard wherever the limit rules an overflow out; without it (0) every tile is checked.
+
 ## Entry points
 
 - `fp8kv_prefill_common.fp8kv_prefill`: the attention; `fp8kv_prefill_blocker` (host checks), `fp8kv_prefill_shapes`.

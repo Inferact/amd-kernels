@@ -17,6 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
 from amd_kernels.common import buffer_ops
+from .op_softmax import pack_bf16
 from .pipeline import (
     _cu_load,
     _make_ws_rsrc,
@@ -219,8 +220,7 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
         inv = (fx.Float32(den) > self.c_zero_f).select(inv_rcp, self.c_zero_f)
         inv4 = fx.full(4, fx.Float32(inv), fx.Float32)
         out4 = Vec(acc * inv4, (4,), fx.Float32)
-        lo = rocdl.cvt_pk_bf16_f32(out4[0], out4[1])
-        hi = rocdl.cvt_pk_bf16_f32(out4[2], out4[3])
+        lo, hi = pack_bf16(out4[0], out4[1]), pack_bf16(out4[2], out4[3])
         return Vec.from_elements([lo, hi], fx.Int32)
 
     def store_lse(self, m_max, den):

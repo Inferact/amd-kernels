@@ -23,8 +23,6 @@ H, HKV, D, PAGE = 8, 1, 128, 32
 BLOCK_M, BLOCK_N = 256, 64
 SPLITS = (1, 2, 4, 8)
 PER_SEQUENCE_SPLITS = SPLITS + (16,)  # plan_launches: a short, long-prefix sequence alone fills more CUs
-# Lazy rescale: the running max moves only when a tile max exceeds it by more than 2^8 (P stays below 2^8 in bf16).
-RESCALE_LOG2 = 8.0
 _FIXED_TILES = 6.0  # per-workgroup fixed cost in KV-tile units
 _SPLIT_MARGIN = 0.9
 _MIN_TILES_PER_SPLIT = 8
@@ -36,7 +34,7 @@ def _module(splits: int, new_kv: bool = False):
     from .kernel import build_fp8kv_prefill_bf16mfma_module
 
     return build_fp8kv_prefill_bf16mfma_module(
-        num_heads=H, head_dim=D, num_kv_heads=HKV, rescale_threshold=RESCALE_LOG2, num_kv_splits=splits,
+        num_heads=H, head_dim=D, num_kv_heads=HKV, num_kv_splits=splits,
         block_m=BLOCK_M, new_kv=new_kv)
 
 
@@ -88,7 +86,7 @@ def v_image_bytes(num_tokens: int, num_seqs: int) -> int:
 
 def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q: int, max_seqlen_kv: int,
                   out, q_descale, k_descale, v_descale, softmax_scale: float, *, k_new=None, v_new=None,
-                  splits: int | None = None, workspace=None, v_image=None, seq_lens_host=None):
+                  splits: int | None = None, workspace=None, v_image=None, seq_lens_host=None, k_norm: float = 0.0):
     """Causal prefill attention of new tokens over their sequence's cached prefix and themselves.
 
     Args:
@@ -106,6 +104,9 @@ def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q
             ``cu_seqlens_q`` and ``seq_lens``). With them and ``splits`` None, a batch of several sequences may run as
             one launch per sequence (``plan_launches``); each sequence's output is then that of a call with it alone
             at the same split count.
+        k_norm: a limit on the L2 norm of every key row, cached (e4m3 * descale) or new; 0: none known. A model with
+            normed keys has one. A phase whose scores then cannot leave fp32's range runs without looking at its tiles'
+            sums. A limit that is too small can overflow.
     """
     assert q_descale is None, "bf16 queries take no descale"
     new_kv = k_new is not None
@@ -132,7 +133,8 @@ def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q
             for i, s in enumerate(per):
                 fp8kv_prefill(q, kv_cache, block_table[i:i + 1], cu_seqlens_q[i:i + 2], seq_lens[i:i + 1], lq[i],
                               lkv[i], out, q_descale, k_descale, v_descale, softmax_scale, k_new=k_new, v_new=v_new,
-                              splits=s, workspace=workspace, v_image=None if v_image is None else v_image[i * img:])
+                              splits=s, workspace=workspace, v_image=None if v_image is None else v_image[i * img:],
+                              k_norm=k_norm)
             return out
     if splits is None:
         splits = plan_splits(num_seqs, max_seqlen_q, max_seqlen_kv, _cu_count(q.device.index))
@@ -152,7 +154,7 @@ def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q
     mod(q.reshape(-1), base, block_table, out.reshape(-1), num_seqs, max_seqlen_q,
         cu_seqlens_q=cu_seqlens_q, seq_lens_kv=seq_lens, page_stride=kv_cache.stride(0) * kv_cache.element_size(),
         softmax_scale=softmax_scale, q_descale=k_descale, k_descale=k_descale, v_descale=v_descale,
-        workspace=workspace, stream=torch.cuda.current_stream(q.device), **extra)
+        workspace=workspace, k_norm=k_norm, stream=torch.cuda.current_stream(q.device), **extra)
     return out
 
 
