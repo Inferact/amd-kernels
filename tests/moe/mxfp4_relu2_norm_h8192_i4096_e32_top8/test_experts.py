@@ -131,6 +131,28 @@ def test_slots_and_combine(experts):
     assert cosine(combined, ref.weighted_sum(normed, wt, ids, ns.shape[0])) >= 0.999999
 
 
+@pytest.mark.parametrize("n", [40, 41, 72, 256])
+@torch.inference_mode()
+def test_combine_matches_slots_at_every_slot_count(experts, n):
+    """Tokens with 0 to 8 routed slots at random positions and weights of both signs: the fused launch's combine equals
+    the stand-alone combine of the unnormalized slots bit for bit, zero signs included. The split combine
+    (up to ``COMBINE_SPLIT_TOKENS`` tokens) sums the squares in another order: equal up to rounding."""
+    _, w, ns = experts
+    xc, xs = make_activation(n, seed=n + 21)
+    ids, wt = make_routes(n, "local", seed=n + 21)
+    g = torch.Generator(device="cuda").manual_seed(n)
+    order = torch.rand((n, 8), device="cuda", generator=g).argsort(1)
+    ids[order >= torch.arange(n, device="cuda")[:, None] % 9] = -1
+    wt = wt - 0.8
+    want = host.combine_slots(mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True), ids, wt, ns, EPS)
+    out = torch.full((n, 8192), float("nan"), dtype=torch.bfloat16, device="cuda")
+    got = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, out=out)
+    if n <= host.COMBINE_SPLIT_TOKENS:
+        assert cosine(got, want) >= 0.999999
+    else:
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
 @torch.inference_mode()
 def test_bf16_input_and_unrouted_tokens(experts):
     raw, w, ns = experts

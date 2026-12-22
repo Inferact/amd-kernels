@@ -327,8 +327,9 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     cfg = config_for(n, w.w2_rows)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
-    slots = None if ring_tables is None else torch.empty_like(topk_ids, dtype=torch.int32)
-    by_cost = ring_tables is not None and w.w2_rows and RING_COST_TOKENS[0] <= n <= RING_COST_TOKENS[1]
+    ring = ring_tables is not None
+    slots = torch.empty_like(topk_ids, dtype=torch.int32) if ring else None
+    by_cost = ring and w.w2_rows and RING_COST_TOKENS[0] <= n <= RING_COST_TOKENS[1]
     ids, wts, eids, nv = moe_sort(topk_ids, topk_weights, bm, *((x, xq, xs) if quant else ()), ne=ne,
                                   expert_offset=expert_offset, ring_tables=ring_tables, ring_layer=ring_layer,
                                   slots=slots, by_cost=by_cost)
@@ -351,9 +352,10 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     if out is None:
         out = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
     assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
+    # few of a token's slots run on one rank of the ring; without it a token may have all 8 here
     exe = compile_experts(bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, hot=bool(hot & 1),
                           nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2), split=split,
-                          w2r=int(w.w2_rows), nbw=W2R_STAGES, skip=skip)
+                          w2r=int(w.w2_rows), nbw=W2R_STAGES, skip=skip, routed=ring and cw == 1 and not split)
     _run_compiled(exe, xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), slots, out.view(-1), topk_ids.contiguous().int().view(-1),
                   topk_weights.contiguous().float().view(-1), norm_scale.view(-1), ids, wts, eids, nv,

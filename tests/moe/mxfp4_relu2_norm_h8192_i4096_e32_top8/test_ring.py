@@ -180,6 +180,31 @@ def test_ring_with_w2_rows_equals_shuffled(ring_weights, n):
     assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("n", [41, 72, 256])
+@torch.inference_mode()
+def test_ring_combine_at_every_slot_count(ring_weights, n):
+    """The ring's combine runs over a token's routed slots only: with 0 to 8 of them at random positions and weights of
+    both signs it equals the combine over all slots (no ring tables) bit for bit, zero signs included."""
+    raw, ns = ring_weights
+    hot, rank = 8, 3
+    _, slots = placement(hot, seed=n)
+    sliced, ns_ring = _rank_ring_setup(raw, ns, slots, rank, hot)
+    w = ExpertWeights.from_row_major(*sliced)
+    xc, xs = make_activation(n, seed=n + 21)
+    g = torch.Generator(device="cuda").manual_seed(n)
+    ids = torch.rand((n, BLOCK), device="cuda", generator=g).topk(8, dim=1).indices.int()
+    order = torch.rand((n, 8), device="cuda", generator=g).argsort(1)
+    ids[order >= torch.arange(n, device="cuda")[:, None] % 9] = -1
+    wt = torch.rand((n, 8), device="cuda", generator=g) * 2 - 0.8
+    want = mxfp4_experts(xc, xs, w, wt, ids, ns_ring, EPS)
+    glob = torch.where(ids < 0, ids, ids + BLOCK * rank)
+    t = tables([0] * RANKS, [[-1] * BLOCK] * RANKS, rank, 0, seed=rank)  # no copies: the rank runs its own experts
+    out = torch.full((n, ref.H), float("nan"), dtype=torch.bfloat16, device="cuda")
+    got = mxfp4_experts(xc, xs, w, wt, glob, ns_ring, EPS, out=out, expert_offset=BLOCK * rank, ring_tables=t,
+                        ring_layer=LAYER)
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
 @torch.inference_mode()
 def test_ring_return_slots_above_prefill_runs_own_experts_only(ring_weights):
     """Above ``PREFILL_ABOVE``, ``return_slots=True`` with ``ring_tables`` runs only the rank's own experts and counts
