@@ -55,5 +55,6 @@ def rmsnorm_dual_mxfp8(q, kv, q_weight, kv_weight, eps, **kwargs):
     return _DUAL.package((q.shape[1], kv.shape[1])).rmsnorm_dual_mxfp8(q, kv, q_weight, kv_weight, eps, **kwargs)
 
 
-def warmup_rmsnorm_dual_mxfp8(q_dim: int, kv_dim: int, device=None) -> None:
-    _DUAL.package((q_dim, kv_dim)).warmup_rmsnorm_dual_mxfp8(device)
+def warmup_rmsnorm_dual_mxfp8(q_dim: int, kv_dim: int, device=None, shuffled: bool = False) -> None:
+    """Compile before graph capture; ``shuffled``: also the variant that writes ``scale_shuffled``."""
+    _DUAL.package((q_dim, kv_dim)).warmup_rmsnorm_dual_mxfp8(device, shuffled=shuffled)

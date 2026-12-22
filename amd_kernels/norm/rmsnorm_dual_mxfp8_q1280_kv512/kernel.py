@@ -16,7 +16,7 @@ from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -134,8 +134,18 @@ def _xcd_row(bid, m):
     return row, k < q8 + extra.select(fx.Int32(1), fx.Int32(0))
 
 
-def compile_rmsnorm_dual_mxfp8():
-    name = "rmsnorm_dual_mxfp8_q1280_kv512"
+def _shuffled_scale_offset(row, col):
+    """Byte of E8M0 (row, col) of the [rows, 40] scales in AITER's ``shuffle_scale_a16w4(., 1, False)`` layout: per
+    32-row group and 8-column (256-K) block, dword (col % 4, row % 16) holds bytes (row % 32) // 16 +
+    2 ((col % 8) // 4)."""
+    return ((row // 32) * (32 * (Q // 32)) + (col // 8) * 256 + ((col % 4) * 16 + row % 16) * 4
+            + (row % 32) // 16 + 2 * ((col % 8) // 4))  # fmt: skip
+
+
+def compile_rmsnorm_dual_mxfp8(shuffled: bool = False):
+    """``shuffled``: the scale bytes also go, in AITER's shuffled layout, to ``arg_scale_sh`` (rows padded to 32,
+    the padding rows unwritten)."""
+    name = "rmsnorm_dual_mxfp8_q1280_kv512" + ("_ss" if shuffled else "")
 
     @fx.struct
     class Shared:
@@ -154,6 +164,7 @@ def compile_rmsnorm_dual_mxfp8():
         arg_scale: fx.Int64,  # [m, 40] u8
         arg_kvout: fx.Int64,  # [m, 512] bf16
         i32_eps: fx.Int32,  # fp32 bits
+        arg_scale_sh: fx.Int64,  # [ceil(m / 32) * 32, 40] u8, shuffled (``shuffled`` only)
     ):
         _set_fp16_ovfl()
         tx = fx.thread_idx.x
@@ -207,13 +218,14 @@ def compile_rmsnorm_dual_mxfp8():
                 arg_scale, num_records_bytes=fx.Int64(i32_m) * (Q // 32)
             )
             buffer_ops.buffer_store(codes, cr, row * (Q // 4) + tx, mask=q_act)
-            buffer_ops.buffer_store(
-                fx.Int32(sb.to(fx.Int32)).to(fx.Int8),
-                sr,
-                row * (Q // 32) + tx // 8,
-                mask=q_act & ((tx % 8) == 0),
-                offset_is_bytes=True,
-            )
+            sbyte = fx.Int32(sb.to(fx.Int32)).to(fx.Int8)
+            first = q_act & ((tx % 8) == 0)
+            buffer_ops.buffer_store(sbyte, sr, row * (Q // 32) + tx // 8, mask=first, offset_is_bytes=True)
+            if const_expr(shuffled):
+                ssr = buffer_ops.create_buffer_resource_from_addr(
+                    arg_scale_sh, num_records_bytes=fx.Int64((i32_m + 31) // 32 * 32) * (Q // 32)
+                )
+                buffer_ops.buffer_store(sbyte, ssr, _shuffled_scale_offset(row, tx // 8), mask=first, offset_is_bytes=True)
 
     @flyc.jit
     def launch_rmsnorm_dual_mxfp8(
@@ -228,10 +240,12 @@ def compile_rmsnorm_dual_mxfp8():
         i32_sq: fx.Int32,
         i32_skv: fx.Int32,
         i32_eps: fx.Int32,
+        arg_scale_sh: fx.Int64,
         stream: fx.Stream,
     ):
         kernel(
-            i32_m, i32_sq, i32_skv, arg_q, arg_kv, arg_wq, arg_wkv, arg_codes, arg_scale, arg_kvout, i32_eps
+            i32_m, i32_sq, i32_skv, arg_q, arg_kv, arg_wq, arg_wkv, arg_codes, arg_scale, arg_kvout, i32_eps,
+            arg_scale_sh,
         ).launch(grid=(fx.Int64((i32_m + 7) // 8 * 8), 1, 1), block=(448, 1, 1), stream=stream)
 
     launch_rmsnorm_dual_mxfp8.kernel_name = name

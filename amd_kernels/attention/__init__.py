@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Attention op entries: norm / RoPE / KV insert, MLA and sparse MLA decode, KDA, SWA decode, NVFP4 sparse attention,
-compressor insert, full-attention speculative verify, paged FP8-KV prefill. Callers import ops from here only (``amd_kernels/README.md``, "Op entries"); each family's
+"""Attention op entries: norm / RoPE / KV insert, a query projection with its RoPE / e4m3 epilogue, MLA and sparse MLA
+decode, KDA, SWA decode, NVFP4 sparse attention, compressor insert, full-attention speculative verify, paged FP8-KV
+prefill. Callers import ops from here only (``amd_kernels/README.md``, "Op entries"); each family's
 ``__all__`` is re-exported."""
 
 from amd_kernels.routes import available
@@ -13,6 +14,7 @@ from . import (  # noqa: F401
     gemma_norm_rope_insert_common,
     kda_common,
     mla_decode_common,
+    mxfp8_q_rope_fp8_kv_insert_common,
     norm_rope_insert_common,
     norm_rope_nvfp4_insert_common,
     nvfp4_sparse_attention_common,
@@ -27,6 +29,7 @@ from .fp8kv_prefill_common import *  # noqa: F403
 from .gemma_norm_rope_insert_common import *  # noqa: F403
 from .kda_common import *  # noqa: F403
 from .mla_decode_common import *  # noqa: F403
+from .mxfp8_q_rope_fp8_kv_insert_common import *  # noqa: F403
 from .norm_rope_insert_common import *  # noqa: F403
 from .norm_rope_nvfp4_insert_common import *  # noqa: F403
 from .nvfp4_sparse_attention_common import *  # noqa: F403
@@ -43,6 +46,7 @@ __all__ = sorted({
     *gemma_norm_rope_insert_common.__all__,
     *kda_common.__all__,
     *mla_decode_common.__all__,
+    *mxfp8_q_rope_fp8_kv_insert_common.__all__,
     *norm_rope_insert_common.__all__,
     *norm_rope_nvfp4_insert_common.__all__,
     *nvfp4_sparse_attention_common.__all__,

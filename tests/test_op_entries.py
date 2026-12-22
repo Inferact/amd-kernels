@@ -100,6 +100,9 @@ def test_uncovered_keys_decline_with_a_reason():
         attention.sparse_mla_decode_blocker(meta(4, 128, 512), meta(8, 64, 512)),
         attention.rope_fp8_kv_insert_blocker(meta(4, 64, 576), None, None, meta(8, 64, 576), None, None,
                                              meta(16, 64, dtype=torch.float32)),
+        attention.mxfp8_q_rope_fp8_kv_insert_blocker(meta(4, 1280, dtype=F8), meta(32, 40, dtype=U8), None, None, None,
+                                                     meta(4, 64, 576, dtype=F8), None, None, None,
+                                                     meta(16, 64, dtype=torch.float32)),
         attention.compressor_insert_blocker(meta(4, 1024, dtype=torch.float32), *[None] * 7, meta(8, 64, 448), None,
                                             meta(16, 64), None, meta(128, 448), None, None, meta(8, 4352), None,
                                             meta(16, 64), 2),
@@ -162,6 +165,20 @@ def test_limits_decline(stub):
     assert ep(6, 48, 1024) is None
     assert ep(3, 16, 1024) is None
     assert postmix(192, 2304, routed=True) is None
+
+
+def test_mxfp8_q_rope_fp8_kv_insert_rows_and_scale_layout(stub):
+    def blocker(m, scale_rows=None):
+        return attention.mxfp8_q_rope_fp8_kv_insert_blocker(
+            meta(m, 1280, dtype=F8), meta(scale_rows or (m + 31) // 32 * 32, 40, dtype=U8), None, None, None,
+            meta(m, 64, 512, dtype=F8), None, None, None, meta(16, 64, dtype=torch.float32))
+
+    assert [m for m in (1, 79, 80, 256, 257, 287, 288, 666, 1024, 1025) if blocker(m) is None] == [80, 256, 288, 666,
+                                                                                                   1024]
+    assert "shuffled" in blocker(666, scale_rows=666)
+    attention.mxfp8_q_rope_fp8_kv_insert(meta(612, 1280, dtype=F8), meta(640, 40, dtype=U8), 1, 2, 3,
+                                         meta(612, 64, 512, dtype=F8), 4, 5, 6, meta(16, 64, dtype=torch.float32), 7, 8)
+    assert [c[0] for c in stub.calls] == ["mxfp8_q_rope_fp8_kv_insert"]
 
 
 def test_entries_route_to_the_shape_package(stub):
