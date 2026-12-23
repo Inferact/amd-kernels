@@ -3,7 +3,7 @@
 import pytest
 import torch
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import mhc_post_pre_rmsnorm, pack_gate_weight, warmup_mhc_post_pre_rmsnorm
-from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.host import _config
+from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.host import CHUNKS, _config
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.reference import (
     dequantize_mxfp8,
     mhc_post_pre_rmsnorm_reference,
@@ -103,10 +103,10 @@ def test_aux_mean(m):
     assert same(out[:5], run(d))
 
 
-def _repeats(m, post=False, n=3, **kw):
-    """The seam with a carried pre gate, MXFP8 on (without the post-mix: the Engram layers' attention seam): bitwise
-    equal over n repeats of the same inputs."""
-    d = make(m, post=post, pre=True)
+def _repeats(m, post=False, n=3, pre=True, **kw):
+    """The seam with a carried pre gate (``pre``), MXFP8 on (without the post-mix: the Engram layers' attention seam):
+    bitwise equal over n repeats of the same inputs."""
+    d = make(m, post=post, pre=pre)
     out = run(d, quant=True, **kw)
     torch.cuda.synchronize()
     return all(same(run(d, quant=True, **kw), out) for _ in range(n))
@@ -132,9 +132,33 @@ def test_post_aux_repeat(m):
     assert _repeats(m, post=True, aux_mean=True)
 
 
+@pytest.mark.parametrize("aux", (False, True))
+@pytest.mark.parametrize("m", (512, 720))
+def test_nopost_ident_repeat_large_m(m, aux):
+    """Without a pre_mix (collapse is stream 0) the no-post call repeats in every tier, and mhc_common serves it: the
+    #77 guard keys on a carried (non-None) pre_mix only."""
+    from amd_kernels.norm import mhc_post_pre_rmsnorm_blocker
+
+    reason = mhc_post_pre_rmsnorm_blocker(torch.empty(m, 4, H, dtype=torch.bfloat16, device="meta"), aux_mean=aux)
+    assert reason is None or "#77" not in reason
+    assert _repeats(m, pre=False, aux_mean=aux)
+
+
+def test_nopost_pre_limit_is_the_one_chunk_tier_edge():
+    """mhc_common's row limit for the no-post call with a carried pre gate is the last row count of the tiers with one
+    chunk per wave."""
+    from amd_kernels.norm.mhc_common.host import _NOPOST_PRE_MAX_ROWS as limit
+
+    def chunks_per_wave(m):
+        _, ks, waves = _config(m)
+        return CHUNKS // ks // waves
+
+    assert all(chunks_per_wave(m) == 1 for m in range(1, limit + 1)) and chunks_per_wave(limit + 1) > 1
+
+
 @pytest.mark.xfail(strict=True, reason="known defect: without the post-mix, the seam with a carried pre gate does not "
-                                       "repeat in the tiers with 4-5 chunks per wave (from 385 rows); mhc_common "
-                                       "declines that call there")
+                                       "repeat in the tiers with 4-5 chunks per wave; mhc_common declines that call "
+                                       "there (_NOPOST_PRE_MAX_ROWS)")
 @pytest.mark.parametrize("aux", (False, True))
 @pytest.mark.parametrize("m", (512, 576, 720))
 def test_nopost_pre_repeat_kernel_large_m(m, aux):

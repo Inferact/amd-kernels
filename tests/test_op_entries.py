@@ -162,6 +162,7 @@ def test_limits_decline(stub):
                                              aux_mean=True) is None
     assert norm.mhc_post_pre_rmsnorm_blocker(meta(385, 4, 5120), pre_mix=pre, sublayer_out=meta(385, 5120),
                                              aux_mean=True) is None
+    assert norm.mhc_post_pre_rmsnorm_blocker(meta(385, 4, 5120), aux_mean=True) is None  # no pre_mix: collapse stream 0
     assert "requests" in sampling.rejection_sample_blocker(None, meta(1025, 5, 129280), None, None, meta(1025), None,
                                                            None)
     assert "rows" in sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None,
