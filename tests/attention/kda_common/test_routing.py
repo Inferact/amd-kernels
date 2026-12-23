@@ -76,6 +76,7 @@ IDS = [o[0] for o in OPS]
 @pytest.fixture
 def gfx950(monkeypatch):
     monkeypatch.setattr(routes, "available", lambda: True)
+    monkeypatch.setattr(routes, "compute_units", lambda: routes.FULL_CUS)
 
 
 def call(fn, a):

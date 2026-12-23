@@ -30,6 +30,12 @@ ROUTES = {
 }
 
 
+@pytest.fixture(autouse=True)
+def no_gpu(monkeypatch):
+    """The routes as without a GPU, whatever CU count the machine's has."""
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: None)
+
+
 def meta(*shape, dtype=torch.bfloat16):
     return torch.empty(shape, dtype=dtype, device="meta")
 
