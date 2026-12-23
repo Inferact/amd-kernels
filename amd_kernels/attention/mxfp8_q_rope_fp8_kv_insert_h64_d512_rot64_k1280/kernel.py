@@ -332,13 +332,15 @@ class StoreQRopeLds(StoreCLds):
 
 
 def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = False, grid_max: int = GRID_MAX,
-                        one_round: bool = False):  # fmt: skip
+                        one_round: bool = False, xcd_remap: bool = True):  # fmt: skip
     """The GEMM + epilogue over the work items ``(tile_off, n_work)`` of the 256x256 parent grid (as
     ``mxfp8_gemm_4wave.compile_mxfp8_gemm_4w``; ``tiles`` = (n_a, n_b) per wave quadrant); ``top``: only the
     sub-tiles of a parent's first 128 rows are work items (a row range of at most 128 rows); ``block_size``: cache
     rows per page. The code stores are non-temporal (-2.6 us at 666 rows against cached stores). ``one_round``: a
-    launch of at most ``grid_max`` work items and ``4 * grid_max`` KV rows, ``R`` unused (module docstring)."""
-    use_xcd_remap = True
+    launch of at most ``grid_max`` work items and ``4 * grid_max`` KV rows, ``R`` unused (module docstring).
+    ``xcd_remap``: the parent tiles in ``_xcd_swizzle``'s order, else row-major (workgroup w on XCD w % 8 walks the
+    tiles w, w + grid, ...)."""
+    use_xcd_remap = xcd_remap
     N_TILES_A, N_TILES_B = tiles
     assert N_TILES_A in (2, 4) and N_TILES_B in (2, 4)
     BLOCK_M = 64 * N_TILES_A
@@ -366,7 +368,7 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
     name = (f"mxfp8_q_rope_fp8_kv_insert_h{H}_d{D}_rot{ROT}_k{K}_p{BS}" + ("_top" if top else "")
             + ("" if grid_max == GRID_MAX else f"_g{grid_max}")
             + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else "")
-            + ("_r1" if one_round else ""))  # fmt: skip
+            + ("_r1" if one_round else "") + ("" if xcd_remap else "_x0"))  # fmt: skip
     ONE_ROUND = one_round
     assert not one_round or UNROLL == 2, UNROLL
     SCALE_SLOTS = _SCALE_SLOTS

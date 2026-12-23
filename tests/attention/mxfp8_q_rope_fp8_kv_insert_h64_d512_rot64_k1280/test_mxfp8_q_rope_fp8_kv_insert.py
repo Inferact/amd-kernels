@@ -27,7 +27,8 @@ BS = 32
 CS_ROWS = 8192
 # every launch plan and its edges: 128x128 top halves to 128 rows, 128x256 to 256, 256x256 to 512, 128x256 in three
 # rounds to 768, 256x256 in two rounds above; prefill steps (many rounds, a partial last M tile)
-ROWS = (1, 16, 31, 64, 255, 256, 257, 324, 432, 512, 513, 576, 612, 640, 641, 666, 720, 768, 769, 1024, 2049, 15744)
+ROWS = (1, 16, 31, 64, 255, 256, 257, 324, 432, 512, 513, 576, 612, 640, 641, 666, 720, 768, 769, 1024, 2049, 8192,
+        15744, 16385)
 # the one-round plan edges (128 / 129, 256 / 257, 512 / 513 rows) and multi-round launches
 EDGE_ROWS = (1, 128, 129, 256, 257, 288, 512, 513, 666, 1024)
 REPEAT_ROWS = (324, 384, 432, 512, 576, 612, 640, 666, 720, 768)
@@ -234,7 +235,7 @@ def scenario():
     MlirCompiler.compile = spy
     w = Weight()
     bad = []
-    for m in (8, 300, 600, 700, 1024, 1, 513):
+    for m in (8, 300, 600, 700, 1024, 1, 513, 2049):
         before = len(late)
         run(w, make(m))
         if len(late) > before:

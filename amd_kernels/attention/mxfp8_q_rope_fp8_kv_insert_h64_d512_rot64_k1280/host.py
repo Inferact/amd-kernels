@@ -15,9 +15,15 @@ H, D, ROT, N, K = _kernel.H, _kernel.D, _kernel.ROT, _kernel.N, _kernel.K
 SCALE_COLS = K // 32
 
 
+# launches of more than one round of 256x256 tiles walk them row-major (no XCD remap) at these rows: 8192 rows 390 ->
+# 318 us, 15744 627 -> 622, 16384 689 -> 646; the remap stays at 769-1024 (equal) and above (24576: 1012 vs 1029)
+ROW_MAJOR_ROWS = (1025, 16384)
+
+
 @functools.cache
-def _gemm_exe(tiles: tuple, top: bool, block_size: int, one_round: bool):
-    return _kernel.compile_q_rope_gemm(tiles=tiles, top=top, block_size=block_size, one_round=one_round)
+def _gemm_exe(tiles: tuple, top: bool, block_size: int, one_round: bool, xcd_remap: bool):
+    return _kernel.compile_q_rope_gemm(tiles=tiles, top=top, block_size=block_size, one_round=one_round,
+                                       xcd_remap=xcd_remap)  # fmt: skip
 
 
 class Launch(NamedTuple):
@@ -102,10 +108,11 @@ def _mxfp8_q_rope_fp8_kv_insert(
     # one round: a workgroup per work item, a KV row per wave, no side buffer
     assert not one_round or n <= _kernel._N_WAVES * ln.n_work, (n, ln)
     side = torch.empty(1 if one_round else n * H * ROT, dtype=torch.bfloat16, device=codes.device)
+    xcd_remap = one_round or not ROW_MAJOR_ROWS[0] <= n <= ROW_MAJOR_ROWS[1]
     i8 = lambda t: t.view(torch.int8).reshape(-1)  # noqa: E731
     u8 = lambda t: t.view(torch.uint8).reshape(-1)  # noqa: E731
     _run_compiled(
-        _gemm_exe(ln.tiles, ln.top, kv_cache.shape[1], one_round), i8(codes), i8(weight), i8(q_fp8), side,
+        _gemm_exe(ln.tiles, ln.top, kv_cache.shape[1], one_round, xcd_remap), i8(codes), i8(weight), i8(q_fp8), side,
         u8(scale), u8(weight_scale), q_scale_inv.view(-1), n, 0, ln.n_work, kv.data_ptr(), positions.data_ptr(),
         cos_sin_cache.data_ptr(), slot_mapping.data_ptr(), kv_cache.data_ptr(), kv_scale.data_ptr(),
         cos_sin_cache.shape[0], n, n if n_insert is None else n_insert, kv_cache.stride(0) * kv_cache.element_size(),
@@ -119,8 +126,8 @@ def _mode(codes, scale, weight, weight_scale, kv, q_fp8, kv_cache, *args, **kwar
     return (kv_cache.shape[1],)
 
 
-# one row count per launch plan (``plan``)
-_SIZES = (128, 256, 512, 768, 1024)
+# one row count per launch plan (``plan``) and tile order (``ROW_MAJOR_ROWS``)
+_SIZES = (128, 256, 512, 768, 1024, 2048)
 
 
 def _inputs(mode, n, codes, scale, weight, weight_scale, kv, q_fp8, kv_cache, slot_mapping, positions, cos_sin_cache,
