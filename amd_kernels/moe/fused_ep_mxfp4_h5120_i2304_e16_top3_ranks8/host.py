@@ -19,6 +19,7 @@ ND = 128  # dispatch workgroups per rank
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weights for an expert with several blocks, waves per
 # workgroup, persistent workgroups); tiles as moe/mxfp4_h5120_i2304_e48_top6 (its benchmark sweeps)
+# 640: the 64-row tier is 10-30 us faster than the 128-row one at 448-640 tokens (8 ranks, uniform and zipf 1.2)
 DISPATCH = (
     (2, (16, 4, 3, 2, 0, 256, 4, 0, False, 4, 256)),
     (8, (16, 4, 3, 4, 0, 256, 4, 0, False, 4, 256)),
@@ -31,9 +32,9 @@ DISPATCH = (
 
 def sized_tokens(m: int, rows_hint=None) -> int:
     """The token count the tiles are sized for: twice ``m`` up to 640 (the rank that owns hot experts receives more
-    rows than its tokens' share), at least ``rows_hint``. Measured on 8 ranks: from 9 tokens the 32-row tier is up to 8 us
-    slower than the 16-row one when routing is uniform (T 20-40) and 25-50 % faster under zipf routing (T 40-160); from
-    49 tokens the 8-wave 64-row tier costs 4 % uniform and saves 7 % (zipf) and 21 % (hot) at T 80."""
+    rows than its tokens' share), at least ``rows_hint``. Measured on 8 ranks: from 9 tokens the 32-row tier is up to 8
+    us slower than the 16-row one when routing is uniform (T 20-40) and 25-50 % faster under zipf routing (T 40-160);
+    from 49 tokens the 8-wave 64-row tier costs 4 % uniform and saves 7 % (zipf) and 21 % (hot) at T 80."""
     s = max(m, min(2 * m, DISPATCH[-2][0]), min(rows_hint or 0, MAX_TOKENS), 1)
     if m > 8:
         s = max(s, DISPATCH[3][0])
