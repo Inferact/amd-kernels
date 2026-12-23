@@ -23,6 +23,9 @@ one `epr` for all ranks, one node, one call in flight per device, every rank cal
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
   process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows.
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
+- `ExpertParallel.shared_up_weights` and the call's `shared_up`: on 8 ranks the workgroups that wait for the ranks' rows also
+  compute a shared expert's `relu(x @ W.T)^2` (8192 -> 8192, MXFP8 in, weights and out) on the rank's own bf16 rows;
+  `serves_shared_up(rows)` says where that is faster than launches of its own (256 to 1024 tokens a rank).
 
 `host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count; `rows_hint` sizes the tiles for a larger
 count (a rank idle in this call still receives the busy ranks' routes: serving passes the mean count over the ranks).
@@ -57,4 +60,4 @@ torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096
 PYTHONPATH=. torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/sweep_dispatch.py
 ```
 
-Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`); the package's tests take ~9 min.
+Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`); the package's tests take ~13 min.

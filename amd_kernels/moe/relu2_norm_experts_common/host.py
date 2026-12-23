@@ -162,9 +162,11 @@ def relu2_norm_expert_parallel(rank: int, world: int, group, device, *, hidden: 
                                experts_per_rank: int = 32, max_tokens: int = 1024, push: bool = True):  # fmt: skip
     """One rank's fused EP MoE (IPC pool, control words, scratch): a collective, created on every rank before graph
     capture, one per process for every layer. ``ep(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out=None,
-    rows_hint=None, fp8_return=False)`` runs a layer (``w`` from ``relu2_norm_expert_weights``); ``ep.warm_up(w)``
-    compiles every token tier (a collective). ``push`` False, the same on every rank, where no call returns enough bf16
-    rows to push them from movers (decode only, MXFP8 returns): an 8-rank pool then holds no staging rows (256 MiB)."""
+    rows_hint=None, fp8_return=False, shared_up=None)`` runs a layer (``w`` from ``relu2_norm_expert_weights``);
+    ``ep.warm_up(w)`` compiles every token tier (a collective). ``shared_up`` from ``ep.shared_up_weights``: the call
+    also computes the shared expert's up projection, where ``ep.serves_shared_up(rows)``. ``push`` False, the same on
+    every rank, where no call returns enough bf16 rows to push them from movers (decode only, MXFP8 returns): an 8-rank
+    pool then holds no staging rows (256 MiB)."""
     key = (world, hidden, inter, top_k)
     return _FUSED_EP.package(key).ExpertParallel(rank, world, group, device, epr=experts_per_rank, push=push)
 

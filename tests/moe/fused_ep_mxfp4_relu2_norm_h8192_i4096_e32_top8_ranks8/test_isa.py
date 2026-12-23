@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The 8-wave tier (every rank with more than 48 tokens), in the shuffled and row weight layouts, with the MXFP8 return,
-and with 41 experts a rank in the row layout: no ``s_waitcnt vmcnt`` sits between the GEMM2 epilogue's remote row stores
+and with 41 experts a rank in the row layout, two builds with the shared expert's up projection: no
+``s_waitcnt vmcnt`` sits between the GEMM2 epilogue's remote row stores
 (such a wait holds the workgroup until the earlier stores' remote acknowledgements arrive; the compiler places one there
 when a returning load is still pending where the tile's two weight-cache copies split, so nothing returning is issued
 before that split); the scalar READY poll reloads the counter inside its spin loop (a reload hoisted out of the loop
@@ -25,8 +26,9 @@ from pathlib import Path
 import pytest
 import torch
 
-# (w2 rows, MXFP8 return, experts a rank)
-BUILDS = ((False, False, 32), (True, False, 32), (False, True, 32), (True, False, 41))
+# (w2 rows, MXFP8 return, experts a rank, the shared expert's up projection inside)
+BUILDS = ((False, False, 32, False), (True, False, 32, False), (False, True, 32, False), (True, False, 41, False),
+          (False, False, 32, True), (True, False, 32, True))
 
 
 def require_gfx950():
@@ -41,12 +43,12 @@ def _launchers():
     from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8.kernel import compile_fused
 
     out = []
-    for w2r, fp8, epr in BUILDS:
+    for w2r, fp8, epr, up in BUILDS:
         bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = host.config_for(host.MAX_TOKENS, w2r)
         assert nwv == 8
         out.append(compile_fused(world=8, epr=epr, nd=host.ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1, tn2=tn2,
                                  pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=True, fp8_ret=fp8, w2r=int(w2r),
-                                 sq_from=host.SQ_FROM, send_from=host.SEND_FROM))
+                                 sq_from=host.SQ_FROM, send_from=host.SEND_FROM, shared_up=up))
     return out
 
 
@@ -238,7 +240,7 @@ def test_8wave_gemm2_codegen_properties(tmp_path):
                FLYDSL_RUNTIME_ENABLE_CACHE="0")
     module = "tests.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8.test_isa"
     subprocess.run([sys.executable, "-m", module], cwd=root, env=env, check=True)
-    for (_, fp8, _), exe in zip(BUILDS, _launchers()):
+    for (_, fp8, _, _), exe in zip(BUILDS, _launchers()):
         isa = sorted(glob.glob(f"{tmp_path}/{exe.kernel_name}/*final_isa*.s") or
                      glob.glob(f"{tmp_path}/{exe.kernel_name}/*.s"))
         assert isa, exe.kernel_name
@@ -269,5 +271,5 @@ if __name__ == "__main__":
 
     d = torch.zeros(1 << 20, dtype=torch.uint8, device="cuda")
     for exe in _launchers():
-        _run_compiled(exe, d, d, d, d, d, d, d, d, d, d, d, d, d, d, 0, 1024, 1024, 0, *[0] * 16,
+        _run_compiled(exe, d, d, d, d, d, d, d, d, d, d, d, d, d, d, 0, 1024, 1024, 0, *[0] * 20,
                       torch.cuda.current_stream())

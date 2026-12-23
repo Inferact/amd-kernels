@@ -1739,10 +1739,206 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, sq_from=0):
     return dispatch
 
 
+UP_BM, UP_TN, UP_RING, UP_PF = 64, 512, 4, 2  # the shared up tile: rows, columns, LDS ring stages, weight steps ahead
+UP_BLOCKS = TM // UP_BM
+LOC_UP = 3072  # LOC words: the quantize counters of the shared up projection's row blocks, 16 words apart
+
+
+def _mfma_fp8(a, b, acc, sa, sb, byte):
+    """Scaled 16x16x128 MFMA, FP8 weights (operand A) x FP8 activations: output ``[weight column, row]``; ``byte``
+    picks the K step's byte of both scale words."""
+    c = Vec.filled(4, 0.0, fx.Float32) if acc is None else acc
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    r = fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+        T.vec(4, T.f32), [_raw(a), _raw(b), _raw(c), 0, 0, byte, _raw(sa), byte, _raw(sb)])
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    return r
+
+
+@functools.cache
+def _shared_up_phase(*, nt, groups):
+    """The shared expert's up projection on the workgroups that do not dispatch, while they wait for the ranks' rows:
+    ``up(base, w, m, X, sx, sw, sws, so, loc)`` of waiting workgroup ``w`` (0 .. ``groups`` - 1). The first 128 quantize
+    rows ``8 w`` .. ``8 w + 7`` of the bf16 input to MXFP8 (``sx``: codes, then from ``TM * H`` the e8m0 scales, ordered
+    as ``sws``). The 256 tiles of ``relu(x W^T)^2``, 64 rows x 512 columns each, requantized to MXFP8 at ``so`` (codes,
+    then from ``TM * H`` row-major scales), are split over the 8 XCDs by weight columns, 32 each, and dealt to the XCD's
+    workgroups in turn, so that an XCD's workgroups read the same one or two weight tiles together; a tile waits for the
+    8 workgroups that quantize its rows. ``sw``: fp8 weights ``[8192, 8192]`` in AITER's ``shuffle_weight`` (16, 16)
+    layout; ``sws``: their e8m0 scales ``[8192, 16, 4, 4]`` (column, 512-K group, 32-K block of a K step, K step:
+    ``host.ExpertParallel.shared_up_weights``). Rows from ``m`` on are not stored. ``loc``: the block counters (reset by
+    the call's last workgroup)."""
+    bm, tn, nbuf, pf = UP_BM, UP_TN, UP_RING, UP_PF
+    nwv = nt // 64
+    ni, mr, kt = tn // (16 * nwv), bm // 16, H // 128
+    pitch = bm * 128
+    assert groups % XCDS == 0 and 8 * UP_BLOCKS <= groups <= 256
+    assert nwv == 8 and ni == 4 and mr == 4 and pitch == nt * 16 and kt % 4 == 0
+    sc_rounds = bm * (H // 32) // 16 // nt
+    lds = nbuf * pitch + bm * (H // 32)
+    st_kw = {"cache_modifier": SC1}
+
+    @flyc.jit
+    def up(base, w, m, X, sx, sw, sws, so, loc):
+        tx = fx.thread_idx.x
+        lane, wave = tx % 64, tx // 64
+        l16, q16 = lane % 16, lane // 16
+        x8 = w % 8
+        xr = buffer_ops.create_buffer_resource(X, max_size=False, num_records_bytes=m * H * 2)
+        ar = buffer_ops.create_buffer_resource_from_addr(sx, num_records_bytes=TM * H)
+        sr = buffer_ops.create_buffer_resource_from_addr(sx + fx.Int64(TM * H), num_records_bytes=TM * (H // 32))
+        wr = buffer_ops.create_buffer_resource_from_addr(sw, num_records_bytes=H * H)
+        ws = buffer_ops.create_buffer_resource_from_addr(sws, num_records_bytes=H * (H // 32))
+        qr = buffer_ops.create_buffer_resource_from_addr(so, num_records_bytes=TM * H)
+        ss = buffer_ops.create_buffer_resource_from_addr(so + fx.Int64(TM * H), num_records_bytes=TM * (H // 32))
+        if (w < 8 * UP_BLOCKS) & ((w // 8) * bm < m):
+            # ---- the workgroup's 8 rows to MXFP8: a thread has 16 columns of each row (the dispatch's quantization)
+            raws = [[Vec(buffer_ops.buffer_load(xr, ((w * 8 + r) * H + tx * 16) // 2 + 4 * h, vec_width=4, dtype=fx.Int32))
+                     for h in range_constexpr(2)] for r in range_constexpr(8)]
+            for r in range_constexpr(8):
+                v = []
+                for h in range_constexpr(2):
+                    for j in range_constexpr(4):
+                        dw = fx.Int32(raws[r][h][j])
+                        v += [(dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)]
+                amax = fx.math.absf(v[0])
+                for j in range_constexpr(1, 16):
+                    z = fx.math.absf(v[j])
+                    amax = (amax > z).select(amax, z)
+                z = amax.shuffle_xor(1, 64)
+                amax = (amax > z).select(amax, z)
+                e = _e8m0(amax)
+                scale = (e << 23).bitcast(fx.Float32)
+                q = [_fp8(_fp8(fx.Int32(0), v[4 * g], v[4 * g + 1], scale, False), v[4 * g + 2], v[4 * g + 3], scale, True)
+                     for g in range_constexpr(4)]
+                e1, e2, e3 = e.shuffle_xor(8, 64), e.shuffle_xor(16, 64), e.shuffle_xor(24, 64)  # the next 3 K steps'
+                word = (e & 255) | ((e1 & 255) << 8) | ((e2 & 255) << 16) | ((e3 & 255) << 24)
+                buffer_ops.buffer_store(Vec.from_elements(q, fx.Int32), ar, ((w * 8 + r) * H + tx * 16) // 4, **st_kw)
+                buffer_ops.buffer_store(word, sr, (w * 8 + r) * (H // 128) + (tx // 32) * 4 + (tx % 8) // 2,
+                                        mask=((tx // 8) % 4 == 0) & (tx % 2 == 0), **st_kw)
+            _signal(loc + fx.Int64(LOC_UP + 16 * (w // 8)) * 4)
+        # ---- the workgroup's share of the XCD's 32 tiles: tile t = row block t % 16 of column tile x8 + 8 (t // 16)
+        sc0 = base + nbuf * pitch
+        t = w // XCDS
+        while t < 2 * UP_BLOCKS:
+            blk = t % UP_BLOCKS
+            if blk * bm < m:
+                _await(loc + fx.Int64(LOC_UP + 16 * blk) * 4, fx.Int32(8), fx.Int32(0), nap=1)
+                r0 = blk * bm
+                # stage slot ``wave``: row tile, K half
+                a_src = (r0 + (wave // 2) * 16 + l16) * H + (wave % 2) * 64 + q16 * 16
+                sc_src = []
+                for q in range_constexpr(sc_rounds):
+                    n = (wave + nwv * q) * 64 + lane
+                    sc_src.append((r0 + n // 16) * (H // 32) + ((n % 16) ^ ((n // 16) % 16)) * 16)
+                col = (x8 + XCDS * (t // UP_BLOCKS)) * tn + wave * (16 * ni)
+                wd = (col * H + q16 * 256 + l16 * 16) // 4
+                swd = (col + l16) * (H // 128) + q16
+
+                def issue(k):
+                    _dma(ar, base + (k % nbuf) * pitch + wave * 1024, a_src, k * 128)
+                    if const_expr(k == 0):
+                        for q in range_constexpr(sc_rounds):
+                            _dma(sr, sc0 + (q * nwv + wave) * 1024, sc_src[q], 0)
+                    fx.rocdl.asyncmark()
+
+                def frag(k, mi):
+                    st = base + (k % nbuf) * pitch
+                    return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
+
+                def a_scales(g):
+                    """Per row tile the word whose byte ``i`` is the lane group's scale of K step ``4 g + i``: chunk ``g``
+                    of the row, at chunk position ``g ^ (row % 16)``, so 16 rows read from 16 bank groups."""
+                    b0 = sc0 + l16 * (H // 32) + (_pin(l16 * 16) ^ (g * 16)) + q16 * 4
+                    return [fx.Int32(llvm.load(T.i32, _lds_ptr(b0, mi * 16 * (H // 32)), alignment=4))
+                            for mi in range_constexpr(mr)]
+
+                def b_scales(g):
+                    return [fx.Int32(buffer_ops.buffer_load(ws, swd, vec_width=1, dtype=fx.Int32,
+                                                            soffset_bytes=j * 16 * (H // 32) + g * 16))
+                            for j in range_constexpr(ni)]
+
+                def weights(k, j):
+                    return _load8(wr, wd, j * H * 16 + k * 2048, plane=1024)
+
+                for k in range_constexpr(nbuf - 1):
+                    issue(k)
+                sb_next = [b_scales(0)]
+                ring = [[weights(k, j) for j in range_constexpr(ni)] for k in range_constexpr(pf)]
+                fx.rocdl.wait_asyncmark(nbuf - 2)
+                fx.gpu.barrier()
+                nxt = frag(0, 0)
+                sa_next = a_scales(0)
+                issue(nbuf - 1)
+                acc = [[None] * ni for _ in range(mr)]
+                sa = sb = None
+                for k in range_constexpr(kt):
+                    bb = ring.pop(0)
+                    if const_expr(k % 4 == 0):
+                        sa, sb = sa_next, sb_next.pop(0)
+                    pcs, got = [], [None] * ni
+                    if const_expr(k + pf < kt):
+                        if const_expr((k + pf + 1) % 4 == 0 and k + pf + 1 < kt):
+                            # the next scale group ahead of the last weights of this one: in order, it is there first
+                            sb_next.append(b_scales((k + pf + 1) // 4))
+                        for j in range_constexpr(ni):
+                            def load(j=j):
+                                got[j] = weights(k + pf, j)
+                            pcs.append(load)
+                    n_mfma = 0
+                    for mi in range_constexpr(mr):
+                        cur = nxt
+                        if const_expr(mi + 1 < mr):
+                            nxt = frag(k, mi + 1)
+                        elif const_expr(k + 1 < kt):
+                            if const_expr(k % 4 == 3):
+                                sa_next = a_scales((k + 1) // 4)
+                            fx.rocdl.wait_asyncmark(min(nbuf - 2, kt - 2 - k))
+                            fx.rocdl.s_waitcnt(lgkmcnt=0)
+                            fx.gpu.barrier()
+                            nxt = frag(k + 1, 0)
+                            if const_expr(k + nbuf < kt):
+                                issue(k + nbuf)
+                        for j in range_constexpr(ni):
+                            if len(pcs) > 0 and n_mfma % 4 == 0:
+                                pcs.pop(0)()
+                            n_mfma += 1
+                            acc[mi][j] = _mfma_fp8(bb[j], cur, acc[mi][j], sb[j], sa[mi], k % 4)
+                    if const_expr(k + pf < kt):
+                        ring.append(got)
+                flat = _hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
+                for mi in range_constexpr(mr):
+                    row = r0 + mi * 16 + l16
+                    vals = [Vec(flat[mi * ni + j]) for j in range_constexpr(ni)]
+                    for g in range_constexpr(ni // 2):
+                        y = [[_relu2(fx.Float32(vals[2 * g + h][v])) for v in range_constexpr(4)]
+                             for h in range_constexpr(2)]
+                        amax = y[0][0]
+                        for h in range_constexpr(2):
+                            for v in range_constexpr(4):
+                                amax = (amax > y[h][v]).select(amax, y[h][v])
+                        for sh in range_constexpr(2):
+                            z = amax.shuffle_xor(16 << sh, 64)
+                            amax = (amax > z).select(amax, z)
+                        e = _e8m0(amax)
+                        scale = (e << 23).bitcast(fx.Float32)
+                        for h in range_constexpr(2):
+                            pk = _fp8(_fp8(fx.Int32(0), y[h][0], y[h][1], scale, False), y[h][2], y[h][3], scale, True)
+                            buffer_ops.buffer_store(pk, qr, (row * H + col + (2 * g + h) * 16 + q16 * 4) // 4, mask=row < m)
+                        buffer_ops.buffer_store(e.to(fx.Int8), ss, row * (H // 32) + col // 32 + g, offset_is_bytes=True,
+                                                mask=(row < m) & (q16 == 0))
+            # every wave has read its last stage before the next tile's first one lands in the ring
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.gpu.barrier()
+            t = t + groups // XCDS
+        fx.rocdl.s_waitcnt(vmcnt=0)
+
+    return up, lds
+
+
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, fp8_ret=False,
-                  w2r=0, sq_from, push=True, send_from=0):
+                  w2r=0, sq_from, push=True, send_from=0, shared_up=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine.
     ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``). On the 8-wave tier every work item comes from its XCD's
     queue (item ``8 k + xcd``), and expert e's GEMM2 tiles are rotated by e: each (expert, column tile) of the
@@ -1757,7 +1953,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     8-wave tier with ``send_from`` > 0: on a rank with ``m >= send_from`` the first ``SENDERS`` workgroups run the
     dispatch's ``nd`` parts, ``nd // SENDERS`` each in turn. On long calls few senders deliver a rank's rows sooner than
     ``nd`` do, and the launch's other memory accesses are faster meanwhile.
-    """
+    ``shared_up`` (8-wave tier, bf16 rows): ``SENDERS`` workgroups send at any ``m``, and the others first compute the
+    shared expert's up projection (``_shared_up_phase``)."""
     nt = 64 * nwv
     xcdq = nwv == 8
     sq = xcdq and sq_from > 0
@@ -1769,7 +1966,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                            fp8_ret=fp8_ret, w2r=w2r, sq=sq, ps=psk)
     mover = _mover_for(world=world, epr=epr) if psk else None
     c2 = H // tn2
-    few = xcdq and send_from > 0
+    few = xcdq and (send_from > 0 or shared_up)
+    assert not shared_up or (nwv == 8 and quant_in)
+    up, lds_up = _shared_up_phase(nt=nt, groups=nw - SENDERS) if shared_up else (None, 0)
     assert nd % SENDERS == 0 and SENDERS % XCDS == 0
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, sq_from=sq_from if sq else 0)
     red = _reduce_tile(world=world, epr=epr, tn2=tn2, nt=nt, fp8_ret=fp8_ret)
@@ -1783,11 +1982,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     assert not psk or (c1 == XCDS and c2 == 4 * XCDS and PS_LMAX >= max_blocks(world, bm, epr) and nt == 512)
     # the movers wait for tiles that other workgroups take: each XCD keeps workgroups in the item loop beside them
     assert not psk or nw // XCDS > PS_MOVERS
-    lds = max(lds1, lds2)
+    lds = max(lds1, lds2, lds_up)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_relu2_norm_h8192_i4096_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in") + ("_fp8ret" if fp8_ret else "")
-            + ("_w2r" if w2r else "") + (f"_sq{sq_from}" if sq else "") + (f"_ns{SENDERS}from{send_from}" if few else ""))
+            + ("_w2r" if w2r else "") + (f"_sq{sq_from}" if sq else "") + (f"_ns{SENDERS}from{send_from}" if few else "")
+            + ("_up" if shared_up else ""))
 
     @fx.struct
     class Shared:
@@ -1799,7 +1999,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                LOC: fx.Tensor, READY: fx.Tensor, me: fx.Int32, m: fx.Int32, rows: fx.Int32, eps_bits: fx.Int32,
                p0: fx.Int64, p1: fx.Int64, p2: fx.Int64, p3: fx.Int64, p4: fx.Int64, p5: fx.Int64, p6: fx.Int64,
                p7: fx.Int64, c0: fx.Int64, c1_: fx.Int64, c2_: fx.Int64, c3: fx.Int64, c4: fx.Int64, c5: fx.Int64,
-               c6: fx.Int64, c7: fx.Int64):
+               c6: fx.Int64, c7: fx.Int64, up_x: fx.Int64, up_w: fx.Int64, up_ws: fx.Int64, up_out: fx.Int64):
         pools = [p0, p1, p2, p3, p4, p5, p6, p7][:world]
         ctls = [c0, c1_, c2_, c3, c4, c5, c6, c7][:world]
         smem = fx.SharedAllocator().allocate(Shared).peek()
@@ -1822,13 +2022,18 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             if bid < nd:
                 dispatch(plan, bid, me, m, ep, par, X, XS, TID, TW, pools, ctls, loc)
         else:
-            senders = (m >= send_from).select(fx.Int32(SENDERS), fx.Int32(nd))
-            parts = (m >= send_from).select(fx.Int32(nd // SENDERS), fx.Int32(1))
+            senders, parts = SENDERS, nd // SENDERS
+            if const_expr(not shared_up):
+                senders = (m >= send_from).select(fx.Int32(SENDERS), fx.Int32(nd))
+                parts = (m >= send_from).select(fx.Int32(nd // SENDERS), fx.Int32(1))
             if bid < senders:
                 part = fx.Int32(0)
                 while part < parts:
                     dispatch(plan, bid + part * senders, me, m, ep, par, X, XS, TID, TW, pools, ctls, loc)
                     part = part + 1
+        if const_expr(shared_up):
+            if bid >= SENDERS:
+                up(base, bid - SENDERS, m, X, up_x, up_w, up_ws, up_out, loc)
         _trace(loc, bid, 1)
         def pop():
             """Thread 0: the next work item. Items [0, nw) come from the queue of this XCD (``8 k + xcd``), so the first
@@ -2035,6 +2240,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + (LOC_RETIRE_G + 16 * tx) * 4, 0)
             if tx < XCDS:
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + (LOC_QH + 16 * tx) * 4, 0)
+            if const_expr(shared_up):
+                if tx < UP_BLOCKS:
+                    _atomic_agent(llvm.AtomicBinOp.xchg, loc + (LOC_UP + 16 * tx) * 4, 0)
             if const_expr(psk):
                 # every push word back to 0 (after every mover's last claim and poll: a wave's claims precede its
                 # count at the finish words or, for a wave with no row groups, its workgroup's barrier before the retire
@@ -2063,9 +2271,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                LOC: fx.Tensor, READY: fx.Tensor, me: fx.Int32, m: fx.Int32, rows: fx.Int32, eps_bits: fx.Int32,
                p0: fx.Int64, p1: fx.Int64, p2: fx.Int64, p3: fx.Int64, p4: fx.Int64, p5: fx.Int64, p6: fx.Int64,
                p7: fx.Int64, c0: fx.Int64, c1_: fx.Int64, c2_: fx.Int64, c3: fx.Int64, c4: fx.Int64, c5: fx.Int64,
-               c6: fx.Int64, c7: fx.Int64, stream: fx.Stream):
+               c6: fx.Int64, c7: fx.Int64, up_x: fx.Int64, up_w: fx.Int64, up_ws: fx.Int64, up_out: fx.Int64,
+               stream: fx.Stream):
         kernel(X, XS, TID, TW, W13, WS13, Q, S, W2, WS2, OUT, SCALE, LOC, READY, me, m, rows, eps_bits, p0, p1, p2, p3,
-               p4, p5, p6, p7, c0, c1_, c2_, c3, c4, c5, c6, c7).launch(grid=(nw, 1, 1), block=(nt, 1, 1), stream=stream)
+               p4, p5, p6, p7, c0, c1_, c2_, c3, c4, c5, c6, c7, up_x, up_w, up_ws, up_out).launch(
+                   grid=(nw, 1, 1), block=(nt, 1, 1), stream=stream)
 
     launch.kernel_name = name
     return launch

@@ -20,6 +20,8 @@ MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
 # on 8 ranks a rank with this many tokens or more has them sent by SENDERS workgroups, not ND (8-wave tier)
 SEND_FROM = 384
+# from this many tokens on 8 ranks the shared expert's up projection is faster in the call than in launches of its own
+UP_FROM = 256
 # from this many tokens a rank forms its square sums in the combine (8-wave tier; benchmark_experts.py)
 SQ_FROM = 192
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
@@ -182,13 +184,28 @@ class ExpertParallel:
         self.q = torch.empty(rows * I, dtype=torch.uint8, device=device)
         self.s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=device)
         self._rows = rows
+        self._up_x = None  # the shared up projection's MXFP8 input rows (``shared_up_weights``)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
-    def warm_up(self, w: ExpertWeights, fp8_return: bool = False) -> None:
+    def serves_shared_up(self, m: int) -> bool:
+        """Whether a call on ``m`` bf16 rows is faster with ``shared_up`` than with launches of its own for the shared
+        expert's up projection."""
+        return self.world == 8 and UP_FROM <= m <= MAX_TOKENS
+
+    def shared_up_weights(self, codes: torch.Tensor, scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """A shared expert's up weight as ``shared_up`` takes it: its fp8 codes ``[8192, 8192]`` in AITER's
+        ``shuffle_weight`` layout (no copy) and a copy of its row-major e8m0 scales ``[8192, 256]`` (2 MiB) with the
+        bytes of 4 consecutive 128-K steps in one word. Once a layer, before ``warm_up``."""
+        assert codes.shape == (H, H) and scales.shape == (H, H // 32) and codes.is_contiguous()
+        if self._up_x is None:
+            self._up_x = torch.empty(TM * (H + H // 32), dtype=torch.uint8, device=self.device)
+        return codes.view(torch.uint8), scales.view(torch.uint8).view(H, H // 512, 4, 4).transpose(2, 3).contiguous()
+
+    def warm_up(self, w: ExpertWeights, fp8_return: bool = False, shared_up=None) -> None:
         """A collective before graph capture: runs every variant (token-count tier x MXFP8 / bf16 rows) once on batches
         nobody routes, so nothing compiles while serving; ``fp8_return`` as the calls will use it, and ``w``'s w2
-        layout (``w2_rows``) as theirs."""
+        layout (``w2_rows``) as theirs; with ``shared_up`` also the variant that takes it."""
         dev = self.device
         seen = {}
         for bound, cfg in DISPATCH_W2R if getattr(w, "w2_rows", False) else DISPATCH:
@@ -202,11 +219,13 @@ class ExpertParallel:
         for bound in seen.values():
             self(x_bf16, None, w, tw, ids, scale, 1e-6, rows_hint=bound, fp8_return=fp8_return)
             self(x_fp8, xs, w, tw, ids, scale, 1e-6, rows_hint=bound, fp8_return=fp8_return)
+        if shared_up is not None:
+            self(x_bf16, None, w, tw, ids, scale, 1e-6, rows_hint=MAX_TOKENS, fp8_return=fp8_return, shared_up=shared_up)
         torch.cuda.synchronize(dev)
         dist.barrier(group=self.group)
 
     def __call__(self, x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_scale, eps, out=None,
-                 rows_hint=None, fp8_return=False):
+                 rows_hint=None, fp8_return=False, shared_up=None):
         """The routed experts of this rank's ``m`` tokens over the experts of every rank, each normalized with its
         expert's scale and route-weighted: bf16 ``[m, 8192]``. ``x``: bf16 ``[m, 8192]`` (quantized in the dispatch) or
         MXFP8 e4m3 with its e8m0 ``x_scales`` ``[m, 256]``; ``topk_ids`` ``[m, 8]`` int32 physical expert ids,
@@ -215,7 +234,10 @@ class ExpertParallel:
         ranks with ``m`` = 0 included. ``rows_hint``: a token count the tiles are sized for at least.
         ``fp8_return``: the expert outputs travel back as MXFP8 rather than bf16 (half the return bytes;
         ``reference.ep_reference`` with ``fp8_return``); every rank of a call passes the same value. ``w.w2_rows``:
-        w2's codes in the row layout (the same output bits as the shuffled layout)."""
+        w2's codes in the row layout (the same output bits as the shuffled layout).
+        ``shared_up`` (``shared_up_weights``; 8 ranks, bf16 rows, tiles sized for more than 48 tokens; each rank decides
+        for itself): the workgroups that wait for the ranks' rows compute the shared expert's ``relu(x W^T)^2`` of the
+        ``m`` rows, and the call returns ``(routed, (codes [m, 8192], scales [m, 256]))``, MXFP8."""
         m = x.shape[0]
         assert 0 <= m <= MAX_TOKENS and x.shape[1] == H
         dev = x.device
@@ -229,12 +251,20 @@ class ExpertParallel:
         xs = x_scales.view(torch.uint8).view(-1) if x_scales is not None else tid
         assert w.w1.numel() == self.epr * I * (H // 2), (w.w1.shape, self.epr)
         assert norm_scale.shape == (self.epr * self.world, H) and norm_scale.dtype == torch.float32
+        up_args, up = [0] * 4, None
+        if shared_up is not None:
+            assert self.world == 8 and quant_in and nwv == 8 and self._up_x is not None
+            up = torch.empty(TM * (H + H // 32), dtype=torch.uint8, device=dev)
+            up_args = [t.data_ptr() for t in (self._up_x, *shared_up, up)]
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, fp8_ret=fp8_return,
                            w2r=int(w2r), sq_from=SQ_FROM, push=self.staged,
-                           send_from=SEND_FROM if self.world == 8 else 0)
+                           send_from=SEND_FROM if self.world == 8 else 0, shared_up=up is not None)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w1.view(-1),
                       w.w1_scale.view(-1), self.q, self.s, w.w2.view(-1), w.w2_scale.view(-1), out,
                       norm_scale.contiguous().view(-1), self.loc, self.ready, self.rank, m, self._rows,
-                      _eps_bits(eps), *self.pool_addrs, *self.ctl_addrs, torch.cuda.current_stream())
-        return out[:m]
+                      _eps_bits(eps), *self.pool_addrs, *self.ctl_addrs, *up_args, torch.cuda.current_stream())
+        if up is None:
+            return out[:m]
+        codes, scales = up[: m * H].view(m, H), up[TM * H :][: m * (H // 32)].view(m, H // 32)
+        return out[:m], (codes.view(torch.float8_e4m3fn), scales)
