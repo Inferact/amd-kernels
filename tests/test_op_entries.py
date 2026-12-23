@@ -266,6 +266,7 @@ def test_mxfp8_linear_registry_covers_the_new_shapes():
 RESIDENT = {
     "amd_kernels.attention.kda_mono_decode_k1_h12_d128": 256,
     "amd_kernels.moe.layer_tail_k2_h7168_ranks8.host": 256,
+    "amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host": 224,
     "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5": 253,
     "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256": 256,
     "amd_kernels.sampling.markov_gumbel_fused_v163840_r512": 256,
@@ -285,11 +286,3 @@ def test_package_needs_its_workgroups_resident(monkeypatch, package):
         assert f"needs {RESIDENT[package]} CUs" in routes.blocker(key)
         with pytest.raises(ValueError, match="CUs"):  # and not a launch that never ends
             routes.package(key)
-
-
-@needs_flydsl
-@pytest.mark.parametrize("cus,rows", ((None, 192), (256, 192), (128, 112)))
-def test_router_leaves_cus_for_the_workgroups_it_waits_for(monkeypatch, cus, rows):
-    host = importlib.import_module("amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host")
-    monkeypatch.setattr(host, "compute_units", lambda: cus)
-    assert host.max_rows() == rows

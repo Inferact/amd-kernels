@@ -22,7 +22,7 @@ from amd_kernels.moe.latent_moe_common import (
 
 bf, u8, f32, i32 = torch.bfloat16, torch.uint8, torch.float32, torch.int32
 ROUTED = {
-    router: ("router_sigmoid_bias_top16_e896_h7168", "make_aux", "supports", "max_rows", "aux_capacity"),
+    router: ("router_sigmoid_bias_top16_e896_h7168", "make_aux", "supports", "MAX_M", "aux_capacity"),
     experts: ("MoeWeights", "Sort", "moe_sort", "mxfp4_moe_experts", "quantize_activations", "sort_capacity", "MAX_M",
               "BM", "TOPK", "E", "H"),
     latent_tail: ("LatentTailComm", "allreduce_latent_rmsnorm_up_proj", "allreduce_slots_rmsnorm_up_proj", "MAX_ROWS",
