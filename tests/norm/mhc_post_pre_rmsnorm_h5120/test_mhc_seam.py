@@ -175,6 +175,7 @@ def test_dispatch_grid_within_cus(monkeypatch, cus):
         assert (m // 16 + (m % 16 > 0)) * ks <= cus or ks == 1
         assert 8 * ks <= cus  # the splits of 8 blocks are launched together and wait for each other
         assert 160 % ks == 0 and (160 // ks) % waves == 0
+        assert m > 288 or 160 // ks // waves <= 2  # 4-5 chunks a wave do not repeat without the post-mix
 
 
 def test_warmup_covers_every_size():

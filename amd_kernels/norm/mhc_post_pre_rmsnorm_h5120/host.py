@@ -32,6 +32,8 @@ def pack_gate_weight(fn: torch.Tensor) -> torch.Tensor:
 
 
 _TUNED = ((8, 20, 8), (16, 16, 10), (24, 10, 16), (32, 8, 5), (51, 5, 8))  # (row blocks <=, splits, waves)
+# fewer CUs: at most 2 chunks a wave, since with 4-5 the call without the post-mix does not repeat bitwise
+_FEW_CUS = ((8, 16, 10), (12, 10, 16), (16, 8, 10), (25, 5, 16))
 
 
 def _config(m: int) -> tuple[int, int, int]:
@@ -40,7 +42,7 @@ def _config(m: int) -> tuple[int, int, int]:
     The kernel lays out the splits of 8 blocks next to each other whatever m is, so those must be resident together."""
     blocks = -(-m // 16)
     cus = compute_units() or _CU
-    for bound, ks, waves in _TUNED:
+    for bound, ks, waves in _TUNED if cus >= _CU else _FEW_CUS:
         if blocks <= bound and max(blocks, 8) * ks <= cus:
             return 1, ks, waves
     ks = max(k for k in (1, 2, 4) if blocks * k <= cus or k == 1)
