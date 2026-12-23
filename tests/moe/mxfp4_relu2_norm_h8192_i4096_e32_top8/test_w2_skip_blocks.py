@@ -55,7 +55,7 @@ def check(layouts, x, ids, wt):
     return want
 
 
-@pytest.mark.parametrize("n", [257, 288, 300, 384, 432, 448])
+@pytest.mark.parametrize("n", [144, 200, 257, 288, 300, 384, 432, 448, 576])
 @torch.inference_mode()
 def test_live_rows_differ_between_half_blocks(layouts, n):
     ids, wt = half_block_routes(n)
@@ -63,7 +63,7 @@ def test_live_rows_differ_between_half_blocks(layouts, n):
     assert want.float().abs().sum() > 0
 
 
-@pytest.mark.parametrize("n,seed", [(288, 1), (448, 2)])
+@pytest.mark.parametrize("n,seed", [(160, 3), (288, 1), (448, 2), (576, 4)])
 @torch.inference_mode()
 def test_every_row_count_of_a_last_block(layouts, n, seed):
     ids, wt = edge_routes(n, seed)

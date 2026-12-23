@@ -16,15 +16,20 @@ from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, RING_B
                      compile_gemm2, compile_sort, max_blocks)
 
 MAX_TOKENS = 1024
-# Larger batches use the prefill reduction tree (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py).
+# Larger batches use the prefill launches (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py),
+# except on the sizes of SORTED_DECODE_TOKENS
 PREFILL_ABOVE = 448
+# (first, last) token count of the sorted decode launch, by whether the ring placement is on: a rank's own 32 experts in
+# either w2 layout (sweep_sorted_decode.py --table), and the ring's own and copied experts (with PREFILL_CONFIG; above
+# PREFILL_ABOVE the ring runs the rank's own 32 experts alone, as without it)
+SORTED_DECODE_TOKENS = {False: (144, 576), True: (257, PREFILL_ABOVE)}
 MAX_CALL_TOKENS = prefill.MAX_TOKENS
 # the prefill path (``_experts_prefill``): (bm, GEMM1 prefetch, GEMM1 16-column tiles per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, waves per workgroup, whole-line activation DMA, K steps per GEMM1
 # stage); measured at 2K-32K tokens: benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_prefill.py
 PREFILL_CONFIG = (64, 3, 4, 3, 512, 3, 3, 8, True, 1)
 # the same fields for the decode-size sorted launches (``_use_sorted_decode``; column tiles rotated by expert id);
-# with the decode combine tree outputs do not depend on its GEMM2 tile width; swept at 288-448: sweep_sorted_decode.py
+# with the decode combine tree outputs do not depend on its GEMM2 tile width; swept: sweep_sorted_decode.py
 SORTED_DECODE_CONFIG = (32, 4, 4, 4, 256, 4, 4, 4, True, 1)
 # w2 in the row layout: GEMM2's ring also holds the weights, and two tiles must fit a CU's 160 KB of LDS (3 stages:
 # 64 KB a tile, 4: 84 KB)
@@ -42,7 +47,8 @@ DISPATCH = (
     (MAX_TOKENS, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 4)),
 )
 SORT_TIERS = (16, 32, 64, 128, 192, 256, 384, 448, 512, 768, MAX_TOKENS)
-WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH} | {2 * MAX_TOKENS}))
+WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH}
+                              | {SORTED_DECODE_TOKENS[False][0] - 1, 2 * MAX_TOKENS}))
 
 
 # w2 in the row layout (``ExpertWeights.w2_rows``): up to 256 tokens, 256-column GEMM2 tiles (whole 128-byte lines of
@@ -58,8 +64,8 @@ def config_for(n_tokens: int, w2_rows: bool = False):
 
 
 def _use_sorted_decode(n, ne, device, ring=False):
-    # A tier that splits GEMM1 over K waves rounds differently before ReLU²: it keeps the fused launch.
-    if (ne != E and not ring) or n > PREFILL_ABOVE or config_for(n)[1] != 1:
+    first, last = SORTED_DECODE_TOKENS[ring]
+    if (ne != E and not ring) or not first <= n <= last:
         return False
     props = torch.cuda.get_device_properties(device)
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx950"
@@ -316,11 +322,11 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
         return _experts_prefill(xq, xs, w, topk_weights, slots, norm_scale, eps, out, 0)
-    if not return_slots and (n > PREFILL_ABOVE or _use_sorted_decode(n, ne, x.device)):
+    decode = ring_tables is None and _use_sorted_decode(n, ne, x.device)
+    if not return_slots and (decode or n > PREFILL_ABOVE):
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
-        decode = n <= PREFILL_ABOVE
         cfg = (SORTED_DECODE_CONFIG_W2R if w.w2_rows else SORTED_DECODE_CONFIG) if decode else PREFILL_CONFIG
         return _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset, cfg,
                                       rotate=decode, qs=decode, skip=decode and w.w2_rows)
@@ -427,7 +433,7 @@ def _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, e
                   xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), y.view(torch.int32).view(-1), ssq.view(-1), ids, wts, eids, nv,
                   prefill_ready_counters(dev, bm), n, rows, max_blocks(n, bm, ne), stream)
-    combine = prefill.compile_combine_sorted(parts=H // tn, ne=ne, decode_tree=n <= PREFILL_ABOVE)
+    combine = prefill.compile_combine_sorted(parts=H // tn, ne=ne, decode_tree=rotate or n <= PREFILL_ABOVE)
     _run_compiled(combine, tid, tw, pos.view(-1), norm_scale.view(-1),
                   y.view(torch.int32).view(-1), ssq.view(-1), out.view(-1), n, rows, _eps_bits(eps), expert_offset,
                   stream)

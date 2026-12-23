@@ -16,11 +16,13 @@ from .reference import E, H, NE, TOPK, max_blocks, shuffle_weight, unshuffle_wei
 DECODE_MAX = decode.MAX_M
 MAX_TOKENS = 32768
 NO_SORT_BLOCK_M = 16  # the launch without the sort ignores the row block: one compile key for every row count
-EXPERTS_FUSED_MAX = 448  # the experts' fused launch (``PREFILL_ABOVE``; above it: prefill launches on 64-row blocks)
+EXPERTS_FUSED_MAX = 448  # up to here the sort fits the experts' fused launch, above it their prefill launches
 
 
 def block_m_for(n: int) -> int:
-    """The row block of the experts' sort for ``n`` tokens (``mxfp4_relu2_norm_h8192_i4096_e32_top8.host``)."""
+    """The row block of the experts' sort for ``n`` tokens: that of ``mxfp4_relu2_norm_h8192_i4096_e32_top8``'s fused
+    launch, then of its prefill launches. The experts' own path sorts into 32-row blocks at all of 144-576 tokens
+    (``SORTED_DECODE_TOKENS``), which rounds differently at 144-256 and 449-576."""
     return 16 if n <= 256 else 32 if n <= EXPERTS_FUSED_MAX else 64
 
 

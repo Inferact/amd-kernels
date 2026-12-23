@@ -6,7 +6,7 @@ import pytest
 import torch
 from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import ExpertWeights, host, mxfp4_experts, reference as ref
 
-from .workload import EPS, make_experts, make_norm_scale, require_gfx950
+from .workload import EPS, make_experts, make_norm_scale, require_gfx950, slots_sum
 
 
 @pytest.fixture(scope="module")
@@ -30,7 +30,7 @@ def edge_routes(n, seed):
     return flat.view(n, ref.TOPK).cuda(), (torch.rand((n, ref.TOPK), generator=g) * 2).cuda()
 
 
-@pytest.mark.parametrize("n,seed", [(288, 1), (448, 2)])
+@pytest.mark.parametrize("n,seed", [(160, 3), (288, 1), (448, 2), (576, 4)])
 @torch.inference_mode()
 def test_q_skip_equals_slots_at_mask_edges(experts, n, seed):
     shuffled, rows, ns = experts
@@ -38,7 +38,7 @@ def test_q_skip_equals_slots_at_mask_edges(experts, n, seed):
     g = torch.Generator(device="cuda").manual_seed(n)
     xc, xs = ref.quantize_mxfp8(torch.randn((n, ref.H), device="cuda", generator=g).bfloat16())
     assert host._use_sorted_decode(n, ref.E, ids.device)
-    want = host.combine_slots(mxfp4_experts(xc, xs, shuffled, wt, ids, ns, EPS, return_slots=True), ids, wt, ns, EPS)
+    want = slots_sum(xc, xs, shuffled, ids, wt, ns)
     for w in (shuffled, rows):
         got = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS)
         assert torch.equal(got, want)
