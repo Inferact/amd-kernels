@@ -130,9 +130,11 @@ def test_post_aux_repeat(m):
     assert _repeats(m, post=True, aux_mean=True)
 
 
-@pytest.mark.xfail(strict=True, reason="known defect: without the post-mix, the seam with a carried pre gate does not "
-                                       "repeat in the tiers with 4-5 chunks per wave (from 385 rows); mhc_common "
-                                       "serves that call at 1-288 rows, but with aux_mean at any row count")
+# (by chance on fewer than 256 CUs: a run may repeat there)
+@pytest.mark.xfail(strict=(host.compute_units() or 256) >= 256,
+                   reason="known defect: without the post-mix, the seam with a carried pre gate does not repeat in the "
+                          "tiers with 4-5 chunks per wave (from 385 rows); mhc_common serves that call at 1-288 rows, "
+                          "but with aux_mean at any row count")
 @pytest.mark.parametrize("aux", (False, True))
 @pytest.mark.parametrize("m", (512, 576, 720))
 def test_nopost_pre_repeat_kernel_large_m(m, aux):

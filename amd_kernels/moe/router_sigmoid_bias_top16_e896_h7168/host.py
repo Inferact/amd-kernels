@@ -176,9 +176,9 @@ def _top16(part: torch.Tensor, ks: int, bias: torch.Tensor, routed_scaling_facto
 def router_logits(x: torch.Tensor, w: torch.Tensor, *, shuffled: bool = False) -> torch.Tensor:
     """fp32 logits [M, 896] = the partial slabs of the GEMM summed in slice order (what the top-k stage computes); for
     tests and benchmarks, serving never materialises them."""
-    m = x.shape[0]
-    if m > MAX_M:
-        return torch.cat([router_logits(x[i:i + MAX_M], w, shuffled=shuffled) for i in range(0, m, MAX_M)])
+    m, step = x.shape[0], max_rows()  # the router's launches: another tile configuration sums in another order
+    if m > step:
+        return torch.cat([router_logits(x[i:i + step], w, shuffled=shuffled) for i in range(0, m, step)])
     part, ks = _launch(x, w, None, 1.0, None, shuffled)
     mt = m_tile_fragments(m)
     rows = slab_rows(mt, _config(mt)[1], _config(mt)[3])

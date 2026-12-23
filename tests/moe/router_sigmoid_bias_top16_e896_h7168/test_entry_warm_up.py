@@ -15,6 +15,7 @@ def scenario():
     from amd_kernels import warm_up
     from amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168 import (make_aux, router_sigmoid_bias_top16_e896_h7168,
                                                                       shuffle_weight)
+    from amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host import max_rows
     from amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.reference import E, H
     warm_up.set_auto(True)
     late, original = [], MlirCompiler.compile
@@ -31,9 +32,9 @@ def scenario():
     for with_aux in (False, True):
         for m in (192, 1, 4, 12, 24, 40, 65, 80, 128, 161, 190, 300):
             before = len(late)
-            kw = {"aux": make_aux(m, "cuda")} if with_aux and m <= 192 else {}
-            if with_aux and m > 192:
+            if with_aux and m > max_rows():
                 continue
+            kw = {"aux": make_aux(m, "cuda")} if with_aux else {}
             router_sigmoid_bias_top16_e896_h7168(torch.randn(m, H, dtype=torch.bfloat16, device="cuda"), w, bias,
                                                  shuffled=True, **kw)
             if len(late) > before:

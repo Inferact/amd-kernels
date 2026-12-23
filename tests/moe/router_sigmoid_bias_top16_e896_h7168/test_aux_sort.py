@@ -7,9 +7,15 @@ import torch
 
 from amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168 import (make_aux, router_sigmoid_bias_top16_e896_h7168,
                                                                   shuffle_weight)
+from amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host import max_rows
 from amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.reference import E, H, TOPK, moe_sort_reference
 
-MS = [1, 3, 12, 16, 17, 40, 65, 80, 128, 160, 192]
+MS = [1, 3, 12, 16, 17, 40, 65, 80, 112, 128, 160, 192]
+
+
+def needs_one_launch(m):
+    if m > max_rows():
+        pytest.skip(f"the sort covers one launch, of at most {max_rows()} rows on this GPU")
 
 
 @pytest.fixture(scope="module")
@@ -45,6 +51,7 @@ def check(out, aux, m):
 
 @pytest.mark.parametrize("m", MS)
 def test_sort_matches_reference(params, m):
+    needs_one_launch(m)
     ws, bias = params
     out, aux = run(m, ws, bias)
     check(out, aux, m)
@@ -55,14 +62,16 @@ def test_repeated_calls_and_hot_experts(params):
     for seed in range(3):
         out, aux = run(80, ws, bias, seed=seed)
         check(out, aux, 80)
-    out, aux = run(192, ws, bias, skew=True)  # 192 tokens on the same 16 experts: 12 blocks per expert
-    check(out, aux, 192)
+    m = max_rows()
+    out, aux = run(m, ws, bias, skew=True)  # every token on the same 16 experts: 12 blocks per expert at 192
+    check(out, aux, m)
 
 
-@pytest.mark.parametrize("m", [12, 80, 192])
+@pytest.mark.parametrize("m", [12, 80, 112, 192])
 def test_same_blocks_as_aiter(params, m):
     from aiter import fused_moe
 
+    needs_one_launch(m)
     ws, bias = params
     out, aux = run(m, ws, bias)
     weights, ids = out
@@ -88,7 +97,8 @@ def test_same_blocks_as_aiter(params, m):
 def test_back_to_back_sorts(params):
     """Calls of different M back to back with fresh aux tensors (the ids' parity tag): every call's sort equals the reference."""
     ws, bias = params
+    top = max_rows()
     for rep in range(3):
-        for m in (12, 80, 17, 12, 192, 1, 80, 33, 192, 16):
+        for m in (12, 80, 17, 12, top, 1, 80, 33, top, 16):
             out, aux = run(m, ws, bias, seed=rep * 7 + m)
             check(out, aux, m)
