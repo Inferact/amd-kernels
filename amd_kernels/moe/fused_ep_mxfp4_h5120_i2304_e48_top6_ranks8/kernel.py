@@ -1481,7 +1481,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     r8 = {"retfp8": True} if retfp8 else {}
     a4k = {"a4": True} if a4 else {}
     nt = 64 * nwv
-    assert not mix or (bm == 64 and a4 and not retfp8)
+    assert not mix or (bm == 64 and a4)
     tl = {"tid_lim": MIX_TID} if mix else {}
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot,
                                 shared=shared_expert, **a4k, **tl)
@@ -1511,7 +1511,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g1b, tn1b, lds1b = _gemm1_tile(world=world, epr=epr, kw=mc["kw"], pf=mc["pf1"], bm=128, ni=mc["ni"],
                                        nbuf=mc["nb1"], nwv=nwv, hot=hot, shared=shared_expert, **a4k)
         g2b, lds2b = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=128, pf=mc["pf2"], nbuf=mc["nb2"], signal=c1, hot=hot,
-                                 nwv=nwv, shared=shared_expert, nslot=nslot)
+                                 nwv=nwv, shared=shared_expert, nslot=nslot, **r8)
         assert tn1b == tn1 and nwv == 8
     lk = {} if bm >= LATE_CLAIM_BM else {"late_from": TM + 1}
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8, **a4k, **lk)

@@ -46,6 +46,16 @@ def sized_tokens(m: int, rows_hint=None) -> int:
 
 # blocks of this many rows (the 128-row tier, from 513 sized tokens) return MXFP8 rows in a pool with fp8_return
 FP8_RETURN_BM = 128
+# and the 64-row tier's calls from this many sized tokens (MAX_TOKENS + 1: none): at 336 / 432 / 512 tokens per rank
+# (sized 512, mixed blocks) 4.8 / 8.0 / 10.5 us faster per call (8 ranks, epr 49, the model's decode expert
+# popularity); below (sized 480 at 240 tokens, 320 at 160, 240 at 120) -0.2 / +0.6 / +0.7 us
+FP8_RETURN_FROM = 511
+
+
+def _mxfp8_return(bm: int, n_tokens: int) -> bool:
+    """Whether a call of ``bm``-row blocks sized for ``n_tokens`` returns its routed rows as MXFP8 (a pool with
+    ``fp8_return``; the combine reads MXFP8 only when every rank's call does)."""
+    return bm >= FP8_RETURN_BM or (bm == 64 and n_tokens >= FP8_RETURN_FROM)
 
 # from this many sized tokens (``sized_tokens``) a 64-row-tier call with MXFP4 rows runs the experts with more than 64
 # rows in 128-row blocks (``compile_fused(mix=True)``). 8 ranks, epr 49, the model's decode expert popularity: 4.3 /
@@ -280,9 +290,9 @@ class ExpertParallel:
         for hint in hints:
             for m in range(1, MAX_TOKENS + 1):  # a tier the shared bound splits is warmed with and without it
                 a4 = self.fp4_dispatch and _fp4_call(hint)
-                first.setdefault((config_for(sized_tokens(m, hint)),
-                                  self.shared_expert and self.runs_shared_expert(w, m, hint),
-                                  a4, _mix_call(sized_tokens(m, hint), a4)), (m, hint))
+                s = sized_tokens(m, hint)
+                first.setdefault((config_for(s), self.shared_expert and self.runs_shared_expert(w, m, hint), a4,
+                                  _mix_call(s, a4), self.fp8_return and _mxfp8_return(config_for(s)[0], s)), (m, hint))
         for m, hint in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
@@ -324,12 +334,12 @@ class ExpertParallel:
         kwargs = {"nslot": self.nslot} if self.shared_expert else {}
         if sh:
             kwargs["shared_expert"] = True
-        if self.fp8_return and bm >= FP8_RETURN_BM:
+        if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
         if self.fp4_dispatch and _fp4_call(rows_hint):
             assert bm >= 64
             kwargs["a4"] = True
-            if _mix_call(sized, True) and "retfp8" not in kwargs:
+            if _mix_call(sized, True):
                 kwargs["mix"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)

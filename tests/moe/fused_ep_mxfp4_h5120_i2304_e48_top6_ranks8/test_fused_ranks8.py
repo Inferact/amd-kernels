@@ -296,7 +296,8 @@ def fp8_return_worker(rank, errors, cases, graph_counts):
             if not k:
                 continue
             sel = torch.cat([torch.arange(k), torch.arange(max(k, m - k), m)]).to(dev)
-            f8 = min(host.sized_tokens(c, hint) for c in counts) > host.DISPATCH[-2][0]
+            f8 = all(host._mxfp8_return(host.config_for(host.sized_tokens(c, hint))[0], host.sized_tokens(c, hint))
+                     for c in counts)
             want = ref.ep_reference(codes[sel], scales[sel], raws, tw[sel], ids[sel], shared, mxfp8_return=f8)
             cos, row = _cos(out[sel], want)
             lo, lo_row = (0.99995, 0.9995) if f8 else (0.99999, 0.9999)
@@ -385,7 +386,8 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
             ids, tw, x, codes, scales = ids[:m], tw[:m], x[:m], codes[:m], scales[:m]
             hint = max(counts) if hinted else None
             a4 = host._fp4_call(hint)
-            f8 = fp8_return and min(host.sized_tokens(c, hint) for c in counts) > host.DISPATCH[-2][0]
+            f8 = fp8_return and all(host._mxfp8_return(host.config_for(host.sized_tokens(c, hint))[0],
+                                                       host.sized_tokens(c, hint)) for c in counts)
             for bf16 in (False,) if shared_expert else (False, True):
                 args = (x, None) if bf16 else (codes, scales)
                 out = ep(*args, w, tw, ids, rows_hint=hint)
