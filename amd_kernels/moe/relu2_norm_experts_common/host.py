@@ -151,10 +151,12 @@ def relu2_norm_expert_parallel_blocker(rank: int, world: int, group, device, *, 
     if reason is not None:
         return reason
     host = _FUSED_EP.package(key).host
+    limit = host.token_limit(world, experts_per_rank)
     return first(
         None if 1 <= experts_per_rank <= host.NE_MAX else f"{_EP_OP}: {experts_per_rank} experts per rank outside "
         f"1..{host.NE_MAX}",
-        None if max_tokens <= host.MAX_TOKENS else f"{_EP_OP}: {max_tokens} tokens per rank above {host.MAX_TOKENS}",
+        None if max_tokens >= 0 else f"{_EP_OP}: negative token count {max_tokens}",
+        None if max_tokens <= limit else f"{_EP_OP}: {max_tokens} tokens per rank above {limit}",
     )
 
 
@@ -165,7 +167,8 @@ def relu2_norm_expert_parallel(rank: int, world: int, group, device, *, hidden: 
     rows_hint=None, fp8_return=False)`` runs a layer (``w`` from ``relu2_norm_expert_weights``); ``ep.warm_up(w)``
     compiles every token tier (a collective)."""
     key = (world, hidden, inter, top_k)
-    return _FUSED_EP.package(key).ExpertParallel(rank, world, group, device, epr=experts_per_rank)
+    return _FUSED_EP.package(key).ExpertParallel(rank, world, group, device, epr=experts_per_rank,
+                                                 max_tokens=max_tokens)
 
 
 def prepare_relu2_norm_expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
