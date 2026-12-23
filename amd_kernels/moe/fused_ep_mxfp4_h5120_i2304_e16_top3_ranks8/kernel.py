@@ -45,12 +45,12 @@ spill; its blocks then come first in the GEMM2 operand scratch), so its tiles ar
 come first in the queues (an FP8 item takes about twice a routed item's time). Its items run a second copy of the two
 tile bodies with 8-dword FP8 weight operands: GEMM1 reads the rank's own input rows (no dispatch, no records), GEMM2
 returns to inbox row ``TOPK`` of the own pool, which the combine adds after the routed slots (one rounding). Its rows
-need no dispatch, so with at most ``SHARED_EARLY`` blocks the workgroups that do not dispatch run its GEMM1 tiles before the
-arrival wait (non-temporal weight loads) and the queue skips them; the XCD runs are then split over the routed blocks
-only. In the 128-row tier all of its GEMM1 tiles run there (cached weight loads, its blocks share them; its FP8 GEMM1
-body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies. A pool with the
-shared expert has ``TOPK + 1`` inbox rows per token (``nslot``) in every call, also in a call that does not run it (its
-routed rows keep their places, row ``TOPK`` is not read), so the ranks need not agree on which calls run it.
+need no dispatch, so with at most ``SHARED_EARLY`` blocks the workgroups that do not dispatch run its GEMM1 tiles before
+the arrival wait (non-temporal weight loads) and the queue skips them; the XCD runs are then split over the routed
+blocks only. In the 128-row tier all of its GEMM1 tiles run there (cached weight loads, its blocks share them; its FP8
+GEMM1 body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies. A pool with
+the shared expert has ``TOPK + 1`` inbox rows per token (``nslot``) in every call, also in a call that does not run it
+(its routed rows keep their places, row ``TOPK`` is not read), so the ranks need not agree on which calls run it.
 """
 import functools
 
@@ -1300,8 +1300,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
     pf_on = nwv == 8  # weight prefetch during the arrival wait
     late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
-    # "_top3": the e48 package's kernels at the same geometry must not share a name (only this line differs from the e48
-    # package's compile_fused)
+    # "_top3": distinct from the e48 package's kernel names at the same geometry
     name = (f"moe_fused_ep{world}x{epr}_top3_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")

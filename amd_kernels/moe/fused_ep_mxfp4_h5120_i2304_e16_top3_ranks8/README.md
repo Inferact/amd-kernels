@@ -9,11 +9,11 @@ per distinct destination), route records, GEMM1 with `silu(min(g, 10)) * clamp(u
 epilogue, GEMM2 with route weights and a return of each weighted row to the token's rank as its tile finishes,
 deterministic combine of the three slots. Optionally the layer's FP8 shared expert in the same launch
 (`ExpertParallel(shared_expert=True)`, MXFP8 rows; its slot is added after the routed ones). Out: bf16 `[rows, 5120]`.
-The shape variant of [`moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`](../fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/README.md)
-(the target layers): the same kernel source at this shape's constants (`E`, `TOPK` in `kernel.py` / `reference.py`) with this
-shape's dispatch tiers (`host.DISPATCH`: the 64-row tier up to 640 tokens). Its outputs are bitwise equal to the
-previous e16 kernel's in every tier (uniform, skewed, all-to-rank-0 routing, idle ranks, 16 and 18 experts per rank).
-Weights MXFP4 in AITER's shuffle layouts. No output atomics or fences, bitwise repeatable, graph capturable, counters
+The shape variant of
+[`moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`](../fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/README.md) (the
+target layers): the same kernel source at this shape's constants (`E`, `TOPK` in `kernel.py` / `reference.py`) with
+this shape's dispatch tiers (`host.DISPATCH`: the 64-row tier up to 640 tokens). Weights MXFP4 in AITER's shuffle
+layouts. No output atomics or fences, bitwise repeatable, graph capturable, counters
 reset by the kernel. Per-rank row counts may differ (0 = idle rank .. 1024). `topk_ids` are physical rank-major ids
 (owner = `id // epr`, -1 pads contribute zero). Contract: `reference.py` over all ranks (cosine >= 0.99999).
 Assumptions: one `epr` for all ranks, one node (xGMI, IPC pools), one call in flight per device, every rank calls every
@@ -34,20 +34,18 @@ Callers reach it through `amd_kernels.moe.expert_parallel` with key (8, 5120, 23
 ## Performance
 
 8 x MI355X, graph replay of 100 distinct bf16 inputs, us per call (max over ranks), mean of the A B B A rounds (spread
-under 1 %); zipf = Zipf 1.2 expert popularity, hot = every route on rank 0. In parentheses: the previous e16 kernel
-(its own source, before this package took the e48 package's), same session.
+under 1 %); zipf = Zipf 1.2 expert popularity, hot = every route on rank 0.
 
 | T per rank | 1 | 5 | 40 | 80 | 160 | 320 | 640 | 1024 |
 |---|---|---|---|---|---|---|---|---|
-| uniform | 36.6 (39.3) | 57.4 (55.6) | 74.2 (75.3) | 81.4 (84.6) | 92.8 (96.2) | 107.5 (116.7) | 156.1 (186.2) | 236.4 (274.5) |
-| zipf | 34.4 (38.3) | 51.0 (49.4) | 79.9 (81.4) | 86.5 (98.7) | 115.3 (129.4) | 169.5 (196.9) | 292.6 (350.2) | 434.6 (521.9) |
-| hot | 56.2 (56.5) | 63.6 (65.4) | 119.3 (121.8) | 119.1 (145.7) | 200.6 (243.7) | 377.3 (437.2) | 723.7 (813.0) | 1118.5 (1187.5) |
+| uniform | 36.6 | 57.4 | 74.2 | 81.4 | 92.8 | 107.5 | 156.1 | 236.4 |
+| zipf | 34.4 | 51.0 | 79.9 | 86.5 | 115.3 | 169.5 | 292.6 | 434.6 |
+| hot | 56.2 | 63.6 | 119.3 | 119.1 | 200.6 | 377.3 | 723.7 | 1118.5 |
 
 With the DeepSeek-V4.1-Flash draft's decode expert popularity (AgentX) through an EPLB placement (3 draft layers in
-turn, MXFP8 rows, us per call): 0 redundant experts (`epr` 16) 160.9 / 170.6 / 183.4 / 193.9 at 510 / 555 / 600 / 640
-tokens (previous kernel 190.0 / 206.3 / 221.7 / 235.6); 16 redundant experts (`epr` 18) 141.5 / 142.1 / 148.6 / 155.3
-(165.4 / 169.3 / 177.0 / 182.7). The FP8 shared expert in the launch adds 21-27 us per call against ~47 us for separate
-shared-expert GEMMs.
+turn, MXFP8 rows, us per call) at 510 / 555 / 600 / 640 tokens: 160.9 / 170.6 / 183.4 / 193.9 with 0 redundant
+experts (`epr` 16), 141.5 / 142.1 / 148.6 / 155.3 with 16 (`epr` 18). The FP8 shared expert in the launch adds
+21-27 us per call.
 
 ## Tests
 
