@@ -48,15 +48,15 @@ def sized_tokens(m: int, rows_hint=None) -> int:
 FP8_RETURN_BM = 128
 
 
-# with fp4_dispatch, a call whose rows hint is above this many tokens (every rank then runs the 128-row tier) sends its
-# routed rows as MXFP4
+# with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 64- / 128-row
+# tier boundary, so every rank runs the 128-row tier, whose GEMM1 bodies take MXFP4 rows
 FP4_DISPATCH_HINT = DISPATCH[-2][0]
 
 
 def _fp4_call(rows_hint) -> bool:
-    """Whether an ``fp4_dispatch`` call with this rows hint sends MXFP4 rows: decided from the hint alone, so the ranks
-    agree when they pass the same hint (vLLM: the DP group's largest token count), and every rank's tier then reads
-    MXFP4 rows (``sized_tokens`` >= the hint)."""
+    """Whether an ``fp4_dispatch`` call with this rows hint sends MXFP4 rows: decided from the hint alone, so every rank
+    must pass the same hint (vLLM: the DP group's largest token count); every rank's tier then reads MXFP4 rows
+    (``sized_tokens`` >= the hint). A call whose ranks disagree traps on the device (``kernel.CTL_RF4``)."""
     return rows_hint is not None and min(rows_hint, MAX_TOKENS) > FP4_DISPATCH_HINT
 
 
@@ -217,8 +217,10 @@ class ExpertParallel:
     inbox row per token in every call and takes MXFP8 rows only. ``fp8_return`` (experimental, the same on every rank):
     calls in the 128-row tier return the routed rows as MXFP8 (``reference.ep_reference(mxfp8_return=True)``); the
     pool then holds an MXFP8 inbox too. ``fp4_dispatch`` (experimental, the same on every rank): calls with a
-    ``rows_hint`` above ``FP4_DISPATCH_HINT`` (the same on every rank) send the routed rows as MXFP4, quantized from
-    the input (``reference.ep_reference(mxfp4_dispatch=True)``); the shared expert keeps the MXFP8 rows."""
+    ``rows_hint`` above ``FP4_DISPATCH_HINT`` send the routed rows as MXFP4, quantized from the input
+    (``reference.ep_reference(mxfp4_dispatch=True)``); the shared expert keeps the MXFP8 rows. Every rank must pass
+    the same ``rows_hint`` to a call: ranks on both sides of the bound would read each other's rows in the wrong
+    format, so such a call traps on the device."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
                  shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False):

@@ -68,7 +68,7 @@ def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """f32 / bf16 ``[M, K]`` -> e2m1 codes packed two per byte (low nibble first) ``[M, K/2]``, e8m0 bytes ``[M, K/32]``
-    (the exponent of ``ceil_pow2(amax * fp32(1 / 6))``, at least 1; AITER's MXFP4 RoundUp scale). A code is the
+    (the exponent of ``ceil_pow2(amax * fp32(1 / 6))``, at least 1). A code is the
     nearest e2m1 value (ties to even, saturating at 6, the sign kept: -0 and negative values that round to 0 give
     code 8) of ``x * 2^(127 - e8m0)``."""
     m, k = x.shape
