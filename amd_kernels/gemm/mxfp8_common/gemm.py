@@ -453,11 +453,15 @@ def _fourwave_launcher(
     tiles: tuple,
     n_tail: bool,
     grid_max: int = 256,
+    epi_limit: float | None = None,
+    epi_variant: str = "full",
+    b_paired: bool = False,
 ):
     from .mxfp8_gemm_4wave import compile_mxfp8_gemm_4w
 
     return compile_mxfp8_gemm_4w(
-        K=k, use_xcd_remap=xcd_swizzle, store_nt=nt, tiles=tiles, n_tail=n_tail, grid_max=grid_max
+        K=k, use_xcd_remap=xcd_swizzle, store_nt=nt, tiles=tiles, n_tail=n_tail, grid_max=grid_max,
+        epi_limit=epi_limit, epi_variant=epi_variant, b_paired=b_paired,
     )
 
 
@@ -533,6 +537,57 @@ def _launch_fourwave(config, activation, activation_scale, weight, weight_scale,
             i8(activation), i8(weight), out.view(-1), u8(activation_scale), u8(weight_scale),
             m, n, tile_off, n_work, stream,
         )  # fmt: skip
+
+
+def mxfp8_gate_up_swiglu_4w(activation, activation_scale, weight, weight_scale, limit: float = 10.0, config=None,
+                            *, paired: bool = False, variant: str = "full"):  # fmt: skip
+    """Large-M gate_up GEMM with the clamped SwiGLU + MXFP8 epilogue on the persistent 4-wave core
+    (``mxfp8_gemm_4wave.StoreSwigluMxfp8Lds``): ``weight`` holds the gate_up rows in ``swiglu_row_permutation`` order,
+    preshuffled as ``mxfp8_gemm`` takes them, or with ``paired`` the plain [gate; up] (16, 16)-preshuffled weight
+    (read in that order by the loads); ``weight_scale`` the per-row E8M0 scales in ``swiglu_row_permutation`` order,
+    shuffled as ``mxfp8_gemm`` takes them (``swiglu_paired_weight_scale``). ``activation`` E4M3 codes [M, K] with
+    preshuffled scales (``_preshuffle_activation_scale``). ``variant``: the SiLU arithmetic
+    (``mxfp8_gemm_4wave.SWIGLU_VARIANTS``). Returns (codes [M, N / 2] E4M3, scales [M, N / 64] E8M0 bytes, row-major)
+    of the clamped SiLU-mul ``silu(min(gate, limit)) * clamp(up, +-limit)`` over the bf16 GEMM output."""
+    from amd_kernels.common.tensor_shim import _run_compiled
+
+    m, k = activation.shape
+    n = weight.shape[0]
+    assert n % 256 == 0, n
+    config = config or _Config(256, 256, 128, 1, 1, 1, _FOURWAVE_NT_KERNEL, 2, 2)
+    buf = torch.empty(m * (n // 2) + m * (n // 64), dtype=torch.uint8, device=activation.device)
+    i8 = lambda t: t.view(torch.int8).view(-1)  # noqa: E731
+    u8 = lambda t: t.view(torch.uint8).view(-1)  # noqa: E731
+    stream = torch.cuda.current_stream()
+    grid_max = _fourwave_grid_max()
+    plan = []
+    for tiles, tile_off, n_work in _fourwave_plan(m, n, config):
+        if tiles == (2, 2):  # the epilogue needs 64-column quadrants: the 128x256 sub-tile instead
+            r = n_work // 4
+            tiles, n_work = (2, 4), r * 2
+        plan.append((tiles, tile_off, n_work))
+    for tiles, tile_off, n_work in plan:
+        _run_compiled(
+            _fourwave_launcher(k, config.xcd_swizzle != 0, False, tiles, False, grid_max, float(limit), variant, paired),
+            i8(activation), i8(weight), buf, u8(activation_scale), u8(weight_scale), m, n, tile_off, n_work, stream,
+        )  # fmt: skip
+    codes = buf[: m * (n // 2)].view(m, n // 2).view(torch.float8_e4m3fn)
+    scales = buf[m * (n // 2) :].view(m, n // 64)
+    return codes, scales
+
+
+def swiglu_paired_weight_scale(scale: torch.Tensor, n: int) -> torch.Tensor:
+    """E8M0 scales of an N-row [gate; up] gate_up weight, 32x32 blocks [N / 32, K / 32] or per row [N, K / 32] -> the
+    per-row scales ``mxfp8_gate_up_swiglu_4w`` reads (``swiglu_row_permutation`` order, shuffled): N x K / 32 bytes."""
+    from aiter.ops.shuffle import shuffle_scale_a16w4
+
+    from .mxfp8_gemm_4wave import swiglu_row_permutation
+
+    rows = scale.view(torch.uint8)
+    if rows.shape[0] != n:
+        rows = rows.repeat_interleave(32, 0)
+    perm = torch.tensor(swiglu_row_permutation(n), device=scale.device)
+    return shuffle_scale_a16w4(rows[perm].contiguous(), 1, False)
 
 
 def _decode_fold(config: _Config) -> int:

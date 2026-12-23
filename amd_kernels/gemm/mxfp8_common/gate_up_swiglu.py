@@ -79,3 +79,114 @@ def prepare_mxfp8_gate_up_swiglu_mxfp8(weight, weight_scale, *, weight_preshuffl
     if isinstance(linear, str):
         return linear
     return Mxfp8GateUpSwiglu(linear.weight, linear.weight_scale)
+
+
+# Prefill rows (the persistent 4-wave core with the SwiGLU + MXFP8 epilogue, ``gemm.mxfp8_gate_up_swiglu_4w``) on the
+# plain [gate; up] (16, 16)-preshuffled weight with 32x32-block scales, read in place. Below 2048 rows the separate
+# gate_up GEMM, activation and quant launches are faster (MI355X, N 4608, K 5120).
+PREFILL_MIN_ROWS = 2048
+PREFILL_VARIANTS = ("full", "exp_rcp", "rcp")
+_prefill_warmed: set = set()
+
+
+def _prefill_blocker(codes, scale, n: int, k: int) -> str | None:
+    import torch
+
+    if codes.dim() != 2 or codes.dtype != torch.float8_e4m3fn or codes.shape[1] != k or not codes.is_contiguous():
+        return "mxfp8_gate_up_swiglu_mxfp8_prefill: codes must be contiguous E4M3 [M, K]"
+    if scale.dim() != 2 or scale.element_size() != 1 or tuple(scale.shape) != (codes.shape[0], k // 32):
+        return "mxfp8_gate_up_swiglu_mxfp8_prefill: scales must be row-major E8M0 [M, K / 32]"
+    if codes.shape[0] < PREFILL_MIN_ROWS:
+        return f"mxfp8_gate_up_swiglu_mxfp8_prefill: at {codes.shape[0]} rows the served chain is faster"
+    return None
+
+
+def _shuffled_activation_scale(scale):
+    """Row-major E8M0 activation scales [M, K / 32] -> the 4-wave core's shuffled layout (rows padded to 32 with 127):
+    ``aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave._shuffled_scale`` (one launch) where it exists, else
+    ``gemm._preshuffle_activation_scale``."""
+    import torch
+
+    scale = scale.view(torch.uint8)
+    try:
+        from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import _shuffled_scale
+    except ImportError:
+        from .gemm import _preshuffle_activation_scale
+
+        return _preshuffle_activation_scale(scale)
+    return _shuffled_scale(scale.contiguous())
+
+
+class Mxfp8GateUpSwigluPrefill(Prepared):
+    """gate_up + clamped SwiGLU + MXFP8 for prefill rows, bound to one gate_up weight read in place:
+    ``h(codes, scales)`` on row-major MXFP8 codes [M, K] and E8M0 scales [M, K / 32] -> (codes [M, N / 2], row-major
+    E8M0 scales [M, N / 64])."""
+
+    op = "mxfp8_gate_up_swiglu_mxfp8_prefill"
+
+    def __init__(self, weight, row_scale, limit: float, variant: str):
+        self.weight, self.row_scale, self.limit, self.variant = weight, row_scale, float(limit), variant
+        self.n, self.k = weight.shape
+
+    def blocker(self, codes, scale) -> str | None:
+        return _prefill_blocker(codes, scale, self.n, self.k)
+
+    def __call__(self, codes, scale):
+        from .gemm import mxfp8_gate_up_swiglu_4w
+
+        return mxfp8_gate_up_swiglu_4w(codes, _shuffled_activation_scale(scale), self.weight, self.row_scale,
+                                       self.limit, paired=True, variant=self.variant)  # fmt: skip
+
+
+def _warm_up(handle: Mxfp8GateUpSwigluPrefill) -> None:
+    """Compile the handle's kernels once per variant: one call at a row count whose plan (``gemm._fourwave_plan``)
+    runs the 256x256 tiles and a remainder round of 128x256 sub-tiles (more than 256 parent tiles, 1-128 left over)."""
+    import torch
+
+    key = (handle.n, handle.k, handle.limit, handle.variant, handle.weight.device)
+    if key in _prefill_warmed:
+        return
+    cols = handle.n // 256
+    first = PREFILL_MIN_ROWS // 256
+    tiles = (t for t in range(first, first + 256) if t * cols > 256 and 0 < t * cols % 256 <= 128)
+    rows = 256 * next(tiles, first)
+    dev = handle.weight.device
+    codes = torch.zeros(rows, handle.k, dtype=torch.float8_e4m3fn, device=dev)
+    scale = torch.full((rows, handle.k // 32), 127, dtype=torch.uint8, device=dev)
+    handle(codes, scale)
+    torch.accelerator.synchronize()
+    _prefill_warmed.add(key)
+
+
+def prepare_mxfp8_gate_up_swiglu_mxfp8_prefill(weight_preshuffled, block_scale, *, limit: float = 10.0,
+                                               variant: str = "full") -> Mxfp8GateUpSwigluPrefill | str:  # fmt: skip
+    """The bound op, compiled, or the reason it does not serve: ``weight_preshuffled`` the E4M3 [gate; up] weight
+    [N, K] in the (16, 16) preshuffle (read in place, no copy), ``block_scale`` its 32x32-block E8M0 scales
+    [N / 32, K / 32] (or per-row [N, K / 32]).
+
+    ``variant``, the SiLU arithmetic on the bf16 GEMM output: "full" rounds ``silu(g)`` to bf16 before the up product
+    (the epilogue of ``mxfp8_n4608_k5120.reference.gate_up_swiglu_reference``); "exp_rcp" computes
+    ``g * rcp(1 + exp(-g))`` (device-library exp, hardware rcp) and rounds the product once, the arithmetic of a HIP
+    ``silu_and_mul``; "rcp" uses the hardware exp2 / rcp with the "full" rounding."""
+    import torch
+
+    from amd_kernels.routes import available
+
+    from .gemm import swiglu_paired_weight_scale
+
+    if not available():
+        return "mxfp8_gate_up_swiglu_mxfp8_prefill: needs gfx950 with FlyDSL"
+    if variant not in PREFILL_VARIANTS:
+        return f"mxfp8_gate_up_swiglu_mxfp8_prefill: variant {variant!r} not in {PREFILL_VARIANTS}"
+    if weight_preshuffled.dim() != 2 or weight_preshuffled.element_size() != 1:
+        return "mxfp8_gate_up_swiglu_mxfp8_prefill: the weight must be E4M3 [N, K]"
+    n, k = weight_preshuffled.shape
+    if n % 256 or k % 256 or tuple(block_scale.shape) not in ((n // 32, k // 32), (n, k // 32)):
+        return (f"mxfp8_gate_up_swiglu_mxfp8_prefill: N {n} / K {k} / scales {tuple(block_scale.shape)} not served "
+                "(N, K % 256; 32x32-block or per-row scales)")
+    if not weight_preshuffled.is_contiguous() or weight_preshuffled.data_ptr() % 16:
+        return "mxfp8_gate_up_swiglu_mxfp8_prefill: the weight must be contiguous and 16-byte aligned"
+    row_scale = swiglu_paired_weight_scale(block_scale.view(torch.uint8), n)
+    handle = Mxfp8GateUpSwigluPrefill(weight_preshuffled.view(torch.float8_e4m3fn), row_scale, limit, variant)
+    _warm_up(handle)
+    return handle

@@ -17,8 +17,10 @@ vLLM's MXFP8 linears, the norm + quant producers, the QKV chain, SP hand-offs.
 - `mxfp8_linear_blocker`, `mxfp8_gemm_blocker` (the op's arguments): None when a tuned row serves the call, else the
   reason; a folder with `covers` answers per row count. `prepare_mxfp8_linear`: a checkpoint-layout weight bound
   (preshuffled, or AITER's preshuffle as is) and compiled, as a handle. Callers import these from `amd_kernels.gemm`.
-- `gate_up_swiglu.py`, `postmix.py`, `grouped.py`: gate_up + SwiGLU + MXFP8, the mHC post-mix GEMMs, the grouped
-  GEMM (MXFP8 out above 1024 rows on `mxfp8_bmm_mxfp8_out_n1024_k4096`); each `*_blocker`, `*_shapes`, `prepare_*`.
+- `gate_up_swiglu.py`, `postmix.py`, `grouped.py`: gate_up + SwiGLU + MXFP8
+  (`prepare_mxfp8_gate_up_swiglu_mxfp8_prefill`: 2048+ rows, the 4-wave core reading the plain [gate; up] preshuffled
+  weight in place, SiLU variants `full` / `exp_rcp` / `rcp`), the mHC post-mix GEMMs, the grouped GEMM (MXFP8 out
+  above 1024 rows on `mxfp8_bmm_mxfp8_out_n1024_k4096`); each `*_blocker`, `*_shapes`, `prepare_*`.
 - `gemm.mxfp8_linear`: the GEMM from a bf16 / fp16 activation, quantized in the selected row's code layout.
 - `gemm.mxfp8_gemm`: the GEMM from row-major activation codes (never a decode row); row-major scales are shuffled
   first (torch).
