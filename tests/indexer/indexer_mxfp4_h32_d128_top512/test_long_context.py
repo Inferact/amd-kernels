@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Contexts above the block select's 262144 entries, up to ``MAX_ENTRIES`` = 1048576 (the long path: ``kernel_blocks``,
-the candidate consumer's scorer and token select): exact top-512 positions (the fp64 reference, ties to the lower
-position, positions ascending, -1 padded) at 524288 and 1048576 entries, the candidate source layer's list and the
-consumer layers over it, the ragged lists, rows of every length in one tier (empty, short, below and above the block
-select's limit), ties and outliers among the block maxima, equal bits to the block path where both apply (the long path
-forced at short contexts), repeat runs, graph replay with new inputs."""
+"""Contexts up to ``MAX_ENTRIES`` = 1048576 (the streaming select, ``kernel_stream``): exact top-512 positions (the fp64
+reference, ties to the lower position, positions ascending, -1 padded) at 524288 and 1048576 entries, the candidate
+source layer's list and the consumer layers over it, the ragged lists, rows of every length in one launch (empty, short,
+up to the bound), ties and outliers among the block maxima, equal bits to the block select and the token select where
+both apply (each route forced), repeat runs, graph replay with new inputs."""
 
 import pytest
 import torch
@@ -102,8 +101,8 @@ def test_candidate_consumer_over_long_rows(ctx):
 
 @pytest.mark.parametrize("bs", [64, 128, 256])
 def test_rows_of_every_length_in_the_long_tier(bs):
-    """One call, tier 1M: empty, tiny and short rows, rows on both sides of the block select's 262144 entries, the
-    longest: every row exact, with ragged lists (the rows of both paths share one list)."""
+    """One call, tier 1M: empty, tiny and short rows, rows on both sides of 262144 entries, the longest: every row
+    exact, with ragged lists."""
     require_gfx950()
     ctx = 1048576
     lens = [0, 1, 5, 100, 4097, 100000, 262143, 262150, 300000, 600000, ctx]
@@ -158,16 +157,16 @@ def test_ties_and_outliers_among_block_maxima(ties):
         ([100000, 64000, 31000, 12000], 3, 64, "none"),
         ([100000, 48000, 9000, 40], 6, 128, "equal_pages"),
         ([100000, 48000, 9000, 40], 6, 64, "zero_q"),
-        ([140000, 100000, 66000, 3000, 12], 6, 128, "none"),  # two segments
+        ([140000, 100000, 66000, 3000, 12], 6, 128, "none"),  # the 262144-entry tier
         ([140000, 70000, 9000], 6, 64, "equal_pages"),
         ([66000, 50000], 8, 128, "none"),
         ([70000, 4000], 1, 64, "none"),
     ],
 )
-def test_long_path_equals_block_path(monkeypatch, lens, nn, P, ties):
-    """The long path forced at contexts the block path serves: positions, candidate lists and ragged lists are bit for
-    bit the block path's (same arithmetic, same tie rule), also for rows below the forced limit (served by the block
-    select in the same call)."""
+def test_streaming_select_equals_block_select(monkeypatch, lens, nn, P, ties):
+    """The streaming select (256- and 512-thread workgroups) forced where the block select serves: positions, candidate
+    lists and ragged lists are bit for bit the block select's, and the split candidate consumer's streaming token select
+    the token select's (same arithmetic, same tie rule)."""
     require_gfx950()
     ctx = max(lens)
     q, qs, w, cache, bt, ends = ix.random_inputs(lens, nn, P, DEV, seed=ctx + nn)
@@ -177,22 +176,28 @@ def test_long_path_equals_block_path(monkeypatch, lens, nn, P, ties):
         q[::2] = 0
     rows = q.shape[0]
     inputs = (q, qs, w, cache, bt, ends)
-    rg_b, rg_l = ragged_of(rows, len(lens), ctx, 128, 3), ragged_of(rows, len(lens), ctx, 128, 3)
-    out_b, cand_b = run(inputs, nn, ctx, cand=True)
-    out_b2, _ = run(inputs, nn, ctx, ragged=rg_b)
-    cons_b = torch.full((rows, 512), -9, dtype=torch.int32, device=DEV)
-    ix.indexer_candidate_topk(q, qs, w, cache, bt, ends, cand_b, cons_b, next_n=nn, max_ctx=ctx)
-    monkeypatch.setattr(host, "BLOCK_CTX_MAX", 16384)
-    assert host.blocks_tier(host.BLOCK_CTX_MAX) * 8 < ctx
-    out_l, cand_l = run(inputs, nn, ctx, cand=True)
-    out_l2, _ = run(inputs, nn, ctx, ragged=rg_l)
-    cons_l = torch.full((rows, 512), -9, dtype=torch.int32, device=DEV)
-    ix.indexer_candidate_topk(q, qs, w, cache, bt, ends, cand_l, cons_l, next_n=nn, max_ctx=ctx)
-    torch.cuda.synchronize()
-    assert torch.equal(out_l, out_b) and torch.equal(cand_l, cand_b)
-    assert torch.equal(out_l2, out_b2) and torch.equal(cons_l, cons_b)
-    for f in ("slots", "indptr", "lens"):
-        assert torch.equal(getattr(rg_l, f), getattr(rg_b, f)), f
+
+    def route(stream: bool, wide: bool):
+        monkeypatch.setattr(host, "SELECT_CTX_MAX", 0 if stream else 1 << 30)
+        monkeypatch.setattr(host, "SELECT_ROWS", 0 if stream else 1 << 30)
+        monkeypatch.setattr(host, "STREAM_WIDE_ROWS", 1 << 30 if wide else 0)
+        rg = ragged_of(rows, len(lens), ctx, 128, 3)
+        out, cand = run(inputs, nn, ctx, cand=True)
+        out2, _ = run(inputs, nn, ctx, ragged=rg)
+        cons = torch.full((rows, 512), -9, dtype=torch.int32, device=DEV)
+        rgc = ragged_of(rows, len(lens), ctx, 128, 3)
+        ix.indexer_candidate_topk(q, qs, w, cache, bt, ends, cand, cons, next_n=nn, max_ctx=ctx, ragged=rgc)
+        torch.cuda.synchronize()
+        return out, cand, out2, cons, rg, rgc
+
+    base = route(False, False)
+    for wide in (False, True):
+        got = route(True, wide)
+        for a, b in zip(base[:4], got[:4]):
+            assert torch.equal(a, b), wide
+        for rb, rs in zip(base[4:], got[4:]):
+            for f in ("slots", "indptr", "lens"):
+                assert torch.equal(getattr(rs, f), getattr(rb, f)), (wide, f)
 
 
 def test_graph_replay_long_with_new_inputs():

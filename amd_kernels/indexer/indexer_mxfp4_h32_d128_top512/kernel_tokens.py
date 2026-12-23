@@ -42,7 +42,6 @@ def compile_tokens_select(
     emit_candidates: bool = False,
     gathered: bool = False,
     max_position: int = MAX_POSITION,
-    min_end: int = 0,
 ):
     """``tokens``: the most entries of a row (the logits row holds ``tokens + 64`` floats; a multiple of 4 * ``nt``);
     ``slot_log2`` (> 0): also write the sparse attention's ragged slot lists (entries per page of the attention cache =
@@ -50,7 +49,7 @@ def compile_tokens_select(
     layer): also the row's 2048 candidate blocks, which for a row of at most 2048 blocks are all of them (ids ascending,
     -1 padded); ``gathered`` (the candidate consumer): the logits are those of the 2048 candidate blocks' tokens
     (``kernel_cand_logits``, ``tokens`` // 8 candidate blocks, -inf: padded), entry ``i`` is the position ``8 * ids[i // 8] + i % 8`` (``cand_out`` is
-    then the ids, an input; ``max_position``: the largest entry count of a row, sizes the slot table; ``min_end``: rows of at most that many entries are left to the block path)."""
+    then the ids, an input; ``max_position``: the largest entry count of a row, sizes the slot table)."""
     NN, NT, NTOK = next_n, nt, tokens
     NW = NT // 64
     E = NTOK // NT
@@ -61,7 +60,7 @@ def compile_tokens_select(
     assert not (gathered and emit_candidates) and (not gathered or (NTOK % (BLOCK * 512) == 0 and E % BLOCK == 0))
     name = f"indexer_mxfp4_tokens_select_h32_d128_top512_nn{NN}_n{NTOK}_t{NT}" + (
         f"_slots{slot_log2}_r{slot_rows}" if slot_log2 else ""
-    ) + ("_cand" if emit_candidates else "") + ("_gathered" if gathered else "") + (f"_min{min_end}" if min_end else "")
+    ) + ("_cand" if emit_candidates else "") + ("_gathered" if gathered else "")
 
     @fx.struct
     class Shared:
@@ -176,8 +175,6 @@ def compile_tokens_select(
 
         rows_t = reqs * NN
         go = row < rows_t
-        if const_expr(min_end):
-            go = go & (I(buffer_ops.buffer_load(res(row_ends, I64(rows_t) * 4), row, vec_width=1, dtype=I)) > I(min_end))
         if go:
             lr = res(logits + I64(row) * I64(logits_stride) * 4, I64(logits_stride) * 4)
             raw = [
