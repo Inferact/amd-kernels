@@ -15,7 +15,8 @@ block's rows, and computes the gates. The other splits spin on the counter's gen
 columns, which stayed in registers. The counter word is ``arrivals | generation << 8`` and re-arms itself (the publish
 adds ``256 - KS``), so replays need no memset. All splits of a block run on one XCD (workgroup ``b`` runs on XCD
 ``b % 8``), so they share an L2 and workgroup-scope fences order the partials. A waiting split depends on the last
-arrival being scheduled, so the host keeps the grid within the CU count. Calls sharing the scratch run serially.
+arrival being scheduled, so the host keeps the ``8 * KS`` neighbouring workgroups of 8 blocks within the CU count.
+Calls sharing the scratch run serially.
 """
 
 import flydsl.compiler as flyc

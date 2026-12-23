@@ -92,7 +92,8 @@ def test_no_shape_table_outside_routes():
     assert not left, left
 
 
-def test_every_routes_table_names_an_existing_package():
+def test_every_routes_table_names_an_existing_package(monkeypatch):
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: None)
     seen = 0
     for path in ROOT.glob("*/*_common/*.py"):
         mod = importlib.import_module(".".join(path.relative_to(ROOT.parent).with_suffix("").parts))

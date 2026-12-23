@@ -27,7 +27,7 @@ standalone post + mean launches (the last one comes from `norm/mhc_post_collapse
 - `pack_gate_weight`: `fn` -> the kernel's B operands, once per layer weight.
 - `warmup_mhc_post_pre_rmsnorm`: compiles every variant.
 
-Dispatch: `host._config` picks (splits, waves) by row count.
+Dispatch: `host._config` picks (splits, waves) by row count and the GPU's CU count.
 
 ## Performance
 

@@ -6,6 +6,7 @@ import functools
 import struct
 
 import torch
+from amd_kernels.routes import compute_units
 from amd_kernels.warm_up import entry
 
 from . import kernel as _kernel
@@ -13,7 +14,7 @@ from . import kernel as _kernel
 H, CHUNKS = _kernel.H, _kernel.CHUNKS
 MAX_ROWS = 4096
 N_MIX = 24
-_CU = 256  # grid bound: every split of a block must be resident while it waits for the last one
+_CU = 256  # the CUs the splits were tuned on, and assumed without a GPU
 _PART_BYTES = 8 << 20
 _scratch: dict = {}
 
@@ -31,16 +32,20 @@ def pack_gate_weight(fn: torch.Tensor) -> torch.Tensor:
 
 
 _TUNED = ((8, 20, 8), (16, 16, 10), (24, 10, 16), (32, 8, 5), (51, 5, 8))  # (row blocks <=, splits, waves)
+# fewer CUs: at most 2 chunks a wave, since with 4-5 the call without the post-mix does not repeat bitwise
+_FEW_CUS = ((8, 16, 10), (16, 8, 10), (25, 5, 16))
 
 
 def _config(m: int) -> tuple[int, int, int]:
     """(row tiles of 16 per workgroup, splits, waves), a grid within the CU count; from the m = 16 ... 768 sweeps in
-    ``benchmarks/norm/mhc_post_pre_rmsnorm_h5120`` (two or four row tiles per workgroup measured slower at every m)."""
+    ``benchmarks/norm/mhc_post_pre_rmsnorm_h5120`` (two or four row tiles per workgroup measured slower at every m).
+    The kernel lays out the splits of 8 blocks next to each other whatever m is, so those must be resident together."""
     blocks = -(-m // 16)
-    for bound, ks, waves in _TUNED:
-        if blocks <= bound:
+    cus = compute_units() or _CU
+    for bound, ks, waves in _TUNED if cus >= _CU else _FEW_CUS:
+        if blocks <= bound and max(blocks, 8) * ks <= cus:
             return 1, ks, waves
-    ks = max(k for k in (1, 2, 4) if blocks * k <= _CU or k == 1)
+    ks = max(k for k in (1, 2, 4) if blocks * k <= cus or k == 1)
     return 1, ks, 8 if ks > 1 else 16
 
 

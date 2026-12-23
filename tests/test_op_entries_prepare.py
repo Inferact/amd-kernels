@@ -63,6 +63,7 @@ def test_lm_head_and_markov_rows(monkeypatch):
     from amd_kernels import routes
 
     monkeypatch.setattr(routes, "available", lambda: True)
+    monkeypatch.setattr(routes, "compute_units", lambda: routes.FULL_CUS)
     w = meta(129280, 5120)
     lm = lambda m: gemm.bf16_gemm_blocker(meta(m, 5120), w)  # noqa: E731
     assert spans(lm, (112, 113, 128, 129, 495, 496, 512, 513)) == [113, 128, 496, 512]

@@ -14,6 +14,8 @@ import functools
 import importlib
 import importlib.util
 
+FULL_CUS = 256  # an MI355X, which every grid fits
+
 
 @functools.cache
 def available() -> bool:
@@ -26,14 +28,34 @@ def available() -> bool:
 
 
 @functools.cache
+def compute_units() -> int | None:
+    """The GPU's CUs (gfx950: 256 on an MI355X, 128 on an MI350P); None without a GPU."""
+    import torch
+
+    return torch.cuda.get_device_properties(0).multi_processor_count if torch.cuda.is_available() else None
+
+
+@functools.cache
 def _import(name: str):
     return importlib.import_module(name)
+
+
+def resident_blocker(what: str, package: str) -> str | None:
+    """Why this GPU cannot hold a launch of ``package`` (the module its ``Routes`` name), or None. A package whose
+    workgroups wait for ones dispatched later sets ``RESIDENT``, the workgroups that must be on the GPU together, one a
+    CU: with fewer CUs the launch never ends."""
+    cus = compute_units()
+    if cus is None or cus >= FULL_CUS or not available():
+        return None
+    need = getattr(_import(package), "RESIDENT", 0)
+    return f"{what} needs {need} CUs, this GPU has {cus}" if cus < need else None
 
 
 class Routes:
     """One op's registry: shape key -> the shape package (dotted module name) that serves it.
 
-    ``names`` labels the key's fields in the reason text; without it the key is printed as is.
+    ``names`` labels the key's fields in the reason text; without it the key is printed as is. A key whose package
+    needs more CUs than the GPU has (``resident_blocker``) is declined.
     """
 
     def __init__(self, op: str, hosts: dict, names: tuple[str, ...] | None = None):
@@ -51,7 +73,7 @@ class Routes:
 
     def blocker(self, key) -> str | None:
         if key in self.hosts:
-            return None
+            return resident_blocker(f"{self.op}: {self.describe(key)}", self.hosts[key])
         return f"{self.op}: no kernel for {self.describe(key)} (covered: {sorted(self.hosts)})"
 
     def host(self, key):
@@ -61,10 +83,8 @@ class Routes:
 
     def package(self, key):
         """The shape package of ``key``; ValueError with the blocker's reason when none serves it."""
-        name = self.hosts.get(key)
-        if name is None:
-            raise ValueError(self.blocker(key))
-        return _import(name)
+        check(self.blocker(key))
+        return _import(self.hosts[key])
 
     def module(self, key, name: str):
         """Module ``name`` inside the shape package of ``key``."""

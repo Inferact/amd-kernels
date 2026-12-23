@@ -50,6 +50,7 @@ def meta(*shape, dtype=bf):
 @pytest.fixture
 def gfx950(monkeypatch):
     monkeypatch.setattr(routes, "available", lambda: True)
+    monkeypatch.setattr(routes, "compute_units", lambda: routes.FULL_CUS)
 
 
 @pytest.mark.parametrize("module", list(ROUTED), ids=lambda m: m.__name__.rsplit(".", 1)[1])

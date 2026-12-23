@@ -212,6 +212,8 @@ No caller changes: the next call with the new key routes to the new package.
 - [ ] Measured row ranges are in `Rows` (or the shape package's tuned rows), not in the caller.
 - [ ] A weight-binding op has `prepare_<op>`, which compiles every variant the caller can hit and returns a handle or
       a reason.
+- [ ] A launch whose workgroups wait for ones dispatched later fits on 128 CUs, or its package sets `RESIDENT` (the
+      workgroups that must be on the GPU together) and `Routes` declines it on a GPU with fewer CUs.
 - [ ] The kernel matches its `reference.py`; tests cover the served shapes and the padding rows.
 - [ ] `tests/test_entry_convention.py`, `tests/test_op_entries.py` and `tests/test_op_entries_prepare.py` pass.
 
