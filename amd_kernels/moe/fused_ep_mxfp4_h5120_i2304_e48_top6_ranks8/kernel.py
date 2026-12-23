@@ -80,7 +80,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import arith, llvm, scf
+from flydsl._mlir.dialects import arith, llvm, rocdl, scf
 from flydsl.compiler.mlir_utils import convert_to_mlir_attr
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.rocdl.experimental import sched_vgpr
@@ -470,6 +470,11 @@ def _retire_fin_for(world):
     return retire
 
 
+def _dpp(v, ctrl):
+    """The i32 ``v`` of the lane that DPP ``ctrl`` selects (0 outside the row): a VALU move, no LDS round trip."""
+    return fx.Int32(rocdl.update_dpp(T.i32, llvm.mlir_undef(T.i32), fx.as_ir_value(fx.Int32(v)), ctrl, 0xF, 0xF, True))
+
+
 @functools.cache
 def _send_mxfp8_for(world, epr, tn, nslot):
     """``send(d0, d1, d2, d3, src, tok, slot, do, f8, pools, nb, col, tx)``: the 8 bf16 columns ``nb * tn + col``
@@ -489,15 +494,16 @@ def _send_mxfp8_for(world, epr, tn, nslot):
         for j in range_constexpr(1, 8):
             z = fx.math.absf(f[j])
             amax = (amax > z).select(amax, z)
-        for o in (1, 2):
-            z = amax.shuffle_xor(o, 64)
+        for ctrl in (0xB1, 0x4E):  # quad_perm [1, 0, 3, 2] / [2, 3, 0, 1]: the lane xor 1 / xor 2
+            z = _dpp(amax.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
             amax = (amax > z).select(amax, z)
         e = _e8m0(amax)
         scale = (e << 23).bitcast(fx.Float32)
         cw = [_fp8(_fp8(fx.Int32(0), f[4 * q], f[4 * q + 1], scale, False), f[4 * q + 2], f[4 * q + 3], scale, True)
               for q in range_constexpr(2)]
-        sw = ((e & 255) | ((e.shuffle_xor(4, 64) & 255) << 8) | ((e.shuffle_xor(8, 64) & 255) << 16)
-              | ((e.shuffle_xor(12, 64) & 255) << 24))
+        # row_shl 4 / 8 / 12: the first lane of 16 (the one that stores the word) reads lanes 4, 8, 12
+        sw = ((e & 255) | ((_dpp(e, 0x104) & 255) << 8) | ((_dpp(e, 0x108) & 255) << 16)
+              | ((_dpp(e, 0x10C) & 255) << 24))
         pool = _sel(pools, src)
         r8 = fx.Int64(tok) * TOPK + fx.Int64(slot)
         if do & f8:
