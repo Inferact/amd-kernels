@@ -154,9 +154,9 @@ def test_variants_and_prefill_rows():
 
 
 def worker_skew(rank, errors):
-    """Every row count with every kind of call (branch only, two inputs, pushed), queued back to back with a different
-    rank delayed before each: slots, parities and the per-slot counters stay in step while rows and grids change under
-    calls that have not run yet. Outputs are checked at the end."""
+    """Every row count with every kind of call (branch only, two inputs, at 18-512 rows pushed), queued back to back
+    with a different rank delayed before each: slots, parities and the per-slot counters stay in step while rows and
+    grids change under calls that have not run yet. Outputs are checked at the end."""
     dev = torch.device("cuda", rank)
     c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
     main, side = torch.cuda.current_stream(), torch.cuda.Stream(dev)

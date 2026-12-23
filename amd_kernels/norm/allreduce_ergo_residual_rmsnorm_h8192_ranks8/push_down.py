@@ -14,8 +14,9 @@ LDS) is adapted from ``gemm_a16w16_gfx950_kernel`` in ROCm/aiter and uses its lo
 use (``G``: ``kernel.grid_for(m, pushed=True)``).
 
 This launch waits for nobody. It runs beside the routed experts. With their w2 in the row layout, one of their
-workgroups leaves a compute unit 97280 bytes of LDS; every tile here takes more, so it starts where the experts are done
-and does not displace them. Workgroups on the shuffled layout take at most 24576 bytes: LDS then holds no tile back.
+workgroups leaves a compute unit at most 97280 bytes of LDS; every tile here takes more, so it starts where the experts
+are done and does not displace them. On the shuffled layout most of their decode workgroups take 24576 bytes or less,
+and LDS then holds no tile back.
 """
 import functools
 
