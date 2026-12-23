@@ -15,18 +15,9 @@ H, D, ROT, N, K = _kernel.H, _kernel.D, _kernel.ROT, _kernel.N, _kernel.K
 SCALE_COLS = K // 32
 
 
-# a launch of one round of work items (<= 512 rows) applies the RoPE on the read side of its last tile's LDS
-# transpose (``compile_q_rope_gemm(one_round=True)``): no side buffer, no RoPE tail; False: the side-buffer path
-ONE_ROUND_TAIL = True
-# with it, the KV row's loads go out during the last two K-steps too (one row per wave: rows <= 4 x GRID_MAX)
-KV_EARLY = True
-GRID_MAX = 256
-
-
 @functools.cache
-def _gemm_exe(tiles: tuple, top: bool, block_size: int, one_round: bool = False, kv_early: bool = False):
-    return _kernel.compile_q_rope_gemm(tiles=tiles, top=top, block_size=block_size, one_round=one_round,
-                                       kv_early=kv_early)  # fmt: skip
+def _gemm_exe(tiles: tuple, top: bool, block_size: int, one_round: bool):
+    return _kernel.compile_q_rope_gemm(tiles=tiles, top=top, block_size=block_size, one_round=one_round)
 
 
 class Launch(NamedTuple):
@@ -106,16 +97,16 @@ def _mxfp8_q_rope_fp8_kv_insert(
     assert slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous() and slot_mapping.shape[0] >= n
     assert cos_sin_cache.is_contiguous() and kv_scale.dtype == q_scale_inv.dtype == torch.float32
     assert kv_cache.stride(2) == 1 and kv_cache.stride(1) == D
-    side = torch.empty((n, H, ROT), dtype=torch.bfloat16, device=codes.device)
     ln = plan(n)
-    one_round = ONE_ROUND_TAIL and ln.n_work <= GRID_MAX
-    kv_early = one_round and KV_EARLY and n <= 4 * min(ln.n_work, GRID_MAX)
+    one_round = ln.n_work <= _kernel.GRID_MAX
+    # one round: a workgroup per work item, a KV row per wave, no side buffer
+    assert not one_round or n <= _kernel._N_WAVES * ln.n_work, (n, ln)
+    side = torch.empty(1 if one_round else n * H * ROT, dtype=torch.bfloat16, device=codes.device)
     i8 = lambda t: t.view(torch.int8).reshape(-1)  # noqa: E731
     u8 = lambda t: t.view(torch.uint8).reshape(-1)  # noqa: E731
     _run_compiled(
-        _gemm_exe(ln.tiles, ln.top, kv_cache.shape[1], one_round, kv_early), i8(codes), i8(weight), i8(q_fp8),
-        side.view(-1), u8(scale), u8(weight_scale), q_scale_inv.view(-1), n, 0, ln.n_work, kv.data_ptr(),
-        positions.data_ptr(),
+        _gemm_exe(ln.tiles, ln.top, kv_cache.shape[1], one_round), i8(codes), i8(weight), i8(q_fp8), side,
+        u8(scale), u8(weight_scale), q_scale_inv.view(-1), n, 0, ln.n_work, kv.data_ptr(), positions.data_ptr(),
         cos_sin_cache.data_ptr(), slot_mapping.data_ptr(), kv_cache.data_ptr(), kv_scale.data_ptr(),
         cos_sin_cache.shape[0], n, n if n_insert is None else n_insert, kv_cache.stride(0) * kv_cache.element_size(),
         torch.cuda.current_stream(codes.device),
