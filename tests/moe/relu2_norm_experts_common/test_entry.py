@@ -110,3 +110,21 @@ def test_expert_parallel_reasons():
     assert "experts per rank" in relu2_norm_expert_parallel_blocker(0, 8, None, None, experts_per_rank=64, **kw)
     assert "tokens per rank above" in relu2_norm_expert_parallel_blocker(0, 8, None, None, max_tokens=1 << 20, **kw)
     assert "no kernel for ranks=3" in prepare_relu2_norm_expert_parallel(0, 3, None, None, **kw)
+
+
+def test_expert_parallel_without_push_holds_no_staging_rows(monkeypatch):
+    from amd_kernels.moe import prepare_relu2_norm_expert_parallel
+    from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import host
+
+    pools = []
+
+    def alloc(nbytes, device):
+        pools.append(nbytes)
+        raise MemoryError  # the size is known; no GPU here
+
+    monkeypatch.setattr(host, "_alloc_pool", alloc)
+    for push in ({}, {"push": True}, {"push": False}):
+        with pytest.raises(MemoryError):
+            prepare_relu2_norm_expert_parallel(0, 8, None, None, hidden=8192, inter=4096, top_k=8, **push)
+    default, pushing, direct = pools
+    assert default == pushing and pushing - direct >= 256 << 20
