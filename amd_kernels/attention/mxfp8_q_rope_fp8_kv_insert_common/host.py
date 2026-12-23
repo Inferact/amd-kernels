@@ -11,8 +11,9 @@ _ROUTES = Routes(
     {(64, 512, 64, 1280): "amd_kernels.attention.mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280"},
     ("heads", "dim", "rotary_dim", "k"),
 )
-# beat the served chain (the bf16 GEMM + rope_fp8_kv_insert) in graph replay, cold weights: benchmark_chain.py
-_ROWS = Rows((80, 256), (288, 1024))
+# beat the served chain (the bf16 GEMM + rope_fp8_kv_insert) in graph replay, cold weights: benchmark_chain.py; measured
+# to 16384 rows, bounded where the e4m3 q [rows, 64, 512] still has 32-bit offsets with room to spare
+_ROWS = Rows((80, 256), (288, 32768))
 
 
 def mxfp8_q_rope_fp8_kv_insert_shapes() -> frozenset:
