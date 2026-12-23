@@ -10,7 +10,8 @@ from amd_kernels.routes import Routes
 
 _SCORE_ROUTES = Routes("mxfp4_prefill_score", {(32, 128): "amd_kernels.indexer.mxfp4_prefill_score_d128_h32"},
                        ("heads", "d"))
-_TOPK_ROUTES = Routes("mxfp4_prefill_topk", {(2048,): "amd_kernels.indexer.mxfp4_prefill_topk_d128_h32_top2048"},
+_TOPK_ROUTES = Routes("mxfp4_prefill_topk", {(512,): "amd_kernels.indexer.mxfp4_prefill_topk_d128_h32_top512",
+                                             (2048,): "amd_kernels.indexer.mxfp4_prefill_topk_d128_h32_top2048"},
                       ("topk",))
 
 

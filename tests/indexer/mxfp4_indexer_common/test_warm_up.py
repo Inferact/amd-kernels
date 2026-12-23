@@ -43,13 +43,16 @@ def scenario(workers):
         out = torch.full((rows, args[3].shape[0] * 64), 7.0, device="cuda")
         return lambda: mxfp4_prefill_score(*args, out, 1.0), (out,)
 
-    def topk(rows, width):
+    def topk(rows, width, k=2048):
         logits = make_logits("gauss", rows, width, seed=rows)
         ks, ke = make_windows(rows, width, "causal")
-        out = torch.full((rows, 2048), -7, dtype=torch.int32, device="cuda")
+        out = torch.full((rows, k), -7, dtype=torch.int32, device="cuda")
         return lambda: mxfp4_prefill_topk(logits, ks, ke, out), (out,)
 
-    for make, shape in ((paged, (2, 4, 4096)), (score, (8, 4096)), (topk, (16, 8192))):
+    def topk512(rows, width):
+        return topk(rows, width, 512)
+
+    for make, shape in ((paged, (2, 4, 4096)), (score, (8, 4096)), (topk, (16, 8192)), (topk512, (16, 8192))):
         make(*shape)[0]()
     torch.cuda.synchronize()
     warmed = sorted(name for name, _ in warm_up.warmed())
@@ -58,6 +61,7 @@ def scenario(workers):
     walk = [paged(s, q, w) for w in (4096, 32768, 131072) for s, q in ((1, 1), (2, 3), (3, 4), (8, 5), (2, 6), (64, 4))]
     walk += [score(r, k) for r, k in ((1, 64), (5, 700), (64, 9000), (512, 40000))]
     walk += [topk(r, w) for r, w in ((1, 700), (16, 70000), (256, 20000))]
+    walk += [topk512(r, w) for r, w in ((1, 700), (16, 72256), (256, 20000))]
     for call, _ in walk:
         call()
     torch.cuda.synchronize()
@@ -75,7 +79,8 @@ def scenario(workers):
     paged_score_topk_preallocate("cuda", [stream], cache=paged_inputs(1, 1, 64)["cache"],
                                  out_indices=torch.empty(1, 2048, dtype=torch.int32, device="cuda"))
     graphs = {}
-    for name, (call, outs) in (("paged", paged(3, 4, 32768)), ("score", score(64, 9000)), ("topk", topk(65, 20000))):
+    for name, (call, outs) in (("paged", paged(3, 4, 32768)), ("score", score(64, 9000)), ("topk", topk(65, 20000)),
+                                 ("topk512", topk512(65, 20000))):
         init = [o.clone() for o in outs]  # the scorer leaves positions outside the windows' pages as they were
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
