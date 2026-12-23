@@ -117,8 +117,8 @@ def test_off_table_shapes(on_gfx950):
          "topk=1024", "(32, 128, 2048, 64)"),
         (prefill.mxfp4_prefill_score, prefill.mxfp4_prefill_score_blocker, score_args(heads=64),
          "heads=64, d=128", "(32, 128)"),
-        (prefill.mxfp4_prefill_topk, prefill.mxfp4_prefill_topk_blocker, topk_args(topk=512),
-         "topk=512", "(2048,)"),
+        (prefill.mxfp4_prefill_topk, prefill.mxfp4_prefill_topk_blocker, topk_args(topk=1024),
+         "topk=1024", "(512,), (2048,)"),
     ]
     for op, reason, args, dims, covered in cases:
         why = reason(**args)
@@ -131,7 +131,7 @@ def test_off_table_shapes(on_gfx950):
     with pytest.raises(ValueError, match="no kernel"):
         paged.paged_score_topk_preallocate("cpu", [], cache=a["cache"], out_indices=a["out_indices"])
     with pytest.raises(ValueError, match="no kernel"):
-        prefill.prefill_topk_workspace_bytes(8, 8192, topk=512)
+        prefill.prefill_topk_workspace_bytes(8, 8192, topk=1024)
 
 
 def test_served_shapes_have_no_reason(on_gfx950):

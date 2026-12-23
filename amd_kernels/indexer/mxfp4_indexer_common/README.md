@@ -10,6 +10,7 @@ arguments through, so its outputs are the package's bit for bit.
 |---|---|---|
 | decode scores + per-row top-k | (32, 128, 2048, 64) | `indexer/mxfp4_paged_score_topk_d128_h32_top2048` |
 | prefill logits of ragged rows | (32, 128) | `indexer/mxfp4_prefill_score_d128_h32` |
+| prefill top-k of each row's window | (512,) | `indexer/mxfp4_prefill_topk_d128_h32_top512` |
 | prefill top-k of each row's window | (2048,) | `indexer/mxfp4_prefill_topk_d128_h32_top2048` |
 
 Keys: decode (heads, head dim) of `q_payload`, top-k of `out_indices`, page rows of `cache`; prefill scores (heads,
