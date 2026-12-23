@@ -140,12 +140,12 @@ def test_ranks8_experts63():
     run_on_8_gpus(worker, 63, cases, [[24] * WORLD], timeout=1800)
 
 
-def shared_worker(rank, errors, epr, cases, graph_counts, bound=None):
+def shared_worker(rank, errors, epr, cases, graph_counts, bound=None, checked=CHECKED):
     """The FP8 shared expert in the same launch (MXFP8 rows): ``ep_reference(shared_expert=...)`` where
     ``ExpertParallel.runs_shared_expert`` holds, else the routed experts alone (``w.routed()``), with the group's
     largest count as the hint or (``hinted`` False) each rank's own count, so the ranks may decide differently
-    (``bound``: ``host.SHARED_TOKENS`` lowered to it); two runs and a graph replay bit for bit; nothing compiles after
-    the warm-up."""
+    (``bound``: ``host.SHARED_TOKENS`` lowered to it; ``checked``: the first and last rows compared, None: every row);
+    two runs and a graph replay bit for bit; nothing compiles after the warm-up."""
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
     from flydsl.compiler.jit_function import MlirCompiler
 
@@ -180,8 +180,8 @@ def shared_worker(rank, errors, epr, cases, graph_counts, bound=None):
             tag = f"rank {rank} shared case {ci} {kind} counts {counts}"
             if not torch.equal(out, again):
                 errors.append(f"{tag}: two runs differ")
-            k = min(m, CHECKED)
-            if k:  # the first and the last CHECKED rows (the last shared row blocks of a large call)
+            k = min(m, checked or m)
+            if k:  # the first and the last checked rows (the last shared row blocks of a large call)
                 sel = torch.cat([torch.arange(k), torch.arange(max(k, m - k), m)]).to(dev)
                 want = ref.ep_reference(codes[sel], scales[sel], raws, tw[sel], ids[sel], shared if sh else None)
                 cos, row = _cos(out[sel], want)
@@ -232,6 +232,14 @@ def test_ranks8_shared_expert_128_row_tier():
              ("hot", [1024, 0, 5, 300, 64, 1, 128, 33], True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
              ("skew", [1024] * WORLD, True)]
     run_on_8_gpus(shared_worker, 49, cases, [768, 600, 0, 7, 200, 48, 513, 96], timeout=1800)
+
+
+def test_ranks8_shared_expert_128_row_tier_every_row():
+    # every row against the reference: the shared GEMM2 tiles over the XCD queues by column tile (several blocks per
+    # expert, so per-XCD queues), 1-16 shared blocks per rank and none on an idle rank
+    cases = [("hot", [768] * WORLD, True), ("skew", [600, 3, 64, 0, 200, 448, 17, 96], True),
+             ("skew", [1024] * WORLD, True)]
+    run_on_8_gpus(shared_worker, 49, cases, [768, 600, 0, 7, 200, 48, 513, 96], None, None, timeout=1800)
 
 
 def test_ranks8_shared_expert62():

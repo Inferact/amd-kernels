@@ -46,8 +46,8 @@ dispatch, so with at most ``SHARED_EARLY`` blocks the workgroups that do not dis
 arrival wait (non-temporal weight loads) and the queue skips them; the XCD runs are then split over the routed blocks
 only. In the 128-row tier all of its GEMM1 tiles run there (cached weight loads, its blocks share them; its FP8 GEMM1
 body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies; its GEMM2
-tiles then go to the 8 XCD queues by column tile (column c to queue c mod 8, all shared blocks of a column back to back,
-between the run's GEMM1 and routed GEMM2 tiles), so every FP8 w2 column tile is read on one XCD. A pool with the
+tiles then go to the 8 XCD queues by column tile (column c to queue c mod 8, all shared blocks of a column back to
+back, between the run's GEMM1 and routed GEMM2 tiles), so every FP8 w2 column tile is read on one XCD. A pool with the
 shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
 rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
 
@@ -1672,13 +1672,10 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             if tx < world:
                     _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
 
-        # with every shared GEMM1 tile early (the 128-row tier), the shared GEMM2 tiles go to every XCD queue by column
-        # tile, between the run's GEMM1 and routed GEMM2 tiles: each FP8 w2 column tile is read on one XCD, where the
-        # shared blocks of that column run back to back, and XCD 0 no longer drains last (-6..-9 us at 612-720 tokens)
-        shx = shared_expert and early_all
+        shx = shared_expert and early_all  # shared GEMM2 tiles by column (docstring): -6..-9 us at T 612-720
 
         def q_sh(y):
-            """The shared GEMM2 tiles in XCD ``y``'s queue (``shx``): column tiles y, y + 8, .. of every shared block."""
+            """The shared GEMM2 tiles in XCD ``y``'s queue (``shx``): column tiles y, y + 8, .. of each shared block."""
             return ((c2 - y + XCDS - 1) // XCDS) * npre if const_expr(shx) else fx.Int32(0)
 
         def q_size(y):
