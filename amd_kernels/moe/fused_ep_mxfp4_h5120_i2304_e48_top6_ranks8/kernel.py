@@ -24,8 +24,10 @@ tile into the caches), scan the experts' row counts into a block table (blocks o
 pop work items: GEMM1 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles,
 its weight loads are in flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y``
 owns the run of blocks ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2
-serves an expert's weights to all of its blocks; a workgroup whose own queue is empty takes from the queue with the most
-items left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
+serves an expert's weights to all of its blocks; a workgroup claims its next item of the own queue while it runs the
+current one, except the queue's last ``SYNC_TAIL`` items, which it claims when the current item ends (left unclaimed,
+they stay available to the workgroups of an XCD whose queue ran dry); a workgroup whose own queue is empty takes from
+the queue with the most items left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
 workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
 finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 8-wave
@@ -125,7 +127,8 @@ ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every ran
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
 ROW_SKIP = 128  # tiles of at least this many rows skip the MFMAs of their 16-row tiles without rows (no gain below)
 TILE_TID = 128  # tiles of at least this many rows take the thread id from an opaque copy (removes their spills)
-SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are claimed when the current item ends
+SYNC_TAIL = 128  # per-XCD queues: the own queue's last items are claimed when the current item ends (8 ranks, epr 49:
+# 128-row tier -4.7..-7.0 us per call at 576-1024 tokens; 64-row tier 64 / 256 / all slower)
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
 # a mixed launch (``compile_fused(mix=True)``, 64-row tier, MXFP4 rows): a routed expert with more than 64 rows gets
@@ -1237,7 +1240,7 @@ def _store32_sys(addr, value):
 #   768-1023   NEXP (per-XCD queues)
 #   1024-1279  PLAN_IDS (dispatch only)
 #   1280-1535  ACKED (dispatch only)
-#   1284       TAIL_LIM (64-row tier): in ACKED's space, written after the dispatch phase's last barrier
+#   1284       TAIL_LIM (per-XCD queues): in ACKED's space, written after the dispatch phase's last barrier
 #   1536       RET_LDS (MXFP8 return)
 PLAN_IDS = 1024  # byte offset of the dispatch's route ids in the plan region of LDS
 PLAN_BYTES = 2048
@@ -1530,7 +1533,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         lds = max(lds, lds1b, lds2b)
     xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
     pf_on = nwv == 8  # weight prefetch during the arrival wait
-    late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
+    late_pop = bm >= 64  # late claim of the own queue's last items
     name = (f"moe_fused_ep{world}x{epr}_{'a4' if a4 else 'a8'}w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
             + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
@@ -1737,7 +1740,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
 
         def next_item(q, popped, cur=None, recheck=False):
             """Thread 0: item ``q`` of the own XCD's queue (``q << 3 | xcd``), else one of the other queue with the most
-            items left, else -1. ``recheck`` (64-row tier): claim ``q`` again when the current item ``cur``
+            items left, else -1. ``recheck``: claim ``q`` again when the current item ``cur``
             was one of the own queue's last."""
             res = fx.Int32(-1)
             if tx == 0:
