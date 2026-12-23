@@ -204,7 +204,7 @@ PREFILL_BRANCHES = [
 MONO_BRANCHES = [
     ("rows", lambda a: a.update(mono_args(rows=18, qlen=6)), "18 rows (the kernel takes 1..16)"),
     ("qlen", _set("qlen", 5), "rows of 5-token requests"),
-    ("scratch", _set("ws", E.kda_mono_workspace(META, hidden=7168, heads=12, head_dim=128, max_tokens=4)),
+    ("scratch", lambda a: a.update(ws=E.kda_mono_workspace(META, hidden=7168, heads=12, head_dim=128, max_tokens=4)),
      "workspace scratch"),
     ("layer", _set("layer", 256), "layer slot 256"),
     ("prefix", _set("prefix", t(12, 7168, dtype=F32)), "prefix"),
