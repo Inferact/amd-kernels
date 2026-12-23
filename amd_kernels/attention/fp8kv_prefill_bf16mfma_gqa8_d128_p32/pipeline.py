@@ -69,126 +69,35 @@ def _bitcast_f32(value):
     return as_mlir_value(fx.Int32(value).bitcast(fx.Float32).ir_value())
 
 
-def _attn_mask_vec2_imm(rel_i32, neg_inf_i32, thr_x, thr_y, x_ref_i32, y_ref_i32):
-    """Causal pair mask: ``rel < thr ? -inf : score``, on the f32 bit patterns."""
-    rel = fx.Int32(rel_i32)
-    neg_inf = fx.Int32(neg_inf_i32)
-    out_x = (rel < fx.Int32(thr_x)).select(neg_inf, fx.Int32(x_ref_i32))
-    out_y = (rel < fx.Int32(thr_y)).select(neg_inf, fx.Int32(y_ref_i32))
-    return out_x.ir_value(), out_y.ir_value()
+def _anchor_v_o(v_o):
+    """Pin the O accumulators at the current source position."""
+    acc = [as_mlir_value(x) for x in v_o]
+    n = len(acc)
+    ret_ty = ir.Type.parse(f"!llvm.struct<({', '.join(['vector<4xf32>'] * n)})>")
+    ret = llvm.inline_asm(ret_ty, acc, "", ",".join(["=v"] * n + [str(i) for i in range(n)]), has_side_effects=True)
+    return [llvm.extractvalue(acc[i].type, ret, [i]) for i in range(n)]
 
 
-def _reduction_pair(v_f32):
-    v_i32 = _bitcast_i32(v_f32)
-    pair_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
-    swapped = rocdl.permlane32_swap(pair_ty, v_i32, v_i32, False, True)
-    lhs_i32 = llvm.extractvalue(T.i32, swapped, [0])
-    rhs_i32 = llvm.extractvalue(T.i32, swapped, [1])
-    return _bitcast_f32(lhs_i32), _bitcast_f32(rhs_i32)
+def _swap32(a, b):
+    """Lanes 0..31 of ``b`` against lanes 32..63 of ``a``: ([a.lo, b.lo], [a.hi, b.hi])."""
+    pair = ir.Type.parse("!llvm.struct<(i32, i32)>")
+    r = rocdl.permlane32_swap(pair, _bitcast_i32(a), _bitcast_i32(b), False, True)
+    return tuple(fx.Float32(_bitcast_f32(llvm.extractvalue(T.i32, r, [i]))) for i in range(2))
 
 
-def _anchor_v_o(traits, v_o):
-    """Pin v_o accumulators at the current source position."""
-    acc_irs = [as_mlir_value(v_o[dc]) for dc in range_constexpr(traits.D_CHUNKS)]
-    ret_ty = ir.Type.parse(
-        f"!llvm.struct<({', '.join(['vector<16xf32>'] * traits.D_CHUNKS)})>"
-    )
-    constraints = ",".join(
-        ["=v"] * traits.D_CHUNKS + [str(i) for i in range(traits.D_CHUNKS)]
-    )
-    ret = llvm.inline_asm(
-        ret_ty,
-        acc_irs,
-        "",
-        constraints,
-        has_side_effects=True,
-    )
-    return [
-        llvm.extractvalue(acc_irs[dc].type, ret, [dc])
-        for dc in range_constexpr(traits.D_CHUNKS)
-    ]
+def _swap16(a, b):
+    """As ``_swap32`` between the 16-lane rows of each half."""
+    pair = ir.Type.parse("!llvm.struct<(i32, i32)>")
+    r = rocdl.permlane16_swap(pair, _bitcast_i32(a), _bitcast_i32(b), False, True)
+    return tuple(fx.Float32(_bitcast_f32(llvm.extractvalue(T.i32, r, [i]))) for i in range(2))
 
 
-def _score_pair_to_lists(v_s):
-    s_lo, s_hi = v_s
-    return (
-        [Vec(s_lo)[r] for r in range_constexpr(16)],
-        [Vec(s_hi)[r] for r in range_constexpr(16)],
-    )
-
-
-def _score_lists_to_vecs(v_s_lists):
-    s_lo, s_hi = v_s_lists
-    return (
-        Vec.from_elements([as_mlir_value(v) for v in s_lo], fx.Float32).ir_value(),
-        Vec.from_elements([as_mlir_value(v) for v in s_hi], fx.Float32).ir_value(),
-    )
-
-
-def _reduce_score_pair(v_s, initial, reducer, fm_fast):
-    s_lo, s_hi = v_s
-    acc = initial
-    for r in range_constexpr(16):
-        acc = reducer(acc, s_lo[r], fm_fast)
-    for r in range_constexpr(16):
-        acc = reducer(acc, s_hi[r], fm_fast)
-    return acc
-
-
-def _lane_pair_reduce(v, reducer, fm_fast):
-    lhs, rhs = _reduction_pair(v)
-    return reducer(lhs, rhs, fm_fast)
-
-
-def _score_pair_max(v_s, neg_inf, fm_fast):
-    reducer = lambda a, b, _fm: fx.maxnumf(a, b)
-    return _lane_pair_reduce(
-        _reduce_score_pair(v_s, neg_inf, reducer, fm_fast), reducer, fm_fast
-    )
-
-
-def _scale_o_accs(v_o, scale_scalar, traits):
-    scale_vec = fx.full(16, fx.Float32(scale_scalar), fx.Float32)
-    for dc in range_constexpr(traits.D_CHUNKS):
-        v_o[dc] = Vec(v_o[dc]) * scale_vec
-
-
-def _causal_pair_thresholds(kv_vectorized):
-    if const_expr(kv_vectorized):
-        return [
-            (0, 1),
-            (2, 3),
-            (4, 5),
-            (6, 7),
-            (16, 17),
-            (18, 19),
-            (20, 21),
-            (22, 23),
-        ]
-    return [
-        (0, 1),
-        (2, 3),
-        (8, 9),
-        (10, 11),
-        (16, 17),
-        (18, 19),
-        (24, 25),
-        (26, 27),
-    ]
-
-
-def _apply_dualwave_causal_mask_pair(s_values, rel_i32, neg_inf_i32, pair_thresholds):
-    for p in range_constexpr(len(pair_thresholds)):
-        thr_x, thr_y = pair_thresholds[p]
-        idx_x = p * 2
-        idx_y = p * 2 + 1
-        x_bits = _bitcast_i32(s_values[idx_x])
-        y_bits = _bitcast_i32(s_values[idx_y])
-        new_x, new_y = _attn_mask_vec2_imm(
-            rel_i32, neg_inf_i32, thr_x, thr_y, x_bits, y_bits
-        )
-        s_values[idx_x] = _bitcast_f32(new_x)
-        s_values[idx_y] = _bitcast_f32(new_y)
+def reduce_rows(x, op):
+    """``x[b]``: a value a lane of query row 16 b + lane % 16. Reduces over the four lanes of each row; every lane gets
+    both rows' results."""
+    half = op(*_swap32(x[0], x[1]))  # lanes 0..31: row block 0, lanes 32..63: row block 1
+    full = op(*_swap16(half, half))
+    return list(_swap32(full, full))
 
 
 def _cu_load(div, idx, cu_atom, cu_v1i32):
@@ -246,14 +155,10 @@ def _buffer_load_128(elem_index, _load_atom_128, q_div, q_load_i32x4_type):
     )
 
 
-def _buffer_store_128(
-    pack_i32_vec, elem_index, _o_store_reg_128, _store_atom_128, o_div
-):
-    """128-bit register->global store (buffer_store_dwordx4) into O."""
-    fx.memref_store_vec(pack_i32_vec, _o_store_reg_128)
-    fx.copy(
-        _store_atom_128, _o_store_reg_128, fx.slice(o_div, (None, fx.Int32(elem_index)))
-    )
+def _buffer_store_64(pack_i32_vec, elem_index, reg_64, atom_64, o_div):
+    """64-bit register->global store (buffer_store_dwordx2) into O."""
+    fx.memref_store_vec(pack_i32_vec, reg_64)
+    fx.copy(atom_64, reg_64, fx.slice(o_div, (None, fx.Int32(elem_index))))
 
 
 @dataclass(frozen=True)
@@ -305,7 +210,6 @@ class DualwaveSwpFp8Traits:
     LDS_KV_TOTAL_SIZE: int
     DUALWAVE_SWP_K_BUF_BASE: tuple[int, int]
     VT_BF16_TOTAL: int
-    DUALWAVE_SWP_RESCALE_THRESHOLD: float
     SCHED_MFMA_MASK: int
     SCHED_DS_READ_MASK: int
     NEG_INF_F32_BITS: int
@@ -320,7 +224,6 @@ def _make_dualwave_swp_fp8_traits(
     num_heads,
     num_kv_heads,
     head_dim,
-    rescale_threshold,
     head_dim_v=None,
     block_m=256,
     causal=True,
@@ -335,32 +238,15 @@ def _make_dualwave_swp_fp8_traits(
     return_lse=False,
     new_kv=False,
 ):
-    """Build gfx950 DUALWAVE_SWP fp8 compile-time layout traits.
-
-    ``head_dim`` is the QK reduction width (a multiple of 64: the QK MFMA is
-    32x32x64) and ``head_dim_v`` the V/output width, tiled in 32-wide D_CHUNKs.
-    """
+    """Build gfx950 DUALWAVE_SWP fp8 compile-time layout traits."""
     if head_dim_v is None:
         head_dim_v = head_dim
-    if head_dim % 64:
-        raise RuntimeError(
-            f"fp8 flash attention needs head_dim % 64 == 0, got head_dim={head_dim}"
-        )
-    # D_CHUNKS == head_dim_v // 32 must land in [2, 6]: below 2 `_anchor_v_o`
-    # aborts LLVM, above 6 the high D_CHUNKs come back wrong.
-    if head_dim_v % 32 or not 64 <= head_dim_v <= 192:
-        raise RuntimeError(
-            "fp8 flash attention needs 64 <= head_dim_v <= 192 and head_dim_v % 32 == 0, "
-            f"got head_dim_v={head_dim_v} (head_dim={head_dim})"
-        )
+    # the operand layouts of op_gemm and op_lds are written for this shape
+    assert (head_dim, head_dim_v, block_m) == (128, 128, 256), (head_dim, head_dim_v, block_m)
     block_n = 64
     k_sub_n = 32
     warp_size = 64
     rows_per_wave = 32
-    if block_m % rows_per_wave or block_m // rows_per_wave not in (4, 8):
-        raise RuntimeError(
-            f"fp8 flash attention supports block_m 128 (4 waves) or 256 (8 waves), got {block_m}"
-        )
     num_waves = block_m // rows_per_wave
     block_size = num_waves * warp_size
 
@@ -474,7 +360,6 @@ def _make_dualwave_swp_fp8_traits(
         LDS_KV_TOTAL_SIZE=lds_kv_total_size,
         DUALWAVE_SWP_K_BUF_BASE=dualwave_swp_k_buf_base,
         VT_BF16_TOTAL=vt_bf16_total,
-        DUALWAVE_SWP_RESCALE_THRESHOLD=rescale_threshold,
         SCHED_MFMA_MASK=0x008,
         SCHED_DS_READ_MASK=0x100,
         NEG_INF_F32_BITS=0xFF800000,
@@ -514,8 +399,8 @@ def _init_dualwave_thread_mapping(ctx):
 
     ctx.wave_id = ctx.tid // traits.WARP_SIZE
     ctx.lane = ctx.tid % traits.WARP_SIZE
-    ctx.lane_mod_32 = ctx.lane % 32
-    ctx.lane_div_32 = ctx.lane // 32
+    # 16x16 matrix ops: lane = i + 16 q holds column i (a query row, a V dim) and the k (or C row) group q
+    ctx.lane_i, ctx.lane_q = ctx.lane % 16, ctx.lane // 16
 
     _tid_i32 = fx.Int32(ctx.tid)
     _wave_id_uni_i32 = rocdl.readfirstlane(
@@ -540,10 +425,10 @@ def _init_dualwave_thread_mapping(ctx):
 def _init_dualwave_q_row(ctx):
     """Set q_row / q_row_i32 / q_start_pos_i32 on a dualwave-style context."""
     traits = ctx.traits
-    ctx.q_row_in_block = ctx.wave_q_offset + ctx.lane_mod_32
     ctx.q_start_pos_i32 = fx.Int32(ctx.q_start + ctx.wave_id_uni * traits.ROWS_PER_WAVE)
-    ctx.q_row = ctx.q_start + ctx.q_row_in_block
-    ctx.q_row_i32 = fx.Int32(ctx.q_row)
+    # the wave's 32 rows are two blocks of 16; a lane holds one row of each
+    ctx.q_rows = [ctx.q_start + ctx.wave_q_offset + 16 * b + ctx.lane_i for b in range_constexpr(2)]
+    ctx.q_rows_i32 = [fx.Int32(r) for r in ctx.q_rows]
 
 
 class DualwaveFp8KernelContext:
@@ -609,14 +494,11 @@ class DualwaveFp8KernelContext:
         self.elem_dtype = fx.Float8E4M3FN
         self.fm_fast = fx.arith.FastMathFlags.fast
         self.v4i32_type = Vec.make_type(4, fx.Int32)
-        self.v16f32_type = Vec.make_type(16, fx.Float32)
         self.v2i32_type = Vec.make_type(2, fx.Int32)
         self.NUM_DMA_K = len(traits.K_BAND_CHUNK)
-        self.c_neg_inf = fx.Float32(float("-inf"))
         self.c_neg_floor = fx.Float32(-3.0e38)
         self.c_zero_f = fx.Float32(0.0)
-        self.c_rescale_thr_f = fx.Float32(traits.DUALWAVE_SWP_RESCALE_THRESHOLD)
-        self.c_zero_v16f32 = fx.full(16, 0.0, fx.Float32)
+        self.c_zero_v4f32 = fx.full(4, 0.0, fx.Float32)
 
     def init_runtime_indices(self):
         traits = self.traits
@@ -748,10 +630,8 @@ class DualwaveFp8KernelContext:
         self.load_atom_128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Int32)
         self.load_atom_64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.Int32)
         self.store_atom_64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.Int32)
-        self.store_atom_128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Int32)
         self.dma_atom = fx.make_copy_atom(fx.rocdl.BufferCopyLDS128b(), 128)
         self.o_store_reg = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
-        self.o_store_reg_128 = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
         # fp8 global->LDS DMA uses i8 destination typing; K/V LDS reads are byte-addressed.
         self.lds_ptr_ty = fx.PointerType.get(fx.Int8.ir_type, 2, traits.DMA_BYTES)
 
@@ -895,7 +775,7 @@ class DualwaveFp8KernelContext:
                 fx.rocdl.BufferCopy32b(), fx.Int32
             )
             self.ws_store_reg_32 = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
-            self.ws_store_reg_128 = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+            self.ws_store_reg_64 = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
 
     def ws_store_f32(self, f32_val, elem_index):
         pack = Vec.from_elements([f32_val], fx.Float32).bitcast(fx.Int32)
@@ -906,12 +786,12 @@ class DualwaveFp8KernelContext:
             fx.slice(self.ws_div, (None, fx.Int32(elem_index))),
         )
 
-    def ws_store_quad_i32(self, dwords, elem_index):
+    def ws_store_pair_i32(self, dwords, elem_index):
         pack = Vec.from_elements(dwords, fx.Int32)
-        fx.memref_store_vec(pack, self.ws_store_reg_128)
+        fx.memref_store_vec(pack, self.ws_store_reg_64)
         fx.copy(
-            self.store_atom_128,
-            self.ws_store_reg_128,
+            self.store_atom_64,
+            self.ws_store_reg_64,
             fx.slice(self.ws_div, (None, fx.Int32(elem_index))),
         )
 
@@ -923,14 +803,8 @@ class DualwaveFp8KernelContext:
             elem_index, self.load_atom_128, self.q_div, self.v4i32_type
         )
 
-    def buffer_store_128(self, pack_i32_vec, elem_index):
-        _buffer_store_128(
-            pack_i32_vec,
-            elem_index,
-            self.o_store_reg_128,
-            self.store_atom_128,
-            self.o_div,
-        )
+    def buffer_store_64(self, pack_i32_vec, elem_index):
+        _buffer_store_64(pack_i32_vec, elem_index, self.o_store_reg, self.store_atom_64, self.o_div)
 
     def global_idx_q(self, token_idx, col):
         return (

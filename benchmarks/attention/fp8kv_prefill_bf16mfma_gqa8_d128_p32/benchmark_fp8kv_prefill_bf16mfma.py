@@ -3,9 +3,10 @@
 """Graph-replay benchmark of the paged FP8-KV prefill attention with bf16 queries (one global layer, 8 query heads /
 1 KV head).
 
-Per (new tokens, prefix): ``fp8kv_prefill`` on bf16 queries; with ``--baseline`` also the served path, rebuilt from
-vLLM's ROCM_AITER_FA ``extend_forward`` (CK causal over the bf16 new tokens + per-32K-chunk gather/dequantize + asm
-fmha + merge), and the e4m3-query route (the caller's static per-tensor query quantization + the FP8-MFMA kernel).
+Per (new tokens, prefix): ``fp8kv_prefill`` on bf16 queries (``--new-kv --k-norm``: called as by a model with normed
+keys); with ``--baseline`` also the served path, rebuilt from vLLM's ROCM_AITER_FA ``extend_forward`` (CK causal over
+the bf16 new tokens + per-32K-chunk gather/dequantize + asm fmha + merge), and the e4m3-query route (the caller's
+static per-tensor query quantization + the FP8-MFMA kernel).
 Every path is timed over the same number of replays; inputs rotate over enough cache copies to exceed the 256 MB
 MALL, so every call reads its pages cold.
 
@@ -60,12 +61,12 @@ def _graph_us(fn, iters):
     return sorted(ts)[len(ts) // 2]
 
 
-def _bf16(kv, bt, q, lq, L, ws):
+def _bf16(kv, bt, q, lq, L, kw):
     one = torch.ones(1, device="cuda")
     cu = torch.tensor([0, lq], dtype=torch.int32, device="cuda")
     sl = torch.tensor([L], dtype=torch.int32, device="cuda")
     out = torch.empty(lq, H, D, dtype=torch.bfloat16, device="cuda")
-    return lambda: fp8kv_prefill(q, kv, bt, cu, sl, lq, L, out, None, one, one, SCALE)
+    return lambda: fp8kv_prefill(q, kv, bt, cu, sl, lq, L, out, None, one, one, SCALE, **kw)
 
 
 def _e4m3(kv, bt, q, lq, L):
@@ -138,6 +139,8 @@ def main():
     ap.add_argument("--shapes", default=SHAPES)
     ap.add_argument("--iters", type=int, default=60)
     ap.add_argument("--baseline", action="store_true")
+    ap.add_argument("--new-kv", action="store_true", help="pass the new tokens' own bf16 K and V, as a model does")
+    ap.add_argument("--k-norm", action="store_true", help="pass the limit on the keys' norm")
     args = ap.parse_args()
     print(f"{'new':>6} {'prefix':>7} {'splits':>6} {'bf16 q':>9} {'PF/s':>5}"
           + (f" {'served':>9} {'e4m3 q':>9} {'speedup':>7}" if args.baseline else ""))
@@ -146,13 +149,20 @@ def main():
         L = lq + P
         copies = max(1, min(64, math.ceil(320e6 / (L * 256))))
         kv, bt, q = _inputs(lq, P, copies)
+        kw = {}
+        if args.new_kv:
+            kn, vn = torch.randn(2, lq, 1, D, device="cuda").to(torch.bfloat16)
+            kw.update(k_new=kn, v_new=vn)
+        if args.k_norm:
+            rows = [*kv.split(1024), *([kn] if args.new_kv else [])]
+            kw["k_norm"] = 1.001 * max(k[..., :D].float().norm(dim=-1).max().item() for k in rows)
         fl = 4 * (lq * P + lq * (lq + 1) / 2) * D * H
 
         def rot(make):
             runs = [make(c) for c in range(copies)]
             return lambda: [r() for r in runs]
 
-        t = _graph_us(rot(lambda c: _bf16(kv, bt[c], q[c], lq, L, None)), args.iters) / copies
+        t = _graph_us(rot(lambda c: _bf16(kv, bt[c], q[c], lq, L, kw)), args.iters) / copies
         line = f"{lq:6d} {P:7d} {plan_splits(1, lq, L):6d} {t:9.1f} {fl / t / 1e9:5.2f}"
         if args.baseline:
             tv = _graph_us(rot(lambda c: _vllm(kv, bt[c], q[c], lq, P)), args.iters) / copies

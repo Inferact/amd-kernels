@@ -13,10 +13,14 @@ Reference numerics: fp64 throughout on the bf16 queries, the dequantized K, V (e
 output rounded to bf16. The kernel converts e4m3 -> bf16 exactly (the bf16 new K/V enter the MFMAs as they are),
 multiplies bf16 Q x bf16 K and bf16 P x bf16 V on MFMAs with fp32 accumulation, applies ``softmax_scale * k_descale``
 to the fp32 logits of cached keys (``softmax_scale`` to those of new keys) and ``v_descale`` to the fp32 output of cached
-values, keeps the online softmax in fp32 (exp2, running max rebased lazily when a tile max exceeds it by more than
-2^thr), rounds P to bf16 per 64-key tile (the row sum is the fp32 sum of the rounded P), and with split-K stores the
-normalized partials in fp16 before an fp32 combine. Tolerance (tests): relative L2 <= ``REL_L2_TOL`` and cosine >=
-``COS_MIN`` per sequence against this reference; two runs match bit for bit.
+values, and keeps the online softmax in fp32 (exp2) against a fixed reference: the max of a row's scores in the first
+tile of its split. A tile where 16 weights of a row sum to more than 2^8 is redone with the running max as the new
+reference. With ``k_norm`` this check is skipped wherever no weight can leave fp32's range; the reference may then lie a
+whole number of log2 units above the first tile's max. P is rounded to bf16 (the row sum is the fp32 sum of the rounded
+P). The key at the reference has an exact weight; a dominant weight from a later tile is rounded like all others,
+without ``k_norm`` only while it stays below 2^8, with it always. With split-K the normalized partials are stored in
+fp16 before an fp32 combine. Tolerance (tests): relative L2 <= ``REL_L2_TOL`` and cosine >= ``COS_MIN`` per sequence
+against this reference; two runs match bit for bit.
 """
 
 import torch

@@ -11,13 +11,11 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import T
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Vector as Vec
-from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
+from .op_gemm import DIM_BLOCKS, ROW_BLOCKS
+from .op_softmax import pack_bf16
 from .pipeline import (
     DualwaveFp8KernelContext,
     _store_lse,
@@ -28,140 +26,74 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
     def __init__(self, ctx):
         super().__init__(ctx)
 
-    def _o_pack_2dw(self, v_o, dc, store_group, f16=False):
-        r_base = store_group * 4
+    def _packed_o(self, v4, f16=False):
+        """The lane's four consecutive columns of one row as two dwords (bf16, or fp16 for split-K partials)."""
+        v = [fx.Float32(Vec(v4)[i]) for i in range_constexpr(4)]
         if f16:
             # split-K partials in fp16 (3 more mantissa bits than bf16; |O| <= max |V|), saturated
             big = fx.Float32(65504.0)
+            sat = [fx.maxnumf(fx.minnumf(x, big), -big) for x in v]
+            pairs = [Vec.from_elements(sat[i:i + 2], fx.Float32).to(fx.Float16) for i in (0, 2)]
+            return [p.bitcast(fx.Int32)[0].ir_value() for p in pairs]
+        return [pack_bf16(v[i], v[i + 1]).ir_value() for i in (0, 2)]
 
-            def pk(a, b):
-                vals = [fx.maxnumf(fx.minnumf(fx.Float32(x), big), -big) for x in (a, b)]
-                return Vec.from_elements(vals, fx.Float32).to(fx.Float16).bitcast(fx.Int32)[0].ir_value()
+    def store_final_o(self, v_o, q_rows, m_row=None, l_row=None):
+        for b in range_constexpr(ROW_BLOCKS):
+            for d in range_constexpr(DIM_BLOCKS):
+                pack = Vec.from_elements(self._packed_o(v_o[ROW_BLOCKS * d + b]), fx.Int32)
+                self.buffer_store_64(pack, self.global_idx_o(q_rows[b], 16 * d + 4 * self.lane_q))
+            if const_expr(self.traits.RETURN_LSE):
+                _store_lse(self, q_rows[b], fx.Float32(m_row[b]) * self.c_logit_scale, l_row[b],
+                           q_rows[b] < self.seqlen_q_v, self.lane_q == 0)
 
-            lo = pk(Vec(v_o[dc])[r_base], Vec(v_o[dc])[r_base + 1])
-            hi = pk(Vec(v_o[dc])[r_base + 2], Vec(v_o[dc])[r_base + 3])
-            return lo, hi
-        lo = rocdl.cvt_pk_bf16_f32(Vec(v_o[dc])[r_base], Vec(v_o[dc])[r_base + 1])
-        hi = rocdl.cvt_pk_bf16_f32(Vec(v_o[dc])[r_base + 2], Vec(v_o[dc])[r_base + 3])
-        return lo, hi
+    def _partial_bases(self, split_z, q_row):
+        """Element offsets of a row's partial O, running max and row sum in the split-K workspace."""
+        traits = self.traits
+        o_elems = traits.HEAD_DIM_V // 2
+        ml_row = (split_z * traits.NUM_HEADS_Q + self.q_head_idx) * self.seq_len_v + q_row
+        rows = fx.Index(gpu.grid_dim.z) * traits.NUM_HEADS_Q * self.seq_len_v
+        return ml_row * o_elems, rows * o_elems + ml_row, rows * o_elems + rows + ml_row
 
-    def _swap_half_partner(self, dw):
-        pair_i32_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
-        swapped = rocdl.permlane32_swap(
-            pair_i32_ty, as_mlir_value(dw), as_mlir_value(dw), False, False
-        )
-        lo_res = llvm.extractvalue(T.i32, swapped, [0])
-        hi_res = llvm.extractvalue(T.i32, swapped, [1])
-        return (self.lane_div_32 != 0).select(lo_res, hi_res)
-
-    def _packed_o_128_dwords(self, v_o, dc, g, f16=False):
-        is_hi_half = self.lane_div_32 != 0
-        d0_a, d1_a = self._o_pack_2dw(v_o, dc, 2 * g, f16)
-        d0_b, d1_b = self._o_pack_2dw(v_o, dc, 2 * g + 1, f16)
-        y0_a, y1_a = self._swap_half_partner(d0_a), self._swap_half_partner(d1_a)
-        y0_b, y1_b = self._swap_half_partner(d0_b), self._swap_half_partner(d1_b)
-        w0 = is_hi_half.select(y0_b, as_mlir_value(d0_a))
-        w1 = is_hi_half.select(y1_b, as_mlir_value(d1_a))
-        w2 = is_hi_half.select(as_mlir_value(d0_b), y0_a)
-        w3 = is_hi_half.select(as_mlir_value(d1_b), y1_a)
-        return w0, w1, w2, w3
-
-    def _packed_o_128_vec(self, v_o, dc, g):
-        return Vec.from_elements(self._packed_o_128_dwords(v_o, dc, g), fx.Int32)
-
-    def store_final_o(self, v_o, q_row, m_row=None, l_row=None):
-        for dc in range_constexpr(self.traits.D_CHUNKS):
-            for g in range_constexpr(2):
-                o_pack = self._packed_o_128_vec(v_o, dc, g)
-                d_col = (dc * self.traits.D_CHUNK) + (2 * g + self.lane_div_32) * 8
-                o_global = self.global_idx_o(q_row, d_col)
-                self.buffer_store_128(o_pack, o_global)
-        if const_expr(self.traits.RETURN_LSE):
-            _store_lse(
-                self,
-                q_row,
-                fx.Float32(m_row) * self.c_logit_scale,
-                l_row,
-                q_row < self.seqlen_q_v,
-                self.lane < 32,
-            )
-
-    def store_splitk_partial_o(self, v_o, m_row, l_row, q_row):
-        m_row = fx.Float32(m_row) * self.c_logit_scale
+    def store_splitk_partial_o(self, v_o, m_row, l_row, q_rows):
         split_z = self.batch_idx * self.traits.NUM_KV_SPLITS + self.split_idx
-        o_part_row_base = (
-            (split_z * self.traits.NUM_HEADS_Q + self.q_head_idx) * self.seq_len_v
-            + q_row
-        ) * (self.traits.HEAD_DIM_V // 2)
-        grid_z = fx.Index(gpu.grid_dim.z)
-        mrow_base = (
-            grid_z
-            * self.traits.NUM_HEADS_Q
-            * self.seq_len_v
-            * (self.traits.HEAD_DIM_V // 2)
-        )
-        lrow_base = mrow_base + grid_z * self.traits.NUM_HEADS_Q * self.seq_len_v
-        ml_row_idx = (
-            split_z * self.traits.NUM_HEADS_Q + self.q_head_idx
-        ) * self.seq_len_v + q_row
 
-        @flyc.jit
-        def _store_splitk_partial_if_qrow():
-            if q_row < self.seq_len_v:
-                for dc in range_constexpr(self.traits.D_CHUNKS):
-                    for g in range_constexpr(2):
-                        dw_col = (
-                            dc * (self.traits.D_CHUNK // 2)
-                            + (2 * g + self.lane_div_32) * 4
-                        )
-                        self.ws_store_quad_i32(
-                            self._packed_o_128_dwords(v_o, dc, g, f16=True),
-                            o_part_row_base + dw_col,
-                        )
-                if self.lane < 32:
-                    self.ws_store_f32(m_row, mrow_base + ml_row_idx)
-                    self.ws_store_f32(l_row, lrow_base + ml_row_idx)
+        def one(b):
+            m, l, q_row = fx.Float32(m_row[b]) * self.c_logit_scale, l_row[b], q_rows[b]
+            o_base, m_at, l_at = self._partial_bases(split_z, q_row)
 
-        _store_splitk_partial_if_qrow()
+            @flyc.jit
+            def _store():
+                if q_row < self.seq_len_v:
+                    for d in range_constexpr(DIM_BLOCKS):
+                        self.ws_store_pair_i32(self._packed_o(v_o[ROW_BLOCKS * d + b], f16=True),
+                                               o_base + 8 * d + 2 * self.lane_q)
+                    if self.lane < 16:
+                        self.ws_store_f32(m, m_at)
+                        self.ws_store_f32(l, l_at)
+
+            _store()
+
+        for b in range_constexpr(ROW_BLOCKS):
+            one(b)
 
     def store_empty_split(self):
-        @flyc.jit
-        def _store_empty_split():
-            if self.max_num_tiles < self.split_t0 + 4:
-                q_row_e = self.q_start + self.wave_q_offset + self.lane_mod_32
-                split_z_e = self.batch_idx * self.traits.NUM_KV_SPLITS + self.split_idx
-                o_row_base_e = (
-                    (split_z_e * self.traits.NUM_HEADS_Q + self.q_head_idx)
-                    * self.seq_len_v
-                    + q_row_e
-                ) * (self.traits.HEAD_DIM_V // 2)
-                grid_z_e = fx.Index(gpu.grid_dim.z)
-                mrow_base_e = (
-                    grid_z_e
-                    * self.traits.NUM_HEADS_Q
-                    * self.seq_len_v
-                    * (self.traits.HEAD_DIM_V // 2)
-                )
-                lrow_base_e = (
-                    mrow_base_e + grid_z_e * self.traits.NUM_HEADS_Q * self.seq_len_v
-                )
-                ml_row_e = (
-                    split_z_e * self.traits.NUM_HEADS_Q + self.q_head_idx
-                ) * self.seq_len_v + q_row_e
-                if q_row_e < self.seq_len_v:
-                    c_zero_i = fx.Int32(0)
-                    for dc in range_constexpr(self.traits.D_CHUNKS):
-                        for g in range_constexpr(2):
-                            dw_col = (
-                                dc * (self.traits.D_CHUNK // 2)
-                                + (2 * g + self.lane_div_32) * 4
-                            )
-                            self.ws_store_quad_i32(
-                                [c_zero_i, c_zero_i, c_zero_i, c_zero_i],
-                                o_row_base_e + dw_col,
-                            )
-                    if self.lane < 32:
-                        self.ws_store_f32(fx.Float32(-1e30), mrow_base_e + ml_row_e)
-                        self.ws_store_f32(self.c_zero_f, lrow_base_e + ml_row_e)
+        split_z = self.batch_idx * self.traits.NUM_KV_SPLITS + self.split_idx
 
-        _store_empty_split()
+        def one(b):
+            q_row = self.q_start + self.wave_q_offset + 16 * b + self.lane_i
+
+            @flyc.jit
+            def _store():
+                if self.max_num_tiles < self.split_t0 + 4:
+                    o_base, m_at, l_at = self._partial_bases(split_z, q_row)
+                    if q_row < self.seq_len_v:
+                        for d in range_constexpr(DIM_BLOCKS):
+                            self.ws_store_pair_i32([fx.Int32(0), fx.Int32(0)], o_base + 8 * d + 2 * self.lane_q)
+                        if self.lane < 16:
+                            self.ws_store_f32(fx.Float32(-1e30), m_at)
+                            self.ws_store_f32(self.c_zero_f, l_at)
+
+            _store()
+
+        for b in range_constexpr(ROW_BLOCKS):
+            one(b)
