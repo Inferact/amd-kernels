@@ -21,9 +21,10 @@ copies of the previous rank's experts, which the sort launch places min-max per 
 ## Entry points
 
 - `ExpertWeights.from_row_major` / `.from_shuffled`: the kernel layouts once, or views of tensors already in them;
-  `w2_shuffled_to_rows_` re-lays w2 in place to the row layout (`w2_rows`) whose decode GEMM2 skips dead K rows.
-- `mxfp4_experts`: up to 32768 tokens. With 32 local experts on gfx950, the 257–448 token combined path uses
-  sorted GEMMs with the decode RMSNorm reduction order. The host dispatches and warms each mode separately.
+  `w2_shuffled_to_rows_` re-lays w2 in place to the row layout (`w2_rows`), where GEMM2 skips dead K rows up to 256
+  tokens and in the sorted decode launch.
+- `mxfp4_experts`: up to 32768 tokens. With 32 local experts on gfx950, 257–448 tokens run the sorted decode launch
+  (decode RMSNorm reduction order). The host dispatches and warms each mode separately.
 - `kernel.compile_experts` / `host.DISPATCH`: GEMM1, GEMM2 and the normalizing combine in one launch after the sort
   launch; the token count -> tile table. One call at a time per device (`host.ready_counters`).
 - `prefill` / `host.PREFILL_CONFIG` (`host.SORTED_DECODE_CONFIG` at decode sizes, where GEMM2 does not read the
@@ -50,14 +51,12 @@ replay of one layer (1.14 GB of weights, past the MALL; `benchmark_experts.py`),
 Limits: up to T 448 the HBM weight stream (35.6 MB per expert); T 72 uniform reads 28 experts (1.0 GB) at 6.0 TB/s,
 88% of the 6.9 TB/s pure-read ceiling of this GPU; the rest is the GEMM1 -> GEMM2 hand-off and the combine tail. At
 T 2048 the prefill launches stream the 1.14 GB of weights at 4.6 TB/s; from T 8192 the GEMMs run at 2.3-2.4 PFLOP/s,
-MFMA busy 57% at 2.0 GHz, held by the vector memory path (weights straight to VGPRs plus the activation DMA, one 8-wave
-workgroup per CU).
+MFMA busy 57% at 2.0 GHz, held by the vector memory path.
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8 -q
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_experts.py   # sweep_dispatch.py: the tile table
-python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py   # sweep_prefill.py: PREFILL_CONFIG
-python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_sorted_decode.py   # SORTED_DECODE_CONFIG
+python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py   # sweep_{prefill,sorted_decode}.py: configs
 ```

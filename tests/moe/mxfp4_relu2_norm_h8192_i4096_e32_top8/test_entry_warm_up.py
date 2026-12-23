@@ -39,7 +39,7 @@ def scenario():
             bad.append(n)
         if not torch.equal(out, mxfp4_experts(x, None, w, tw, ids, ns, wl.EPS)):
             mismatch.append(n)
-    # w2 in the row layout is a mode of its own: its first call warms its tiers (the skip up to 256 tokens)
+    # w2 in the row layout is a mode of its own: its first call warms its tiers (with the row skip)
     wr = ExpertWeights.from_row_major(*wl.make_experts(seed=1), w2_rows=True)
     for n in (37, 300, 2048):
         x = torch.randn((n, 8192), device="cuda").bfloat16()

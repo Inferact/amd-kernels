@@ -23,10 +23,11 @@ w2 in the row layout (``w2r``, ``host.w2_shuffled_to_rows_``): per expert and ``
 ``W2R_SLICE / 2``-byte row per intermediate index, the 8-byte halves of each 16-byte chunk swapped on rows with bit
 ``W2R_SWAP_BIT`` set. GEMM2's weights then reach LDS by async DMA through a ring and the MFMAs through transposing reads
 (``ds_read_b64_tr_b4``), which give the shuffled layout's operands in its K order, so the outputs are the same bits;
-the swap keeps those reads free of bank conflicts. In the fused launch up to 256 tokens, GEMM2 also skips w2's rows
-that ReLU² zeroes: a GEMM1 tile writes its block's live mask (a bit per intermediate column with a nonzero code in some
-row of the block) write-through before its ready count, and a GEMM2 tile turns the weight DMA of each dead K row into
-an out-of-range load with the same instructions. That LDS slot keeps stale finite codes, which multiply exact zeros.
+the swap keeps those reads free of bank conflicts. In the fused launch up to 256 tokens and the sorted decode launch,
+GEMM2 also skips w2's rows that ReLU² zeroes: a GEMM1 tile writes its block's live mask (a bit per intermediate column
+with a nonzero code in some routed row of the block) write-through before its ready count, and a GEMM2 tile turns the
+weight DMA of each dead K row into an out-of-range load with the same instructions. That LDS slot keeps stale finite
+codes, which multiply exact zeros.
 
 ``compile_experts`` runs the three in one launch: workgroups [0, N1) are GEMM1 tiles, then GEMM2 tiles, then
 ``COMBINE_WGS`` combine workgroups of ``cw`` tokens, so a GEMM2 tile starts on the CUs GEMM1 leaves while its last
@@ -297,7 +298,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
     assert ks == 1 or nbuf > 0 and bm >= 32
     assert not afull or nbuf > 0 and bm >= 32
     # mask_out: the block's live mask, one dword per 32 columns after the ``rows`` x 4096 codes of ``Q``
-    assert not mask_out or (bm == 16 and signal)
+    assert not mask_out or (bm in (16, 32) and signal)
     assert kw in (1, 2, 4) and bm in (16, 32, 64, 128) and ni in (2, 4, 8) and (nbuf == 0 or kw == 1 and bm >= 32)
     assert nwv == 4 or bm >= 64 and nbuf > 0 and kw == 1
     nw = nwv // kw
@@ -515,6 +516,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
                             other = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(
                                 base, (((nk + k * nw) * nacc + j) * 64 + lane) * 16), alignment=16))
                             vals[j] = vals[j] + other
+                    nzb = [fx.Int32(0)] * (ni // 2)  # the block's live bits, one dword per 32 columns
                     for mi in range_constexpr(mr):
                         rblk = mb * mr + mi
                         for g in range_constexpr(ni // 2):
@@ -548,9 +550,13 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
                             buffer_ops.buffer_store(e.to(fx.Int8), ss, s_off,
                                                     offset_is_bytes=True, mask=(tok[mi] < m) & (q16 == 0), **st_kw)
                             if const_expr(mask_out):
-                                for sh in range_constexpr(6):  # OR over the block's 16 rows and the 4 lane groups
-                                    nz = nz | nz.shuffle_xor(1 << sh, 64)
-                                buffer_ops.buffer_store(nz, mskr, rblk * (I // 32) + sg, mask=lane == 0, **st_kw)
+                                # routed rows only: a padding row's slots of the activation ring hold stale bytes
+                                nzb[g] = nzb[g] | (tok[mi] < m).select(nz, fx.Int32(0))
+                                if const_expr(mi == mr - 1):
+                                    nz = nzb[g]
+                                    for sh in range_constexpr(6):  # OR over the rows and the 4 lane groups
+                                        nz = nz | nz.shuffle_xor(1 << sh, 64)
+                                    buffer_ops.buffer_store(nz, mskr, mb * (I // 32) + sg, mask=lane == 0, **st_kw)
                 if const_expr(signal):
                     _signal(ready + fx.Int64(mb) * READY_STRIDE)
 
@@ -601,7 +607,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
     st_kw = {"cache_modifier": SC1} if signal else {}
     assert w2r in (0, 1) and (not w2r or (tn in (256, 512) and nbw >= 2 and (nbuf == 0 or apipe)))
     # skip: the dead K rows of GEMM1's live mask (after the rows of ``A``) load out of range (module docstring)
-    assert not skip or (w2r and nbuf == 0 and bm == 16 and signal and tn == 256)
+    assert not skip or (w2r and bm in (16, 32) and signal and tn == 256)
     assert not qskip or (nbuf and bm <= 64)
     if w2r and nbuf:
         nbw = nbuf  # the weight stages share the activation ring's stages, marks and barriers
@@ -663,8 +669,8 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                     sc_voff = [None] * ((sc_bytes // 1024 + nwv - 1) // nwv)  # the scale DMAs' voffsets
 
                 def issue(t, with_w=True):
-                    if const_expr(w2r and with_w):
-                        issue_w(t)
+                    if const_expr(w2r and (with_w or (skip and t > 0))):  # stage 0 is in flight, dense
+                        issue_w(t, masked=skip)
                     for j in range_constexpr(2 * mr // nwv):
                         _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], t * 2048)
                     if const_expr(t == 0):
@@ -790,7 +796,8 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                     _raw(_tensor_addr(A) + fx.Int64(rows) * I + fx.Int64(mb) * ((I // 32) * 4)),
                     num_records_bytes=(I // 32) * 4)
                 mv[0] = Vec(buffer_ops.buffer_load(mskr, lane * 2, vec_width=2, dtype=fx.Int32))
-                for t in range_constexpr(npre, min(nbw - 1, KT2)):
+                # with the activation ring, ``issue`` sends the weight stages after the first
+                for t in range_constexpr(npre, npre if nbuf else min(nbw - 1, KT2)):
                     issue_w(t, masked=True)
                     fx.rocdl.asyncmark()
             if const_expr(nbuf):

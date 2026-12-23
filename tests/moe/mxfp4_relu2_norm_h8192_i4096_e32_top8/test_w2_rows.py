@@ -111,7 +111,7 @@ def _both(wl, shuffled, rows, n, dist, e, seed):
 @pytest.mark.parametrize("dist", ["skew", "uniform", "local"])
 @pytest.mark.parametrize("n", [1, 7, 14, 21, 28, 40, 41, 56, 112, 200, 256, 300, 448, 2048, 6144])
 def test_rows_equal_shuffled(n, dist):
-    """Every launch in the row layout (fused up to 448 tokens with the skip up to 256, prefill above) gives the
+    """Every launch in the row layout (fused, sorted decode, prefill; the decode launches skip dead rows) gives the
     shuffled layout's outputs (same K order and operands; +-0 compare equal)."""
     wl = _gpu()
     shuffled, rows = _layouts(wl, wl.E, seed=11, tokens=n)

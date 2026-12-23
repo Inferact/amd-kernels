@@ -323,7 +323,7 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
         decode = n <= PREFILL_ABOVE
         cfg = (SORTED_DECODE_CONFIG_W2R if w.w2_rows else SORTED_DECODE_CONFIG) if decode else PREFILL_CONFIG
         return _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset, cfg,
-                                      rotate=decode, qs=decode)
+                                      rotate=decode, qs=decode, skip=decode and w.w2_rows)
     cfg = config_for(n, w.w2_rows)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
@@ -405,7 +405,7 @@ def prefill_ready_counters(device, block_m):
 
 
 def _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset, cfg,
-                           rotate=False, qs=False):
+                           rotate=False, qs=False, skip=False):
     n = x.shape[0]
     ne = w.n_experts
     bm, pf1, ni, nb1, tn, pf2, nb2, nwv, afull, ks = cfg
@@ -416,13 +416,14 @@ def _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, e
     # qs: padding rows' DMA lanes load at byte 0x40000000, which must lie past the activation buffer
     assert not qs or rows * I < 0x40000000, rows
     dev = x.device
-    q = torch.empty(rows * I, dtype=torch.uint8, device=dev)
+    # with skip, GEMM1's live-column masks (one dword per block and 32-row K block) follow the rows' codes
+    q = torch.empty(rows * I + (rows // bm) * (I // 32) * 4 * skip, dtype=torch.uint8, device=dev)
     s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=dev)
     y = torch.empty((rows, H), dtype=torch.bfloat16, device=dev)
     ssq = torch.empty((rows, H // tn), dtype=torch.float32, device=dev)
     stream = torch.cuda.current_stream()
     _run_compiled(prefill.compile_gemms_sorted(bm=bm, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, nwv=nwv, ne=ne,
-                                               afull=afull, ks=ks, w2r=int(w.w2_rows), rotate=rotate, qs=qs),
+                                               afull=afull, ks=ks, w2r=int(w.w2_rows), rotate=rotate, qs=qs, skip=skip),
                   xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), y.view(torch.int32).view(-1), ssq.view(-1), ids, wts, eids, nv,
                   prefill_ready_counters(dev, bm), n, rows, max_blocks(n, bm, ne), stream)
