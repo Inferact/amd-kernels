@@ -64,6 +64,8 @@ def config_for(n_tokens: int):
     return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
 
 
+assert config_for(FP4_DISPATCH_HINT + 1)[0] >= 64, "MXFP4 rows need the 64- or 128-row tier's GEMM1 bodies"
+
 # tokens per rank (and rows hint) up to which a call runs the shared expert: every tier (the 128-row tier runs it in
 # 64-row blocks, ``kernel.SHARED_MAX_BM``; 8 ranks, epr 49, uniform: +9 us in the launch at 768 tokens against 65 us
 # for the stock MXFP8 chain beside it)

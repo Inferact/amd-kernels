@@ -34,14 +34,13 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP8 rows, rows hint = T, graph replay
-over 40 weight sets, us per call (event time), mean of two same-session runs per arm in ABBA order; popularity =
-DeepSeek-V4.1-Flash decode expert counts through the placement. Cells: without / with `fp4_dispatch`.
+8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP8 rows, rows hint = T, graph
+replay, us per call; popularity = DeepSeek-V4.1-Flash decode expert counts through the placement. Cells: `fp4_dispatch`
+from a hint above 512 (MXFP8 rows at these T) / above 160 (`host.FP4_DISPATCH_HINT`, MXFP4 rows).
 
-| T per rank | 612 | 666 | 720 |
+| T per rank | 288 | 384 | 480 |
 |---|---|---|---|
-| popularity | 312.2 / 292.6 | 327.4 / 306.5 | 341.7 / 320.8 |
-| uniform | 289.0 / 272.3 | 301.5 / 284.8 | 308.1 / 292.8 |
+| popularity | 215.1 / 207.3 | 243.8 / 232.2 | 279.3 / 264.0 |
 
 ## Tests
 

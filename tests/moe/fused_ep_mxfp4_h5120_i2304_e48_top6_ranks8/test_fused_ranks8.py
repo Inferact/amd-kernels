@@ -455,7 +455,7 @@ def test_ranks8_fp4_dispatch_fp8_return():
 
 
 def test_ranks8_fp4_dispatch_bf16():
-    run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[:7] + FP4_CASES[-1:], FP4_GRAPH, False, False, timeout=1800)
+    run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[:7] + FP4_CASES[8:], FP4_GRAPH, False, False, timeout=1800)
 
 
 def test_ranks8_fp4_dispatch_64_row_graph():
