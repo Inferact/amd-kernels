@@ -128,6 +128,13 @@ TILE_TID = 128  # tiles of at least this many rows take the thread id from an op
 SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are claimed when the current item ends
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
+# a mixed launch (``compile_fused(mix=True)``, 64-row tier, MXFP4 rows): a routed expert with more than 64 rows gets
+# 128-row blocks, run by the 128-row tier's bodies (MIX_CFG); the 64-row bodies then take the opaque thread id (MIX_TID),
+# so that neither body set holds hoisted lane offsets over the other (with the plain one the kernel spills 6-12 VGPRs)
+MIX_CFG = dict(kw=1, pf1=2, ni=2, nb1=3, pf2=3, nb2=3)
+MIX_TID = 64
+UNITS = 1024  # (mixed launch) byte offset in the plan region of LDS: per plan expert its first 16-row unit of the
+# operand scratch (in PLAN_IDS' space: the dispatch is over)
 LATE_CLAIM = 160  # from this many tokens the late claim (module docstring) in tiers of blocks >= LATE_CLAIM_BM rows
 LATE_CLAIM_BM = 128  # 8 ranks, epr 49: without it 612-720 tokens lose 4-6 us; the 64-row tier is 1-3 us faster without
 SHARED_MAX_BM = 64  # the shared expert's largest block: its 128-row FP8 bodies spill (the 128-row tier runs it in
@@ -506,7 +513,8 @@ def _send_mxfp8_for(world, epr, tn, nslot):
 
 
 @functools.cache
-def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=False, fp8=False, early=False, a4=False):
+def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=False, fp8=False, early=False, a4=False,
+                tid_lim=None):
     """The GEMM1 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, rx, rxs, meta, W, WS, Q, S, rows,
     ready)`` of block ``mb`` (16-row units from ``ub``; rows ``j0``, ``j0 + js``, .. of ``expert``'s route records,
     those below ``cnt`` valid, in the first ``live`` 16-row tiles), column tile ``nb`` (``base`` its LDS), and its
@@ -534,7 +542,8 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
     lds = max(4 * nacc * 64 * 16 if kw > 1 else 0, nbuf * pitch + (sc_rounds * nwv * 1024 if nbuf else 0), 16)
     arena = world * TM
     wst = 2048 if fp8 else 1024  # weight bytes per 16 columns and K step
-    tid_lim = SHARED_TILE_TID if fp8 else TILE_TID
+    if tid_lim is None:  # (else the caller's: a launch with 128-row bodies next to these)
+        tid_lim = SHARED_TILE_TID if fp8 else TILE_TID
     st_kw = {"cache_modifier": SC1}
 
     @flyc.jit
@@ -824,7 +833,8 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
 
 
 @functools.cache
-def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK, retfp8=False):
+def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK, retfp8=False,
+                tid_lim=None):
     """The GEMM2 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, Q, QS, W, WS, pools, rows,
     ready, done, nblk, ctls, me, plan)`` of block ``mb`` (as in ``_gemm1_tile``) and column tile ``nb``, and its LDS
     bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its weight loads are in
@@ -851,7 +861,8 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
     arena = world * TM
     slots_off = pool_layout(world, epr)["slots"]
     wst = 2048 if fp8 else 1024  # weight bytes per 16 columns and K step
-    tid_lim = SHARED_TILE_TID if fp8 else TILE_TID
+    if tid_lim is None:
+        tid_lim = SHARED_TILE_TID if fp8 else TILE_TID
     retire = _retire_fin_for(world)
     if retfp8:
         send = _send_mxfp8_for(world, epr, tn, nslot)
@@ -1461,19 +1472,22 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False, lat
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False, retfp8=False, a4=False):
+                  shared_expert=False, retfp8=False, a4=False, mix=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
-    expert; ``retfp8``: the routed rows return as MXFP8; ``a4``: the routed rows go out as MXFP4; module docstring)."""
+    expert; ``retfp8``: the routed rows return as MXFP8; ``a4``: the routed rows go out as MXFP4; ``mix`` (64-row tier,
+    MXFP4 rows): experts with more than 64 rows in 128-row blocks; module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
     r8 = {"retfp8": True} if retfp8 else {}
     a4k = {"a4": True} if a4 else {}
     nt = 64 * nwv
+    assert not mix or (bm == 64 and a4 and not retfp8)
+    tl = {"tid_lim": MIX_TID} if mix else {}
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot,
-                                shared=shared_expert, **a4k)
+                                shared=shared_expert, **a4k, **tl)
     c1 = I // tn1
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
-                           shared=shared_expert, nslot=nslot, **r8)
+                           shared=shared_expert, nslot=nslot, **r8, **tl)
     c2 = H // tn2
     # the shared expert's block rows: the launch's, at most SHARED_MAX_BM (a 128-row launch runs 64-row shared blocks)
     sbm = min(bm, SHARED_MAX_BM)
@@ -1492,6 +1506,13 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
                                  nwv=nwv, shared=True, fp8=True, nslot=nslot)
         assert tn1s == tn1 and lds2s <= lds2
+    if mix:
+        mc = MIX_CFG
+        g1b, tn1b, lds1b = _gemm1_tile(world=world, epr=epr, kw=mc["kw"], pf=mc["pf1"], bm=128, ni=mc["ni"],
+                                       nbuf=mc["nb1"], nwv=nwv, hot=hot, shared=shared_expert, **a4k)
+        g2b, lds2b = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=128, pf=mc["pf2"], nbuf=mc["nb2"], signal=c1, hot=hot,
+                                 nwv=nwv, shared=shared_expert, nslot=nslot)
+        assert tn1b == tn1 and nwv == 8
     lk = {} if bm >= LATE_CLAIM_BM else {"late_from": TM + 1}
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8, **a4k, **lk)
     red = _reduce_tile(world=world, epr=epr, nslot=nslot, shared=shared_expert)
@@ -1499,13 +1520,15 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     layout = pool_layout(world, epr, nslot)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     lds = max(lds1, lds2, lds1s if shared_expert else 0)  # an MXFP4 routed GEMM1 ring is smaller than the FP8 one
+    if mix:
+        lds = max(lds, lds1b, lds2b)
     xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
     pf_on = nwv == 8  # weight prefetch during the arrival wait
     late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
     name = (f"moe_fused_ep{world}x{epr}_{'a4' if a4 else 'a8'}w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
             + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
-            + ("_r8" if retfp8 else ""))
+            + ("_r8" if retfp8 else "") + ("_mix128" if mix else ""))
 
     @fx.struct
     class Shared:
@@ -1648,6 +1671,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             blocks = (c + (bm - 1)) // bm
             if const_expr(shared_expert and sbm != bm):
                 blocks = (lane == 0).select((c + (sbm - 1)) // sbm, blocks)  # the shared expert's blocks have sbm rows
+            if const_expr(mix):
+                # a routed expert with more than bm rows: 128-row blocks; the first 16-row unit of every expert
+                big = c > bm
+                if const_expr(shared_expert):
+                    big = big & (lane != 0)
+                blocks = big.select((c + 127) // 128, blocks)
+                units = blocks * big.select(fx.Int32(8), fx.Int32(bm // 16))
+                llvm.StoreOp(_raw(_wave_incl_scan(units) - units), _lds_ptr(plan, UNITS + lane * 4), alignment=4)
             end = _wave_incl_scan(blocks)
             if const_expr(xs):
                 llvm.StoreOp(_raw(_wave_incl_scan((c > 0).select(fx.Int32(1), fx.Int32(0)))),
@@ -1813,9 +1844,16 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             if const_expr(shared_expert and sbm != bm):
                 # the shared blocks (sbm rows each) come first in the operand scratch, the routed blocks after them
                 ub = (e == 0).select(mb * (sbm // 16), ub - plan_word(64) * ((bm - sbm) // 16))
+            bmx = fx.Int32(bm)
+            if const_expr(mix):
+                big = cnt > bm  # (the shared expert's count is the rank's tokens: the plan's lane 0 decides below)
+                if const_expr(shared_expert):
+                    big = big & (e != 0)
+                bmx = big.select(fx.Int32(128), bmx)
+                ub = plan_word(UNITS // 4 + e) + j0 * (bmx // 16)
             # rows j0, j0 + js, ... below cnt: a prefix of the block's rows
             nrow = (cnt - j0 + js - 1) // js
-            nrow = (nrow < fx.Int32(bm)).select(nrow, fx.Int32(bm))
+            nrow = (nrow < bmx).select(nrow, bmx)
             live = _uniform((nrow + 15) // 16)
             if const_expr(TRACE):
                 t_a = _rt()
@@ -1829,20 +1867,52 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                                 g1s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, _tensor_addr(X), _tensor_addr(XS),
                                     meta, W13, WS13, Q, S, rows, ready)
                     else:
-                        g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
+                        if const_expr(mix):
+                            if big:
+                                g1b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
+                                    ready)
+                            else:
+                                g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
+                                   ready)
+                        else:
+                            g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
                     if sh:
                         g2s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
                             done, nblk, ctls, me, plan)
                     else:
-                        g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
-                           done, nblk, ctls, me, plan)
+                        if const_expr(mix):
+                            if big:
+                                g2b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows,
+                                    ready, done, nblk, ctls, me, plan)
+                            else:
+                                g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows,
+                                   ready, done, nblk, ctls, me, plan)
+                        else:
+                            g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
+                               done, nblk, ctls, me, plan)
             else:
                 if is1:
-                    g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
+                    if const_expr(mix):
+                        if big:
+                            g1b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
+                                ready)
+                        else:
+                            g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
+                               ready)
+                    else:
+                        g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
-                    g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready, done,
-                       nblk, ctls, me, plan)
+                    if const_expr(mix):
+                        if big:
+                            g2b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows,
+                                ready, done, nblk, ctls, me, plan)
+                        else:
+                            g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows,
+                               ready, done, nblk, ctls, me, plan)
+                    else:
+                        g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
+                           done, nblk, ctls, me, plan)
             fx.gpu.barrier()
             if const_expr(TRACE):
                 t_b = _rt()

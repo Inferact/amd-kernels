@@ -47,6 +47,12 @@ def sized_tokens(m: int, rows_hint=None) -> int:
 # blocks of this many rows (the 128-row tier, from 513 sized tokens) return MXFP8 rows in a pool with fp8_return
 FP8_RETURN_BM = 128
 
+# from this many sized tokens (``sized_tokens``) a 64-row-tier call with MXFP4 rows runs the experts with more than 64
+# rows in 128-row blocks (``compile_fused(mix=True)``). 8 ranks, epr 49, the model's decode expert popularity: 4.3 /
+# 7.2 / 10.8 us faster per call at 336 / 432 / 512 tokens per rank (sized 512); uniform routing +3.2 us at 336, -0.4
+# at 432. At 240 tokens (sized 480) the 64-row blocks alone are as fast or faster
+MIX_FROM = 511
+
 
 # with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
 # tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
@@ -65,6 +71,12 @@ def config_for(n_tokens: int):
 
 
 assert config_for(FP4_DISPATCH_HINT + 1)[0] >= 64, "MXFP4 rows need the 64- or 128-row tier's GEMM1 bodies"
+
+
+def _mix_call(n_tokens: int, a4: bool) -> bool:
+    """Whether a call sized for ``n_tokens`` (MXFP4 rows: ``a4``) runs the mixed 64- / 128-row blocks."""
+    return a4 and MIX_FROM <= n_tokens and config_for(n_tokens)[0] == 64
+
 
 # tokens per rank (and rows hint) up to which a call runs the shared expert: every tier (the 128-row tier runs it in
 # 64-row blocks, ``kernel.SHARED_MAX_BM``; 8 ranks, epr 49, uniform: +9 us in the launch at 768 tokens against 65 us
@@ -267,9 +279,10 @@ class ExpertParallel:
         hints = (None, FP4_DISPATCH_HINT + 1) if self.fp4_dispatch else (None,)
         for hint in hints:
             for m in range(1, MAX_TOKENS + 1):  # a tier the shared bound splits is warmed with and without it
+                a4 = self.fp4_dispatch and _fp4_call(hint)
                 first.setdefault((config_for(sized_tokens(m, hint)),
                                   self.shared_expert and self.runs_shared_expert(w, m, hint),
-                                  self.fp4_dispatch and _fp4_call(hint)), (m, hint))
+                                  a4, _mix_call(sized_tokens(m, hint), a4)), (m, hint))
         for m, hint in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
@@ -297,7 +310,8 @@ class ExpertParallel:
             raise ValueError("a shared-expert pool takes MXFP8 rows only; use a pool without the shared expert for "
                              "bf16 input")
         dev = x.device
-        bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = config_for(sized_tokens(m, rows_hint))
+        sized = sized_tokens(m, rows_hint)
+        bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = config_for(sized)
         if out is None:
             out = torch.empty((max(m, 1), H), dtype=torch.bfloat16, device=dev)
         tid = topk_ids.contiguous().int().view(-1)
@@ -315,6 +329,8 @@ class ExpertParallel:
         if self.fp4_dispatch and _fp4_call(rows_hint):
             assert bm >= 64
             kwargs["a4"] = True
+            if _mix_call(sized, True) and "retfp8" not in kwargs:
+                kwargs["mix"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w13.view(-1),
