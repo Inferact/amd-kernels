@@ -90,7 +90,7 @@ def push_shared(comm, act, down):
 
     m, b, exe = act.shape[0], down.t(), P.compile_push_down(tile=P.tile_for(act.shape[0]))
     _run_compiled(exe, P.G._dynamic_tensor_arg(act, 1), P.G._dynamic_tensor_arg(b, 0), comm.buf_table.data_ptr(),
-                  comm.counts.data_ptr(), grid_for(m), comm.rank, exe.param, torch.cuda.current_stream())
+                  comm.counts.data_ptr(), grid_for(m, pushed=True), comm.rank, exe.param, torch.cuda.current_stream())
 
 
 class ErgoBoundaryComm:
@@ -153,7 +153,7 @@ class ErgoBoundaryComm:
         _run_compiled(
             K.compile_allreduce_ergo_residual_rmsnorm(shared is not None, self.world,
                                                       pushed or combined(m, shared is not None), pushed),
-            m, grid_for(m), self.rank, x.data_ptr(),
+            m, grid_for(m, pushed), self.rank, x.data_ptr(),
             shared.data_ptr() if shared is not None and not pushed else 0, self.buf_table.data_ptr(),
             self.counts.data_ptr(),
             residual.data_ptr(), residual_out.data_ptr(), post_weight.data_ptr(), branch_coef.data_ptr(),

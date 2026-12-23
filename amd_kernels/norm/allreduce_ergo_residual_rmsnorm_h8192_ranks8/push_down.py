@@ -34,7 +34,7 @@ from .norm_math import SYS, H, load_ptrs, sel
 WORLD = 8
 SLICE = H // WORLD
 # rows up to -> (block_m, block_n, block_k, stages, m_waves, n_waves)
-TILES = ((64, (64, 32, 64, 8, 2, 2)), (128, (64, 64, 64, 6, 2, 4)), (256, (128, 64, 64, 5, 4, 2)))
+TILES = ((64, (64, 32, 64, 8, 2, 2)), (128, (64, 64, 64, 6, 2, 4)), (512, (128, 64, 64, 5, 4, 2)))
 
 
 def tile_for(m: int) -> tuple:

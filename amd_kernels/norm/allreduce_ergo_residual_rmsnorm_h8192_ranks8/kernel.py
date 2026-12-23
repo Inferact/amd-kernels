@@ -27,8 +27,9 @@ hop, a third fewer bytes. Without it both reduced slices travel and every rank n
 
 ``pushed`` (``combined``, 8 ranks): every rank's ``push_down.py`` launch has put its shared partials into phase 1's
 packets of input 1, its own slice included, so this launch sends the branch partials only. A push fills the packets of
-all rows at once, so a slot may hold one row per parity: ``PUSH_MAX_ROWS``. The slots' parity is still that of
-``counts``, which only this launch advances: no other call on the communicator may come between a push and its boundary.
+all rows at once, so a slot may hold one row per parity: at most two rows a workgroup (``grid_for``). The slots'
+parity is still that of ``counts``, which only this launch advances: no other call on the communicator may come between
+a push and its boundary.
 """
 import functools
 
@@ -59,7 +60,7 @@ STATS_BYTES = 2 * MAX_SLOTS * WORLD * 16  # [parity][slot][source rank]: one 16 
 BUF_BYTES = DATA_BYTES + STATS_BYTES
 WORLDS = (4, 8)
 EMPTY = -1
-PUSH_MAX_ROWS = 256  # two rows a slot (``grid_for``), one per parity
+PUSH_MAX_ROWS = 2 * MAX_SLOTS  # two rows a slot, one per parity
 NORMS = 4  # shared, branch, residual, shared slice
 
 
@@ -101,13 +102,13 @@ def _tree_sum(v):
     return v[0]
 
 
-def grid_for(m: int) -> int:
+def grid_for(m: int, pushed: bool = False) -> int:
     """Workgroups of an ``m``-row call: one row each up to 144 rows, then equal shares over at most 128 workgroups up
     to 576 rows, beyond that equal shares over at most ``MAX_SLOTS`` (fastest at 144-576 rows:
-    ``benchmark_allreduce.py --rows-per-wg``)."""
+    ``benchmark_allreduce.py --rows-per-wg``). ``pushed``: never more than two rows each."""
     if m <= 144:
         return m
-    per = -(-m // 128) if m <= 576 else -(-m // MAX_SLOTS)
+    per = 2 if pushed else -(-m // 128) if m <= 576 else -(-m // MAX_SLOTS)
     return -(-m // per)
 
 

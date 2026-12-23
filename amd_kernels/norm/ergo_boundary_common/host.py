@@ -25,7 +25,7 @@ _ROWS = {
     (4, False): Rows((7, 72)),
 }
 # push_shared, against the boundary that sends both partials (8 ranks)
-_PUSH_ROWS = Rows((18, 256))
+_PUSH_ROWS = Rows((18, 512))
 
 
 def ergo_boundary_comm(rank, group, device, *, hidden):

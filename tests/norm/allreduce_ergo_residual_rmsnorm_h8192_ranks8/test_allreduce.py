@@ -188,10 +188,10 @@ def worker_pushed(rank, errors):
     side = torch.cuda.Stream(dev)
     act, down = (x[rank] for x in make_down(18, 899, dev))
     for bad in ((act.float(), down), (act, down.float()), (act[:, :512], down), (act, down[:4096]), (act[0], down),
-                (act.repeat(15, 1), down), (act[::2], down), (act, down.cpu())):
+                (act.repeat(29, 1), down), (act[::2], down), (act, down.cpu())):
         with pytest.raises(ValueError, match="push_shared"):  # refused before anything is sent: the calls below work
             c.push_shared(*bad)
-    for i, m in enumerate((18, 64, 72, 144, 145, 256)):
+    for i, m in enumerate((18, 64, 72, 144, 145, 256, 257, 432, 512)):
         parts, shared, residual, pw, bc, rc, nw, ss = make(m, 900 + i, dev)
         acts, downs = make_down(m, 900 + i, dev)
 
