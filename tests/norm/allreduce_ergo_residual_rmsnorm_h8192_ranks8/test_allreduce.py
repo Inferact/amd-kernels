@@ -154,24 +154,37 @@ def test_variants_and_prefill_rows():
 
 
 def worker_skew(rank, errors):
-    """Calls queued back to back, variants alternating, a different rank delayed before each, rows changing: the
-    parity sets and the per-row counters stay in step; every output is checked after the whole sequence."""
+    """Every row count with every kind of call (branch only, two inputs, pushed), queued back to back with a different
+    rank delayed before each: slots, parities and the per-slot counters stay in step while rows and grids change under
+    calls that have not run yet. Outputs are checked at the end."""
     dev = torch.device("cuda", rank)
     c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
-    history = []
-    rows = (9, 1, 72, 576, 18, 144, 36, 1024, 288, 7)
-    for call in range(48):
-        m = rows[call % len(rows)]
-        with_shared = call % 3 != 0
-        parts, shared, residual, pw, bc, rc, nw, ss = make(m, 5000 + call, dev)
-        if rank == call % 8:
-            torch.cuda._sleep(3_000_000)
-        rout, nxt = c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS,
-                                              shared[rank] if with_shared else None, ss if with_shared else None)
-        history.append((rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, m))
-    torch.cuda.synchronize()
-    for i, (rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, m) in enumerate(history):
-        check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, ("skew", i, m))
+    main, side = torch.cuda.current_stream(), torch.cuda.Stream(dev)
+    rows = (9, 512, 18, 576, 257, 144, 432, 1, 72, 1024, 288, 36, 7)
+    order = [(rows[i % len(rows)], ("branch", "both", "pushed")[i % 3]) for i in range(3 * len(rows))]
+    order = [(m, kind) for m, kind in order if kind != "pushed" or 18 <= m <= 512]
+    # copying inputs to the device waits for the stream, so all of them are made first
+    calls = [(m, kind, make(m, 5000 + i, dev), make_down(m, 5000 + i, dev) if kind == "pushed" else None)
+             for i, (m, kind) in enumerate(order)]
+    for _ in range(2):  # the first pass compiles, so the second one is queued whole
+        outs = []
+        for i, (m, kind, (parts, shared, residual, pw, bc, rc, nw, ss), down) in enumerate(calls):
+            if rank == i % 8:
+                torch.cuda._sleep(3_000_000)
+            second = {"branch": None, "both": shared[rank]}.get(kind)
+            if kind == "pushed":
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    second = c.push_shared(down[0][rank], down[1][rank])
+                main.wait_stream(side)
+            outs.append(c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS, second,
+                                                  None if kind == "branch" else ss))
+        torch.cuda.synchronize()
+        for i, (out, (m, kind, (parts, shared, *rest), down)) in enumerate(zip(outs, calls)):
+            if kind == "pushed":
+                shared = [(a.double() @ d.double().t()).float().bfloat16() for a, d in zip(*down)]
+            check(*out, parts, shared, *rest, kind != "branch", ("skew", i, m, kind),
+                  partial_ulps=int(kind == "pushed"))
     c.close()
 
 

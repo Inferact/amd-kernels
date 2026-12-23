@@ -11,10 +11,11 @@ their columns: phase 1 of the ``pushed`` boundary (``kernel.py``) ahead of its c
 The GEMM (an LDS-DMA ring of ``stages`` K tiles, one workgroup a block_m x block_n tile, the sums rounded to bf16 in
 LDS) is adapted from ``gemm_a16w16_gfx950_kernel`` in ROCm/aiter and uses its load helpers. The epilogue stores row
 ``r`` into the packets a two-input boundary would have sent for it: slot ``r % G``, at the parity of that slot's next
-use (``G``: ``kernel.grid_for``).
+use (``G``: ``kernel.grid_for(m, pushed=True)``).
 
-This launch waits for nobody. It runs beside the routed experts, and its tiles take more LDS than a compute unit has
-left beside one of their workgroups (97280 bytes), so they start where the experts are done and do not displace them.
+This launch waits for nobody. It runs beside the routed experts. With their w2 in the row layout, one of their
+workgroups leaves a compute unit 97280 bytes of LDS; every tile here takes more, so it starts where the experts are done
+and does not displace them. Workgroups on the shuffled layout take at most 24576 bytes: LDS then holds no tile back.
 """
 import functools
 

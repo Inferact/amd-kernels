@@ -29,7 +29,9 @@ hop, a third fewer bytes. Without it both reduced slices travel and every rank n
 packets of input 1, its own slice included, so this launch sends the branch partials only. A push fills the packets of
 all rows at once, so a slot may hold one row per parity: at most two rows a workgroup (``grid_for``). The slots'
 parity is still that of ``counts``, which only this launch advances: no other call on the communicator may come between
-a push and its boundary.
+a push and its boundary. A push overwrites nothing, at either parity and however far a peer lags: it starts after its
+rank's previous call has ended, that call needed the last phase-2 packets of every peer, and a peer sends those only
+after its resets of the phase-1 packets were acknowledged.
 """
 import functools
 
