@@ -128,9 +128,8 @@ TILE_TID = 128  # tiles of at least this many rows take the thread id from an op
 SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are claimed when the current item ends
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
-LATE_CLAIM = 160  # from this many tokens per rank a route's record slot is claimed once its rows are acknowledged
-# (the 128-row tier only: the 64-row tier claims every slot at once, 1.2-2.9 us faster at 240-432 tokens; the 128-row
-# tier loses 4-6 us at 612-720 tokens without the late claim)
+LATE_CLAIM = 160  # from this many tokens the late claim (module docstring) in tiers of blocks >= LATE_CLAIM_BM rows
+LATE_CLAIM_BM = 128  # 8 ranks, epr 49: without it 612-720 tokens lose 4-6 us; the 64-row tier is 1-3 us faster without
 SHARED_MAX_BM = 64  # the shared expert's largest block: its 128-row FP8 bodies spill (the 128-row tier runs it in
 # 64-row blocks, the 64-row tier's FP8 bodies with that tier's ring stages SHARED_NB1 / SHARED_NB2)
 SHARED_NB1, SHARED_NB2 = 4, 6  # GEMM1 / GEMM2 ring stages of its 64-row bodies in a launch of larger blocks
@@ -1240,7 +1239,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False, lat
     go out as MXFP4 (bf16 or dequantized MXFP8 values; per 32 columns the e8m0 of ``ceil_pow2(amax * fp32(1 / 6))``,
     e2m1 codes, nearest even), 8 code bytes per thread into an arena row of ``H / 2`` bytes; workgroup 0 stores the
     epoch + 1 into ``CTL_RF4`` of every rank first. ``late_from``: the token count from which a slot is claimed once
-    its rows are acknowledged (default ``LATE_CLAIM``)."""
+    its rows are acknowledged (``LATE_CLAIM``; above ``TM``: never)."""
     layout = pool_layout(world, epr)
     cb = 8 if a4 else 16  # code bytes per thread (16 columns)
     pw = nt - 64  # threads that send rows
@@ -1493,8 +1492,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
                                  nwv=nwv, shared=True, fp8=True, nslot=nslot)
         assert tn1s == tn1 and lds2s <= lds2
-    # the 64-row tier claims every record slot at once (a threshold above any token count; LATE_CLAIM)
-    lk = {"late_from": 1 << 30} if bm == 64 else {}
+    lk = {} if bm >= LATE_CLAIM_BM else {"late_from": TM + 1}
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8, **a4k, **lk)
     red = _reduce_tile(world=world, epr=epr, nslot=nslot, shared=shared_expert)
     redw = _reduce_wide(world=world, epr=epr, nt=nt, nw=nw, nslot=nslot, shared=shared_expert, **r8)
