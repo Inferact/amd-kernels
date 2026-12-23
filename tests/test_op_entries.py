@@ -173,8 +173,8 @@ def test_mxfp8_q_rope_fp8_kv_insert_rows_and_scale_layout(stub):
             meta(m, 1280, dtype=F8), meta(scale_rows or (m + 31) // 32 * 32, 40, dtype=U8), None, None, None,
             meta(m, 64, 512, dtype=F8), None, None, None, meta(16, 64, dtype=torch.float32))
 
-    assert [m for m in (1, 79, 80, 256, 257, 287, 288, 666, 1024, 1025) if blocker(m) is None] == [80, 256, 288, 666,
-                                                                                                   1024]
+    assert [m for m in (1, 79, 80, 256, 257, 287, 288, 666, 1024, 1025, 16384, 32768, 32769) if blocker(m) is None] == [
+        80, 256, 288, 666, 1024, 1025, 16384, 32768]
     assert "shuffled" in blocker(666, scale_rows=666)
     attention.mxfp8_q_rope_fp8_kv_insert(meta(612, 1280, dtype=F8), meta(640, 40, dtype=U8), 1, 2, 3,
                                          meta(612, 64, 512, dtype=F8), 4, 5, 6, meta(16, 64, dtype=torch.float32), 7, 8)
