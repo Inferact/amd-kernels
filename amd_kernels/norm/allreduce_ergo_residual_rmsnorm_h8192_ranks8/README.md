@@ -20,12 +20,12 @@ fewer bytes travel. Nothing is registered per graph, no host work.
 
 - `ErgoBoundaryComm`: the communicator, a collective on the four or eight TP ranks of its group (CPU group needed);
   32 MiB of mailboxes per rank. The rank count is a build parameter of the kernel (slices of 8192 / ranks columns).
-- `ErgoBoundaryComm.allreduce_residual_norm` / `allreduce_residual_norm`: the fused call -> (residual_out, next_input).
-- `ErgoBoundaryComm.close`: collective, after the last call completed.
+- `ErgoBoundaryComm.allreduce_residual_norm`: the fused call -> (residual_out, next_input). `.close()` is collective.
+- `ErgoBoundaryComm.push_shared`: the shared expert's down projection sent straight to the ranks that reduce it (8
+  ranks, up to 512 rows); its result replaces the shared partial in the next call, which exchanges the branch only.
 
-One communicator per stream; every rank makes the same calls in the same order with the same row count. The variant
-(`host.combined`) and the grid (`kernel.grid_for`) follow the row count; the warm-up modes are (ranks, shared,
-combined).
+One communicator per stream (a push may run on another); every rank makes the same calls in the same order with the
+same row count, which picks the variant and the grid. The warm-up modes are (ranks, shared, combined or `pushed`).
 
 ## Performance
 

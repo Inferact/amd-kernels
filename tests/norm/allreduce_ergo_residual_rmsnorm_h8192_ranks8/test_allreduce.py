@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Eight-rank contract at the served row counts, with and without the shared expert: eager and graph calls, replayed
 inputs, determinism, rank skew, alternating variants."""
+import pytest
 import torch
 import torch.distributed as dist
 from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8 import ErgoBoundaryComm
@@ -12,14 +13,22 @@ from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.reference imp
 
 from tests.multi_gpu import run_on_gpus
 from tests.multi_gpu8 import run_on_8_gpus
-from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import EPS, PREFILL_ROWS, SERVED_ROWS, make
+from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import (
+    EPS,
+    H,
+    PREFILL_ROWS,
+    SERVED_ROWS,
+    make,
+    make_down,
+)
 
 
 def bits(t):
     return t.contiguous().view(torch.uint8)
 
 
-def check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, tag):
+def check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, tag, partial_ulps=0):
+    """``partial_ulps``: bf16 ulps by which each shared partial may differ from ``shared``."""
     b = reduce_reference(parts)
     s = reduce_reference(shared) if with_shared else None
     res, y = boundary_reference(b, residual, pw, bc, rc, nw, EPS, s, ss if with_shared else None)
@@ -33,7 +42,8 @@ def check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, t
         s_n = (sd * torch.rsqrt((sd * sd).mean(-1, keepdim=True) + EPS) * ss.double()).float().bfloat16().double()
         bd = (b.double() + s_n).float().bfloat16().double()
         rstd = torch.rsqrt((bd * bd).mean(-1, keepdim=True) + EPS)
-        shared_term = (bc.double() * pw.double()).abs() * rstd * s_n.abs()
+        off = partial_ulps * sum(p.double().abs() for p in shared) * torch.rsqrt((sd * sd).mean(-1, keepdim=True) + EPS)
+        shared_term = (bc.double() * pw.double()).abs() * rstd * (s_n.abs() + off * ss.double().abs())
     err = (rout.double() - res).abs()
     tol = (2.0**-8 * res.abs() + 2.0**-7 * (branch_term + shared_term)
            + 1e-6 * res.abs().amax(-1, keepdim=True))
@@ -79,6 +89,11 @@ def worker(rank, errors):
             check(grout, gnxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, ("changed",) + tag)
         if rank == 0:
             print("contract PASS rows", m, flush=True)
+    if c.world != 8:
+        width = H // c.world
+        with pytest.raises(ValueError, match="8 ranks"):
+            c.push_shared(torch.zeros(18, width, dtype=torch.bfloat16, device=dev),
+                          torch.zeros(H, width, dtype=torch.bfloat16, device=dev))
     c.close()
 
 
@@ -139,26 +154,96 @@ def test_variants_and_prefill_rows():
 
 
 def worker_skew(rank, errors):
-    """Calls queued back to back, variants alternating, a different rank delayed before each, rows changing: the
-    parity sets and the per-row counters stay in step; every output is checked after the whole sequence."""
+    """Every row count with every kind of call (branch only, two inputs, at 18-512 rows pushed), queued back to back
+    with a different rank delayed before each: slots, parities and the per-slot counters stay in step while rows and
+    grids change under calls that have not run yet. Outputs are checked at the end."""
     dev = torch.device("cuda", rank)
     c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
-    history = []
-    rows = (9, 1, 72, 576, 18, 144, 36, 1024, 288, 7)
-    for call in range(48):
-        m = rows[call % len(rows)]
-        with_shared = call % 3 != 0
-        parts, shared, residual, pw, bc, rc, nw, ss = make(m, 5000 + call, dev)
-        if rank == call % 8:
-            torch.cuda._sleep(3_000_000)
-        rout, nxt = c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS,
-                                              shared[rank] if with_shared else None, ss if with_shared else None)
-        history.append((rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, m))
-    torch.cuda.synchronize()
-    for i, (rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, m) in enumerate(history):
-        check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, ("skew", i, m))
+    main, side = torch.cuda.current_stream(), torch.cuda.Stream(dev)
+    rows = (9, 512, 18, 576, 257, 144, 432, 1, 72, 1024, 288, 36, 7)
+    order = [(rows[i % len(rows)], ("branch", "both", "pushed")[i % 3]) for i in range(3 * len(rows))]
+    order = [(m, kind) for m, kind in order if kind != "pushed" or 18 <= m <= 512]
+    # copying inputs to the device waits for the stream, so all of them are made first
+    calls = [(m, kind, make(m, 5000 + i, dev), make_down(m, 5000 + i, dev) if kind == "pushed" else None)
+             for i, (m, kind) in enumerate(order)]
+    for _ in range(2):  # the first pass compiles, so the second one is queued whole
+        outs = []
+        for i, (m, kind, (parts, shared, residual, pw, bc, rc, nw, ss), down) in enumerate(calls):
+            if rank == i % 8:
+                torch.cuda._sleep(3_000_000)
+            second = {"branch": None, "both": shared[rank]}.get(kind)
+            if kind == "pushed":
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    second = c.push_shared(down[0][rank], down[1][rank])
+                main.wait_stream(side)
+            outs.append(c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS, second,
+                                                  None if kind == "branch" else ss))
+        torch.cuda.synchronize()
+        for i, (out, (m, kind, (parts, shared, *rest), down)) in enumerate(zip(outs, calls)):
+            if kind == "pushed":
+                shared = [(a.double() @ d.double().t()).float().bfloat16() for a, d in zip(*down)]
+            check(*out, parts, shared, *rest, kind != "branch", ("skew", i, m, kind),
+                  partial_ulps=int(kind == "pushed"))
     c.close()
 
 
 def test_rank_skew_and_variants():
     run_on_8_gpus(worker_skew, timeout=600)
+
+
+def worker_pushed(rank, errors):
+    """``push_shared`` on a side stream, then the boundary: every tile, one and two rows a slot, against the fp64
+    product. Each graph also holds a branch-only and a two-input call, so a slot's parity and its resets carry over
+    between the three kinds; the inputs change between replays and a different rank is late each time."""
+    dev = torch.device("cuda", rank)
+    c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
+    side = torch.cuda.Stream(dev)
+    act, down = (x[rank] for x in make_down(18, 899, dev))
+    for bad in ((act.float(), down), (act, down.float()), (act[:, :512], down), (act, down[:4096]), (act[0], down),
+                (act.repeat(29, 1), down), (act[::2], down), (act, down.cpu())):
+        with pytest.raises(ValueError, match="push_shared"):  # refused before anything is sent: the calls below work
+            c.push_shared(*bad)
+    for i, m in enumerate((18, 64, 72, 144, 145, 256, 257, 432, 512)):
+        parts, shared, residual, pw, bc, rc, nw, ss = make(m, 900 + i, dev)
+        acts, downs = make_down(m, 900 + i, dev)
+
+        def calls():
+            main = torch.cuda.current_stream()
+            c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                pushed = c.push_shared(acts[rank], downs[rank])
+            main.wait_stream(side)
+            out = c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS, pushed, ss)
+            return out + c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS, shared[rank], ss)
+
+        def verify(out, tag):
+            products = [(a.double() @ d.double().t()).float().bfloat16() for a, d in zip(acts, downs)]
+            check(*out[:2], parts, products, residual, pw, bc, rc, nw, ss, True, ("pushed", m, tag), partial_ulps=1)
+            check(*out[2:], parts, shared, residual, pw, bc, rc, nw, ss, True, ("two inputs after a push", m, tag))
+
+        out = calls()
+        torch.cuda.synchronize()
+        verify(out, "eager")
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out = calls()
+        for it in range(8):
+            for a in acts:
+                a.copy_(a.roll(1, 0) * 1.25)
+            if rank == it:
+                torch.cuda._sleep(3_000_000)
+            g.replay()
+            torch.cuda.synchronize()
+            verify(out, it)
+    c.push_shared(acts[rank], downs[rank])
+    for wrong in (lambda: c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS),
+                  lambda: c.push_shared(acts[rank], downs[rank])):
+        with pytest.raises(RuntimeError, match="push_shared"):  # a push whose call has not come
+            wrong()
+    c.close()
+
+
+def test_pushed_shared_partial():
+    run_on_8_gpus(worker_pushed, timeout=900)

@@ -31,3 +31,10 @@ def make(m, seed, dev, world=WORLD):
     next_w = 1.0 + rand((H,), seed * 100 + 24, dev, 0.2, f32)
     sscale = 0.3 + rand((H,), seed * 100 + 25, dev, 0.1, f32)
     return parts, shared, residual, post_w, bc, rc, next_w, sscale
+
+
+def make_down(m, seed, dev):
+    """The ranks' (non-negative intermediates [m, 1024], down shards [8192, 1024]) of the shared expert, bf16."""
+    acts = [rand((m, H // WORLD), seed * 100 + 30 + r, dev).square() for r in range(WORLD)]
+    downs = [rand((H, H // WORLD), seed * 100 + 40 + r, dev, 1 / 64) for r in range(WORLD)]
+    return acts, downs
