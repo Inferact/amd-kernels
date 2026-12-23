@@ -88,6 +88,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   columns plus 32 bf16 weight columns, one launch.
 - [`gemm/bf16_n129280_k5120`](gemm/bf16_n129280_k5120/README.md): the full-vocabulary lm_head, N 129280 x K 5120,
   bf16.
+- [`gemm/mxfp8_n129280_k5120`](gemm/mxfp8_n129280_k5120/README.md): the rows of the 129280 x 5120 MXFP8 GEMM (the
+  full-vocabulary lm_head on an MXFP8 copy of its weight).
 - [`gemm/bf16_n32768_k8192`](gemm/bf16_n32768_k8192/README.md): the TP8 lm_head vocabulary shard, N 32768 x K 8192,
   bf16 or fp32 out.
 - [`gemm/bf16_skinny_common`](gemm/bf16_skinny_common/README.md): the dense bf16 linears of a 1-192 row decode step
