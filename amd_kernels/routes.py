@@ -26,6 +26,14 @@ def available() -> bool:
 
 
 @functools.cache
+def compute_units() -> int | None:
+    """The GPU's CUs (gfx950: 256 on an MI355X, 128 on an MI350P); None without a GPU."""
+    import torch
+
+    return torch.cuda.get_device_properties(0).multi_processor_count if torch.cuda.is_available() else None
+
+
+@functools.cache
 def _import(name: str):
     return importlib.import_module(name)
 
@@ -33,13 +41,16 @@ def _import(name: str):
 class Routes:
     """One op's registry: shape key -> the shape package (dotted module name) that serves it.
 
-    ``names`` labels the key's fields in the reason text; without it the key is printed as is.
+    ``names`` labels the key's fields in the reason text; without it the key is printed as is. ``resident``: the
+    workgroups of a key's launch that wait for each other, one a CU. With fewer CUs the launch never ends, so the key
+    is declined there.
     """
 
-    def __init__(self, op: str, hosts: dict, names: tuple[str, ...] | None = None):
+    def __init__(self, op: str, hosts: dict, names: tuple[str, ...] | None = None, resident: dict | None = None):
         self.op = op
         self.hosts = dict(hosts)
         self.names = names
+        self.resident = dict(resident or {})
 
     def shapes(self) -> frozenset:
         return frozenset(self.hosts)
@@ -51,6 +62,9 @@ class Routes:
 
     def blocker(self, key) -> str | None:
         if key in self.hosts:
+            need, cus = self.resident.get(key, 0), compute_units()
+            if cus is not None and cus < need:
+                return f"{self.op}: {self.describe(key)} needs {need} CUs, this GPU has {cus}"
             return None
         return f"{self.op}: no kernel for {self.describe(key)} (covered: {sorted(self.hosts)})"
 
@@ -61,10 +75,8 @@ class Routes:
 
     def package(self, key):
         """The shape package of ``key``; ValueError with the blocker's reason when none serves it."""
-        name = self.hosts.get(key)
-        if name is None:
-            raise ValueError(self.blocker(key))
-        return _import(name)
+        check(self.blocker(key))
+        return _import(self.hosts[key])
 
     def module(self, key, name: str):
         """Module ``name`` inside the shape package of ``key``."""

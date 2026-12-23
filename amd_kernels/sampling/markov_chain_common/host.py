@@ -9,7 +9,7 @@ _ROUTES = Routes("markov_chain", {
     (129280, 256, 5): "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5",
     (262144, 256, 6): "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256",
     (262144, 256, 8): "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256",
-}, ("vocab", "rank", "steps"))
+}, ("vocab", "rank", "steps"), resident={(129280, 256, 5): 253, (262144, 256, 6): 256, (262144, 256, 8): 256})
 # requests at which the one launch beat the sequential draft steps on MI355X, per vocabulary
 # (v129280: vLLM DeepSeek-V4.1 DEP8 routes; v262144: Ergo DSpark at TP8, benchmark_markov_chain.py)
 _REQUESTS = {129280: Rows((1, 160)), 262144: Rows((1, 16))}

@@ -253,3 +253,14 @@ def test_mxfp8_linear_registry_covers_the_new_shapes():
     assert linear(16, 5120, 15360) is not None and linear(640, 5120, 15360) is None
     assert linear(16, 1792, 5120, torch.float16) is not None
     assert linear(16, 2560, 6144) is None
+
+
+@pytest.mark.parametrize("vocab,steps,workgroups", ((129280, 5, 253), (262144, 6, 256), (262144, 8, 256)))
+def test_markov_chain_needs_its_workgroups_resident(monkeypatch, vocab, steps, workgroups):
+    args = (None, meta(vocab, 256), None, None, None, meta(4, steps, dtype=torch.int64))
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: workgroups)
+    assert sampling.markov_chain_blocker(*args) is None
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: workgroups - 1)
+    assert f"needs {workgroups} CUs" in sampling.markov_chain_blocker(*args)
+    with pytest.raises(ValueError, match="CUs"):  # and not a launch that never ends
+        sampling.warmup_markov_chain("cpu", vocab, 256, steps)

@@ -3,6 +3,7 @@
 import pytest
 import torch
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import mhc_post_pre_rmsnorm, pack_gate_weight, warmup_mhc_post_pre_rmsnorm
+from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import host
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.host import _config
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.reference import (
     dequantize_mxfp8,
@@ -166,10 +167,13 @@ def test_graph_poison_change_and_repeat():
         check(d, out, True)
 
 
-def test_dispatch_grid_within_cus():
+@pytest.mark.parametrize("cus", (128, 256))
+def test_dispatch_grid_within_cus(monkeypatch, cus):
+    monkeypatch.setattr(host, "compute_units", lambda: cus)
     for m in range(16, 4097, 16):
         rt, ks, waves = _config(m)
-        assert (m // 16 + (m % 16 > 0)) * ks <= 256 or ks == 1
+        assert (m // 16 + (m % 16 > 0)) * ks <= cus or ks == 1
+        assert 8 * ks <= cus  # the splits of 8 blocks are launched together and wait for each other
         assert 160 % ks == 0 and (160 // ks) % waves == 0
 
 
