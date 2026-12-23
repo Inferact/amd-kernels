@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Graph replay of the sorted launches at decode token counts (``host._use_sorted_decode``) per tile config and column
-tile rotation, A B B A against ``host.SORTED_DECODE_CONFIG`` as shipped (rotated) over ``--layers`` weight sets; median
-us per call."""
+tile rotation, A B B A against ``host.SORTED_DECODE_CONFIG`` as shipped (rotated, padding rows skipped) over
+``--layers`` weight sets; median us per call. Every config skips the padding rows' activation bytes where the kernel
+takes it (``qs``: a GEMM2 ring, bm <= 64), as the decode tier does. ``--table``: only the launches the entry takes
+outside ``host.SORTED_DECODE_TOKENS`` (the fused launch, above ``host.PREFILL_ABOVE`` the prefill launches), which sets
+the sorted launch's token range; ``--w2-rows``: w2 in the row layout, with ``host.SORTED_DECODE_CONFIG_W2R`` and the row
+skip as A."""
 import argparse
 import statistics
 
@@ -13,6 +17,7 @@ from tests.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.workload import (EPS, make_
                                                                        make_norm_scale, make_routes)
 
 RANK_OFFSET = 96  # rank 3's experts of 256
+TABLE = ()  # the candidate of ``--table``
 
 # bm:pf1:ni:nb1:tn2:pf2:nb2:nwv:afull:ks (``host.PREFILL_CONFIG``): the two configs of ``host`` and neighbours the
 # kernel accepts (8 waves need bm >= 64 and rings, 4 waves GEMM2 columns <= 256, bm 16 no ring and no whole-line DMA)
@@ -41,7 +46,15 @@ def make_inputs(dist, n, seed):
 
 def call(cfg, rotate, w, ns, inputs):
     xc, xs, ids, wt, out = inputs
-    return host._experts_prefill_fused(xc, xs, w, wt, ids, ns, EPS, out, RANK_OFFSET, cfg, rotate=rotate)
+    if cfg == TABLE:
+        sizes, host.SORTED_DECODE_TOKENS = host.SORTED_DECODE_TOKENS, {False: (0, -1), True: (0, -1)}
+        try:
+            return host.mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, out=out, expert_offset=RANK_OFFSET)
+        finally:
+            host.SORTED_DECODE_TOKENS = sizes
+    qs = bool(cfg[6] > 0 and cfg[0] <= 64)
+    return host._experts_prefill_fused(xc, xs, w, wt, ids, ns, EPS, out, RANK_OFFSET, cfg, rotate=rotate, qs=qs,
+                                       skip=w.w2_rows)
 
 
 def graph_of(cfg, rotate, ws, ns, inputs):
@@ -73,20 +86,25 @@ def main():
     p.add_argument("--dist", default="skew")
     p.add_argument("--configs", help="comma-separated, as CANDIDATES (default: CANDIDATES)")
     p.add_argument("--rotate", default="1", help="comma-separated 0 / 1: candidate column tiles rotated by expert id")
+    p.add_argument("--table", action="store_true")
+    p.add_argument("--w2-rows", action="store_true")
     p.add_argument("--layers", type=int, default=8, help="distinct weight sets, one call each per graph")
     p.add_argument("--rounds", type=int, default=5, help="A B B A passes")
     p.add_argument("--replays", type=int, default=20)
     a = p.parse_args()
     cfgs = [tuple(int(v) for v in c.split(":")) for c in a.configs.split(",")] if a.configs else CANDIDATES
-    ws = [ExpertWeights.from_row_major(*make_experts(seed=layer)) for layer in range(a.layers)]
+    if a.table:
+        cfgs = (TABLE,)
+    best = host.SORTED_DECODE_CONFIG_W2R if a.w2_rows else host.SORTED_DECODE_CONFIG
+    ws = [ExpertWeights.from_row_major(*make_experts(seed=layer), w2_rows=a.w2_rows) for layer in range(a.layers)]
     ns = make_norm_scale()
     print(f"{'dist':>8} {'T':>4} {'config':<24} {'us':>8} {'A us':>8} {'us / A':>7}")
     for dist in a.dist.split(","):
         for n in [int(t) for t in a.tokens.split(",")]:
             inputs = [make_inputs(dist, n, 1000 * n + layer) for layer in range(a.layers)]
-            shipped = graph_of(host.SORTED_DECODE_CONFIG, True, ws, ns, inputs)
+            shipped = graph_of(best, True, ws, ns, inputs)
             for cfg, rotate in [(c, bool(int(r))) for c in cfgs for r in a.rotate.split(",")]:
-                label = ":".join(str(int(v)) for v in cfg) + f" r{int(rotate)}"
+                label = ":".join(str(int(v)) for v in cfg) + f" r{int(rotate)}" if cfg else "table"
                 try:
                     graph = graph_of(cfg, rotate, ws, ns, inputs)
                 except Exception as e:  # noqa: BLE001 - a combination the kernel rejects is skipped

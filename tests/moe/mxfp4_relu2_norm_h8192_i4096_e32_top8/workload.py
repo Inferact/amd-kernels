@@ -4,6 +4,7 @@
 
 import pytest
 import torch
+from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import host, mxfp4_experts
 from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.reference import E, H, I, TOPK, quantize_mxfp8
 
 # TP8 + EP8: every rank sees all tokens and owns 32 of 256 experts, so ~1 of 8 routes is local
@@ -56,3 +57,13 @@ def make_routes(n: int, dist: str = "uniform", seed: int = 0, e: int = E, global
     ids = (logits + gumbel).topk(TOPK, dim=1).indices.int()
     ids = torch.where(ids < e, ids, torch.full_like(ids, -1))
     return ids, torch.rand((n, TOPK), device="cuda", generator=g) * 2
+
+
+def slots_sum(xc, xs, w, ids, wt, ns):
+    """The separate launches' sum. A call of fewer than 257 tokens gets unrouted ones on top: the tiers below split
+    GEMM1 over K waves, which rounds differently before ReLU² than the sorted launch."""
+    n, pad = ids.shape[0], (0, 0, 0, max(0, 257 - ids.shape[0]))
+    fill = torch.nn.functional.pad
+    xc, xs, ids, wt = fill(xc.view(torch.uint8), pad), fill(xs, pad), fill(ids, pad, value=-1), fill(wt, pad)
+    slots = mxfp4_experts(xc.contiguous(), xs.contiguous(), w, wt, ids, ns, EPS, return_slots=True)
+    return host.combine_slots(slots, ids, wt, ns, EPS)[:n]

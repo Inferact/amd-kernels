@@ -5,7 +5,8 @@ import pytest
 import torch
 from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import ExpertWeights, host, mxfp4_experts, reference as ref
 
-from .workload import EPS, TOKENS, make_activation, make_experts, make_norm_scale, make_routes, require_gfx950
+from .workload import (EPS, TOKENS, make_activation, make_experts, make_norm_scale, make_routes, require_gfx950,
+                       slots_sum)
 
 COS_MIN = 0.99999
 ROW_COS_MIN = 0.9999
@@ -37,7 +38,7 @@ def check(experts, xc, xs, ids, wt):
 
 
 @pytest.mark.parametrize("n,ne,sorted_decode", [
-    (256, 32, False), (257, 32, True), (448, 32, True), (449, 32, False),
+    (143, 32, False), (144, 32, True), (576, 32, True), (577, 32, False),
     (405, 31, False), (405, 33, False), (405, 64, False),
 ])
 def test_sorted_decode_dispatch(n, ne, sorted_decode):
@@ -51,9 +52,10 @@ def counters_reset(device):
                                        for cfg in (host.SORTED_DECODE_CONFIG, host.PREFILL_CONFIG))))
 
 
-@pytest.mark.parametrize("n,dist", [(257, "uniform"), (387, "uniform"), (405, "uniform"), (423, "uniform"),
-                                    (448, "uniform"), (448, "skew"), (257, "local"), (448, "local"), (333, "few"),
-                                    (288, "none")])
+@pytest.mark.parametrize("n,dist", [(144, "uniform"), (180, "skew"), (200, "local"), (257, "uniform"),
+                                    (387, "uniform"), (405, "uniform"), (423, "uniform"), (448, "uniform"),
+                                    (448, "skew"), (257, "local"), (448, "local"), (333, "few"), (288, "none"),
+                                    (504, "skew"), (576, "uniform")])
 @torch.inference_mode()
 def test_sorted_decode_matches_slots(experts, n, dist):
     """Sorted GEMMs must preserve the decode reduction order for global and repeated ids, from no valid rows (every
@@ -67,8 +69,7 @@ def test_sorted_decode_matches_slots(experts, n, dist):
     ids[1::5, :2] = 0
     if dist in ("few", "none"):
         ids[3 if dist == "few" else 0:] = -1
-    slots = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True)
-    expected = host.combine_slots(slots, ids, wt, ns, EPS)
+    expected = slots_sum(xc, xs, w, ids, wt, ns)
     glob = torch.where(ids < 0, 7, ids + 96)
     out = torch.empty_like(x)
     for act, scales in ((xc, xs), (x, None)):
@@ -87,12 +88,14 @@ def test_matches_reference_and_repeats(experts, n, dist):
     ids, wt = make_routes(n, dist, seed=n)
     got = check(experts, xc, xs, ids, wt)
     assert torch.equal(got, mxfp4_experts(xc, xs, w, wt, ids, ns, EPS))
-    # the fused launch (GEMM1, GEMM2 and combine) equals the separate launches bit for bit and leaves its counters at 0;
-    # the split combine (up to COMBINE_SPLIT_TOKENS) and the prefill launches (above PREFILL_ABOVE) sum each row's
-    # squares in another order
-    slots = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True)
-    combined = host.combine_slots(slots, ids, wt, ns, EPS)
-    if host.COMBINE_SPLIT_TOKENS < n <= host.PREFILL_ABOVE:
+    # the decode launches (GEMM1, GEMM2 and combine) equal the separate launches bit for bit and leave their counters at
+    # 0; the split combine (up to COMBINE_SPLIT_TOKENS) and the prefill launches sum each row's squares in another order
+    decode = host._use_sorted_decode(n, w.n_experts, xc.device)
+    if decode:
+        combined = slots_sum(xc, xs, w, ids, wt, ns)
+    else:
+        combined = host.combine_slots(mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True), ids, wt, ns, EPS)
+    if decode or host.COMBINE_SPLIT_TOKENS < n <= host.PREFILL_ABOVE:
         assert torch.equal(got, combined)
     else:
         assert torch.equal(got, combined) or cosine(got, combined) >= 0.999999
@@ -107,7 +110,7 @@ def test_matches_reference_and_repeats(experts, n, dist):
         assert torch.equal(replayed, got)
 
 
-@pytest.mark.parametrize("n", [2, 7, 17, 49, 97, 193, 250, 449, 500, 1000])
+@pytest.mark.parametrize("n", [2, 7, 17, 49, 97, 143, 193, 250, 449, 500, 600, 1000])
 @torch.inference_mode()
 def test_every_dispatch_tier(experts, n):
     xc, xs = make_activation(n, seed=100 + n)

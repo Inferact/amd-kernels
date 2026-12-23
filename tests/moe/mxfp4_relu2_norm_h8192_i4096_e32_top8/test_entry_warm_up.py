@@ -29,7 +29,7 @@ def scenario():
     w = ExpertWeights.from_row_major(*wl.make_experts())
     ns = wl.make_norm_scale()
     bad, mismatch = [], []
-    for n in (37, 1, 8, 128, 448, 1024, 2048, 5000, 32768):
+    for n in (37, 1, 8, 128, 143, 200, 448, 576, 1024, 2048, 5000, 32768):
         x = torch.randn((n, 8192), device="cuda").bfloat16()
         ids, tw = wl.make_routes(n, seed=n)
         out = torch.empty_like(x)
@@ -39,9 +39,9 @@ def scenario():
             bad.append(n)
         if not torch.equal(out, mxfp4_experts(x, None, w, tw, ids, ns, wl.EPS)):
             mismatch.append(n)
-    # w2 in the row layout is a mode of its own: its first call warms its tiers (the skip up to 256 tokens)
+    # w2 in the row layout is a mode of its own: its first call warms its tiers (with the row skip)
     wr = ExpertWeights.from_row_major(*wl.make_experts(seed=1), w2_rows=True)
-    for n in (37, 300, 2048):
+    for n in (37, 143, 300, 576, 2048):
         x = torch.randn((n, 8192), device="cuda").bfloat16()
         ids, tw = wl.make_routes(n, seed=n + 50)
         out = torch.empty_like(x)
