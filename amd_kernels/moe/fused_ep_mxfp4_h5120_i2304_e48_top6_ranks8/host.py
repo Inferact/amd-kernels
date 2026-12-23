@@ -44,8 +44,38 @@ def sized_tokens(m: int, rows_hint=None) -> int:
     return s
 
 
+# blocks of this many rows (the 128-row tier, from 513 sized tokens) return MXFP8 rows in a pool with fp8_return
+FP8_RETURN_BM = 128
+
+# from this many sized tokens (``sized_tokens``) a 64-row-tier call with MXFP4 rows runs the experts with more than 64
+# rows in 128-row blocks (``compile_fused(mix=True)``). 8 ranks, epr 49, the model's decode expert popularity: 4.3 /
+# 7.2 / 10.8 us faster per call at 336 / 432 / 512 tokens per rank (sized 512); uniform routing +3.2 us at 336, -0.4
+# at 432. At 240 tokens (sized 480) the 64-row blocks alone are as fast or faster
+MIX_FROM = 511
+
+
+# with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
+# tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
+FP4_DISPATCH_HINT = DISPATCH[3][0]
+
+
+def _fp4_call(rows_hint) -> bool:
+    """Whether an ``fp4_dispatch`` call with this rows hint sends MXFP4 rows: decided from the hint alone, so every rank
+    must pass the same hint (vLLM: the DP group's largest token count); every rank's tier then reads MXFP4 rows
+    (``sized_tokens`` >= the hint). A call whose ranks disagree traps on the device (``kernel.CTL_RF4``)."""
+    return rows_hint is not None and min(rows_hint, MAX_TOKENS) > FP4_DISPATCH_HINT
+
+
 def config_for(n_tokens: int):
     return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
+
+
+assert config_for(FP4_DISPATCH_HINT + 1)[0] >= 64, "MXFP4 rows need the 64- or 128-row tier's GEMM1 bodies"
+
+
+def _mix_call(n_tokens: int, a4: bool) -> bool:
+    """Whether a call sized for ``n_tokens`` (MXFP4 rows: ``a4``) runs the mixed 64- / 128-row blocks."""
+    return a4 and MIX_FROM <= n_tokens and config_for(n_tokens)[0] == 64
 
 
 # tokens per rank (and rows hint) up to which a call runs the shared expert: every tier (the 128-row tier runs it in
@@ -198,16 +228,24 @@ class ExpertParallel:
     capture). One per process serves every layer; two calls must not run concurrently on one device. Rank ``r`` owns
     the global experts ``48 r`` .. ``48 r + 47``. ``shared_expert``: calls may also run the layer's shared expert
     (weights with ``ExpertWeights.shared_expert``, at most ``NE_MAX - 1`` local experts); the pool then holds one more
-    inbox row per token in every call and takes MXFP8 rows only."""
+    inbox row per token in every call and takes MXFP8 rows only. ``fp8_return`` (experimental, the same on every rank):
+    calls in the 128-row tier return the routed rows as MXFP8 (``reference.ep_reference(mxfp8_return=True)``); the
+    pool then holds an MXFP8 inbox too. ``fp4_dispatch`` (experimental, the same on every rank): calls with a
+    ``rows_hint`` above ``FP4_DISPATCH_HINT`` send the routed rows as MXFP4, quantized from the input
+    (``reference.ep_reference(mxfp4_dispatch=True)``); the shared expert keeps the MXFP8 rows. Every rank must pass
+    the same ``rows_hint`` to a call: ranks on both sides of the bound would read each other's rows in the wrong
+    format, so such a call traps on the device."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
-                 shared_expert: bool = False):
+                 shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
         self.shared_expert = shared_expert
+        self.fp8_return = fp8_return
+        self.fp4_dispatch = fp4_dispatch
         self.nslot = TOPK + int(shared_expert)
         self.layout = pool_layout(world, epr, self.nslot)
-        ptr, handle = _alloc_pool(self.layout["total"], device)
+        ptr, handle = _alloc_pool(self.layout["total" if fp8_return else "slots8"], device)
         ctl_ptr, ctl_handle = ops.allocate_shared_buffer_and_handle(CTL_BYTES)
         with torch.cuda.device(device):
             rc = _hip().hipMemset(ctypes.c_void_p(ctl_ptr), 0, CTL_BYTES)
@@ -234,20 +272,25 @@ class ExpertParallel:
 
     def warm_up(self, w: ExpertWeights) -> None:
         """A collective before graph capture: runs every variant (token-count tier x MXFP8 / bf16 rows; with a shared
-        expert MXFP8 rows only, the routed experts alone in the tiers it skips) once on batches nobody routes, so
-        nothing compiles while serving."""
+        expert MXFP8 rows only, the routed experts alone in the tiers it skips; with ``fp4_dispatch`` also the calls
+        with a hint above ``FP4_DISPATCH_HINT``) once on batches nobody routes, so nothing compiles while serving."""
         dev = self.device
         first = {}
-        for m in range(1, MAX_TOKENS + 1):  # a tier the shared bound splits is warmed with and without it
-            first.setdefault((config_for(sized_tokens(m)), self.shared_expert and self.runs_shared_expert(w, m)), m)
-        for m in first.values():
+        hints = (None, FP4_DISPATCH_HINT + 1) if self.fp4_dispatch else (None,)
+        for hint in hints:
+            for m in range(1, MAX_TOKENS + 1):  # a tier the shared bound splits is warmed with and without it
+                a4 = self.fp4_dispatch and _fp4_call(hint)
+                first.setdefault((config_for(sized_tokens(m, hint)),
+                                  self.shared_expert and self.runs_shared_expert(w, m, hint),
+                                  a4, _mix_call(sized_tokens(m, hint), a4)), (m, hint))
+        for m, hint in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
             if not self.shared_expert:
-                self(torch.zeros((m, H), dtype=torch.bfloat16, device=dev), None, w, tw, ids)
+                self(torch.zeros((m, H), dtype=torch.bfloat16, device=dev), None, w, tw, ids, rows_hint=hint)
             self(torch.zeros((m, H), dtype=torch.float8_e4m3fn, device=dev),
                  torch.zeros((m, H // 32), dtype=torch.uint8, device=dev),
-                 w if self.runs_shared_expert(w, m) else w.routed(), tw, ids)
+                 w if self.runs_shared_expert(w, m, hint) else w.routed(), tw, ids, rows_hint=hint)
         torch.cuda.synchronize(dev)
         dist.barrier(group=self.group)
 
@@ -258,7 +301,8 @@ class ExpertParallel:
         ``topk_weights`` FP32. Every rank calls it once per layer, idle ranks with ``m`` = 0 included. ``rows_hint``: a
         token count the tiles are sized for at least (a rank receives about ``6 x`` the mean count over the ranks).
         ``w.shared_expert`` (``shared_expert=True``, MXFP8 ``x``, where ``runs_shared_expert`` holds): the output also
-        holds the shared expert of every token."""
+        holds the shared expert of every token. ``fp4_dispatch``: a ``rows_hint`` above ``FP4_DISPATCH_HINT`` sends the
+        routed rows as MXFP4; every rank passes the same hint."""
         m = x.shape[0]
         assert 0 <= m <= MAX_TOKENS and x.shape[1] == H
         quant_in = x.dtype == torch.bfloat16
@@ -266,7 +310,8 @@ class ExpertParallel:
             raise ValueError("a shared-expert pool takes MXFP8 rows only; use a pool without the shared expert for "
                              "bf16 input")
         dev = x.device
-        bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = config_for(sized_tokens(m, rows_hint))
+        sized = sized_tokens(m, rows_hint)
+        bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = config_for(sized)
         if out is None:
             out = torch.empty((max(m, 1), H), dtype=torch.bfloat16, device=dev)
         tid = topk_ids.contiguous().int().view(-1)
@@ -279,6 +324,13 @@ class ExpertParallel:
         kwargs = {"nslot": self.nslot} if self.shared_expert else {}
         if sh:
             kwargs["shared_expert"] = True
+        if self.fp8_return and bm >= FP8_RETURN_BM:
+            kwargs["retfp8"] = True
+        if self.fp4_dispatch and _fp4_call(rows_hint):
+            assert bm >= 64
+            kwargs["a4"] = True
+            if _mix_call(sized, True) and "retfp8" not in kwargs:
+                kwargs["mix"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w13.view(-1),

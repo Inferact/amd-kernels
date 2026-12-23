@@ -18,7 +18,13 @@ columns: e8m0 = the exponent of ``ceil_pow2(amax * fp32(1 / 448))`` (at least 1)
 saturating) of ``act * 2^(127 - e8m0)``; ``slot = bf16(w_route * (q @ w2[e].T))``. ``out[t] = bf16(sum over the 6
 slots in slot order, fp32)``. The kernels accumulate in another order, so a bf16 slot or a code of ``act`` may differ
 near a rounding tie (4 % of the slots differ in one bf16 ulp): the tests bound the cosine over the output >= 0.99999
-(each row >= 0.9999) and check two runs, and a graph replay, bit for bit.
+(each row >= 0.9999) and check two runs, and a graph replay, bit for bit. ``ExpertParallel(fp8_return=True)`` returns
+the routed slots of the 128-row tier as MXFP8 (``ep_reference(mxfp8_return=True)``: each bf16 slot quantized as
+``quantize_mxfp8`` and back before the sum; a slot near an MXFP8 rounding tie may differ in one e4m3 code: the tests
+bound the cosine >= 0.99995, each row >= 0.9995). ``ExpertParallel(fp4_dispatch=True)`` sends the routed rows of
+its calls above ``host.FP4_DISPATCH_HINT`` as MXFP4 (``ep_reference(mxfp4_dispatch=True)``: the routed experts take
+``quantize_mxfp4`` of the input values, the MXFP8 rows dequantized or the bf16 rows, the shared expert the MXFP8 rows;
+the same bounds as the MXFP8 rows).
 
 Shared expert (``ep_reference(shared_expert=...)``): FP8 e4m3 ``w13 [4608, 5120]`` (gate rows, then up rows),
 ``w2 [5120, 2304]`` with e8m0 scales per 32 x 32 block (or per row and 32 K), as the checkpoint holds it, run on every
@@ -60,6 +66,25 @@ def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return codes.to(torch.float8_e4m3fn), e.to(torch.uint8)
 
 
+def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """f32 / bf16 ``[M, K]`` -> e2m1 codes packed two per byte (low nibble first) ``[M, K/2]``, e8m0 bytes ``[M, K/32]``
+    (the exponent of ``ceil_pow2(amax * fp32(1 / 6))``, at least 1). A code is the
+    nearest e2m1 value (ties to even, saturating at 6, the sign kept: -0 and negative values that round to 0 give
+    code 8) of ``x * 2^(127 - e8m0)``."""
+    m, k = x.shape
+    blocks = x.float().reshape(m, k // 32, 32)
+    u = (blocks.abs().amax(-1) * (1.0 / 6.0)).view(torch.int32)
+    e = (u >> 23) & 255
+    e = torch.where(((u & 0x7FFFFF) != 0) & (e < 255), e + 1, e).clamp_min(1)
+    v = blocks * torch.exp2(127.0 - e.float()).unsqueeze(-1)
+    a = v.abs()
+    # e2m1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 (codes 0-7): round to nearest, ties to the even code
+    code = ((a > 0.25).int() + (a >= 0.75).int() + (a > 1.25).int() + (a >= 1.75).int() + (a > 2.5).int()
+            + (a >= 3.5).int() + (a > 5.0).int())
+    code = (code | torch.where(torch.signbit(v), 8, 0)).reshape(m, k).to(torch.uint8)  # -0 keeps its sign
+    return code[:, 0::2] | (code[:, 1::2] << 4), e.to(torch.uint8)
+
+
 def clamp_silu_mul(gate: torch.Tensor, up: torch.Tensor, limit: float = LIMIT) -> torch.Tensor:
     g = gate.float().clamp(max=limit)
     return torch.nn.functional.silu(g) * up.float().clamp(-limit, limit)
@@ -71,8 +96,15 @@ def experts_reference(
     """bf16 ``[M, 5120]``: the weighted sum of each token's 6 experts (checkpoint-layout weights, module docstring; an
     id outside [0, 48) is not routed and contributes zero); ``return_slots``: the bf16 ``[M, 6, 5120]`` slots
     instead."""
-    m = x_codes.shape[0]
-    x = dequant_mxfp8(x_codes, x_scales)
+    slots = _expert_slots(dequant_mxfp8(x_codes, x_scales), w13, w13_scale, w2, w2_scale, topk_weights, topk_ids)
+    if return_slots:
+        return slots
+    return _ordered_sum(slots)
+
+
+def _expert_slots(x, w13, w13_scale, w2, w2_scale, topk_weights, topk_ids) -> torch.Tensor:
+    """``experts_reference``'s bf16 slots ``[M, 6, 5120]`` of the f32 input rows ``x``."""
+    m = x.shape[0]
     slots = torch.zeros((m, topk_ids.shape[1], w2.shape[1]), dtype=torch.bfloat16, device=x.device)
     for e in topk_ids.unique().tolist():
         if not 0 <= e < w13.shape[0]:
@@ -82,9 +114,7 @@ def experts_reference(
         q = dequant_mxfp8(*quantize_mxfp8(clamp_silu_mul(gu[:, :I], gu[:, I:])))
         y = q @ dequant_mxfp4(w2[e], w2_scale[e]).t()
         slots[t, s] = (y * topk_weights[t, s].float().unsqueeze(1)).bfloat16()
-    if return_slots:
-        return slots
-    return _ordered_sum(slots)
+    return slots
 
 
 def experts_rows_reference(
@@ -144,19 +174,30 @@ def dequant_fp8_weight(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tenso
     return codes.view(torch.float8_e4m3fn).float() * torch.exp2(s.float() - 127.0).repeat_interleave(32, dim=1)
 
 
-def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, shared_expert=None) -> torch.Tensor:
+def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, shared_expert=None, *,
+                 mxfp8_return=False, mxfp4_dispatch=False) -> torch.Tensor:
     """bf16 ``[M, 5120]`` of a source rank's ``M`` tokens: ``weights`` is one ``(w13, w13_scale, w2, w2_scale)`` tuple of
     checkpoint-layout tensors per rank (equal expert counts), ``topk_ids`` are global expert ids (an id outside [0, experts * len(weights)) is
     not routed and contributes zero). ``shared_expert``: the source rank's FP8 shared expert ``(w13, w13_scale, w2,
-    w2_scale)`` (module docstring)."""
+    w2_scale)`` (module docstring). ``mxfp8_return``: the routed slots of ``ExpertParallel(fp8_return=True)``.
+    ``mxfp4_dispatch``: the routed rows of ``ExpertParallel(fp4_dispatch=True)`` (``x_scales`` None: ``x_codes`` are
+    bf16 rows)."""
+    if x_scales is None:
+        assert mxfp4_dispatch and shared_expert is None, "bf16 rows: the MXFP4 dispatch's reference only"
+        x = x_codes.float()
+    else:
+        x = dequant_mxfp8(x_codes, x_scales)
+    xr = dequant_mxfp4(*quantize_mxfp4(x)) if mxfp4_dispatch else x
     slots = None
     for owner, w in enumerate(weights):
         local = topk_ids - owner * w[0].shape[0]
-        part = experts_reference(x_codes, x_scales, *w, topk_weights, local, return_slots=True)
+        part = _expert_slots(xr, *w, topk_weights, local)
         slots = part if slots is None else slots + part
+    if mxfp8_return:
+        slots = dequant_mxfp8(*quantize_mxfp8(slots.reshape(-1, slots.shape[-1]))).reshape(slots.shape)
     if shared_expert is not None:
-        gu = dequant_mxfp8(x_codes, x_scales) @ dequant_fp8_weight(shared_expert[0], shared_expert[1]).t()
+        gu = x @ dequant_fp8_weight(shared_expert[0], shared_expert[1]).t()
         q = dequant_mxfp8(*quantize_mxfp8(clamp_silu_mul(gu[:, :I], gu[:, I:])))
         y = (q @ dequant_fp8_weight(shared_expert[2], shared_expert[3]).t()).bfloat16()
-        slots = torch.cat([slots, y[:, None]], dim=1)
+        slots = torch.cat([slots, y[:, None].to(slots.dtype)], dim=1)
     return _ordered_sum(slots)
