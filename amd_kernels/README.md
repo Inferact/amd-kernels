@@ -29,6 +29,12 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`gemm/mxfp8_common`](gemm/mxfp8_common/README.md): MXFP8 dense GEMM entries (`mxfp8_linear`, `mxfp8_gemm`, ...),
   the shape -> kernel selection (TP4 and TP2 shards) and the shared kernels.
 - [`gemm/mxfp8_n1280_k6144`](gemm/mxfp8_n1280_k6144/README.md): the rows of the 1280 x 6144 GEMM.
+- [`gemm/mxfp8_n2624_k6144`](gemm/mxfp8_n2624_k6144/README.md): the fused qkv_a projection, N 2624 x K 6144.
+- [`gemm/mxfp8_n4096_k2048`](gemm/mxfp8_n4096_k2048/README.md): the indexer wq_b projection, N 4096 x K 2048.
+- [`gemm/mxfp8_n4096_k6144`](gemm/mxfp8_n4096_k6144/README.md): the shared-expert gate_up projection, N 4096 x K 6144.
+- [`gemm/mxfp8_n16384_k2048`](gemm/mxfp8_n16384_k2048/README.md): the q_b projection, N 16384 x K 2048.
+- [`gemm/mxfp8_n6144_k16384`](gemm/mxfp8_n6144_k16384/README.md): the o_proj projection, N 6144 x K 16384.
+- [`gemm/mxfp8_n28672_k512`](gemm/mxfp8_n28672_k512/README.md): the kv_b projection, N 28672 x K 512.
 - [`gemm/mxfp8_n1536_k6144`](gemm/mxfp8_n1536_k6144/README.md): the rows of the 1536 x 6144 GEMM.
 - [`gemm/mxfp8_n2304_k6144`](gemm/mxfp8_n2304_k6144/README.md): the rows of the 2304 x 6144 GEMM.
 - [`gemm/mxfp8_n2560_k6144`](gemm/mxfp8_n2560_k6144/README.md): the QKV projection at TP4.
@@ -45,7 +51,11 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   I 3072, dense down projection at I 6144).
 - [`gemm/mxfp8_n6144_k8192`](gemm/mxfp8_n6144_k8192/README.md): the full output projection of the sequence-parallel
   prefill.
+- [`gemm/mxfp8_n6144_k12288`](gemm/mxfp8_n6144_k12288/README.md): the rows of the 6144 x 12288 GEMM (TP1 dense MLP down).
+- [`gemm/mxfp8_n9216_k6144`](gemm/mxfp8_n9216_k6144/README.md): the rows of the 9216 x 6144 GEMM (TP1 dense QKV).
+- [`gemm/mxfp8_n9856_k6144`](gemm/mxfp8_n9856_k6144/README.md): the rows of the 9856 x 6144 GEMM (TP1 sparse QKV, native 128-col n_tail).
 - [`gemm/mxfp8_n12288_k6144`](gemm/mxfp8_n12288_k6144/README.md): the rows of the 12288 x 6144 GEMM.
+- [`gemm/mxfp8_n24576_k6144`](gemm/mxfp8_n24576_k6144/README.md): the rows of the 24576 x 6144 GEMM (TP1 dense MLP gate/up).
 - [`gemm/mxfp8_n25600_k6144`](gemm/mxfp8_n25600_k6144/README.md): the rows of the 25600 x 6144 GEMM (Engram `wkv`).
 - [`gemm/mxfp8_gateup_swiglu_n6144_k6144_i3072`](gemm/mxfp8_gateup_swiglu_n6144_k6144_i3072/README.md): dense MLP
   gate_up + SwiGLU at 1-8 rows (TP4).
@@ -91,6 +101,7 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   packed weight, one tuned tile table.
 - [`gemm/bf16_common`](gemm/bf16_common/README.md): bf16 GEMM entries (`bf16_latent_down_mxfp4_quant`,
   `bf16_linear_gather`): the shape -> package routing and the reason a call has no kernel.
+- [`gemm/bf16_n154880_k6144`](gemm/bf16_n154880_k6144/README.md): the TP1 lm_head, N 154880 x K 6144, bf16.
 - [`gemm/bf16_n20480_k7168`](gemm/bf16_n20480_k7168/README.md): the TP8 lm_head vocabulary shard, with a row map and a
   publish epilogue into the logits exchange.
 - [`gemm/bf16_latent_down_mxfp4_quant_k7168_n3584`](gemm/bf16_latent_down_mxfp4_quant_k7168_n3584/README.md): the
@@ -100,13 +111,23 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`gemm/bf16_gemm_common`](gemm/bf16_gemm_common/README.md): bf16 GEMM entries (`bf16_gemm` for lm_head / vocabulary
   shards, `bf16_gemm_f32_bf16`): the shape -> package routing, the lm_head row ranges and `prepare_bf16_gemm`.
 
+- [`activation/swiglu_mxfp8_i12288`](activation/swiglu_mxfp8_i12288/README.md): standard SwiGLU + MXFP8 for the dense I 12288.
+- [`activation/swiglu_mxfp8_i2048`](activation/swiglu_mxfp8_i2048/README.md): standard SwiGLU + MXFP8 for the shared expert I 2048.
+- [`activation/swiglu_mxfp8_common`](activation/swiglu_mxfp8_common/README.md): the standard SwiGLU + MXFP8 op entry.
+
 ## MoE
 
 - [`moe/mxfp4_h6144_i768_e128_top4`](moe/mxfp4_h6144_i768_e128_top4/README.md): the TP4 MoE block (I 768 per rank):
   routed MXFP4 experts (A4W4) with the MXFP8 shared expert.
+- [`moe/mxfp4_h6144_i2048_e32_top8`](moe/mxfp4_h6144_i2048_e32_top8/README.md): one EP8 rank's MoE block:
+  MXFP4 routed experts (H 6144, I 2048, E 32, top-8, standard SwiGLU) and an MXFP8 shared expert.
+- [`moe/mxfp8_h6144_i2048_e32_top8`](moe/mxfp8_h6144_i2048_e32_top8/README.md): one EP8 rank's MoE block:
+  MXFP8 x MXFP8 routed experts (H 6144, I 2048, E 32, top-8, standard SwiGLU) and an MXFP8 shared expert.
 - [`moe/mxfp4_h6144_i1536_e128_top4`](moe/mxfp4_h6144_i1536_e128_top4/README.md): the TP2 MoE block (I 1536 per rank):
   routed MXFP4 experts (A4W4) with the MXFP8 shared expert (a TP shard, or the full copy: its shard read in place,
   the whole expert on a sequence-parallel rank's own rows).
+- [`moe/mxfp4_h6144_i3072_e128_top4`](moe/mxfp4_h6144_i3072_e128_top4/README.md): the TP1 MoE block (I 3072 per rank):
+  routed MXFP4 experts (A4W4) with the MXFP8 shared expert.
 - [`moe/mxfp4_h5120_i2304_e48_top6`](moe/mxfp4_h5120_i2304_e48_top6/README.md): routed MXFP8 x MXFP4 experts, 48 local
   experts, top 6, H 5120 I 2304.
 - [`moe/mxfp4_h5120_i2304_e16_top3`](moe/mxfp4_h5120_i2304_e16_top3/README.md): routed MXFP8 x MXFP4 experts, 16 local
@@ -162,6 +183,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   compressor pool + RMSNorm + RoPE and the latent / indexer key cache inserts.
 - [`attention/sparse_mla_decode_fp8kv_h64_d512_rot64`](attention/sparse_mla_decode_fp8kv_h64_d512_rot64/README.md):
   sparse decode attention, 64 heads x d512, e4m3 KV, inverse-RoPE MXFP8 output.
+- [`attention/sparse_mla_decode_fp8kv_h64_kv512_rot64`](attention/sparse_mla_decode_fp8kv_h64_kv512_rot64/README.md):
+  GLM-5.4 sparse MLA decode/prefill, 64 heads x (latent 512 + RoPE 64), e4m3 KV, bf16 latent output.
 - [`attention/norm_rope_insert_common`](attention/norm_rope_insert_common/README.md): RMS norm + RoPE + KV insert
   entries (`qkv_norm_rope_insert`, `kv_norm_rope_insert_multilayer`): the shape -> package routing and the reason a
   call has no kernel.
@@ -223,6 +246,16 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`indexer/mxfp4_indexer_topk_common`](indexer/mxfp4_indexer_topk_common/README.md): the MXFP4 top-512 indexer and
   query RoPE + MXFP4 entries (`prepare_mxfp4_indexer_topk`).
 - [`indexer/nvfp4_indexer_common`](indexer/nvfp4_indexer_common/README.md): the NVFP4 prefill top-16 indexer entry.
+- [`indexer/fp8_indexer_common`](indexer/fp8_indexer_common/README.md): GLM-5.4 FP8 DSA indexer entries (query RoPE +
+  e4m3 quant, key LayerNorm + RoPE + e4m3 insert, paged and prefill score + top-2048).
+- [`indexer/q_rope_fp8_quant_h32_d128_rot64`](indexer/q_rope_fp8_quant_h32_d128_rot64/README.md): indexer query
+  interleaved RoPE + e4m3 quant and scaled head weights, 32 heads of 128, rotary 64.
+- [`indexer/indexer_k_norm_rope_fp8_insert_d128_rot64_p64`](indexer/indexer_k_norm_rope_fp8_insert_d128_rot64_p64/README.md):
+  indexer key LayerNorm + RoPE + e4m3 insert into 64-token 16x16-shuffled pages (132 B a token).
+- [`indexer/fp8_paged_score_topk_d128_h32_top2048`](indexer/fp8_paged_score_topk_d128_h32_top2048/README.md):
+  GLM-5.4 decode indexer: FP8 paged MQA scores of 32 heads and each row's top-2048 keys in one launch.
+- [`indexer/fp8_prefill_score_d128_h32`](indexer/fp8_prefill_score_d128_h32/README.md): GLM-5.4 prefill indexer FP8
+  MQA logits of ragged rows (32 heads, 128 dims) over staged contiguous keys.
 
 ## Engram
 

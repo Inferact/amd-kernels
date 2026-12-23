@@ -4,7 +4,8 @@
 `y [M, N] = x [M, K] @ W^T`, bf16 operands, fp32 sums, one bf16 rounding, M = 1..192 rows (more rows: more M tiles), for
 the 15 dense weight shapes of a Kimi-K3.1 TP8 decode step (`SHAPES`: KDA in_proj 6288x7168, o_proj 7168x1536, DSA
 qkv_a / q_b / g_proj / wq_index / wk_index / wv_index, latent down_proj 3584x7168, shared gate_up / down, layer-0 MLP,
-lm_head shard 20480x7168, drafter context_proj 7168x35840 and context_kv 2880x7168). W is read from HBM in a load-time
+lm_head shard 20480x7168, drafter context_proj 7168x35840 and context_kv 2880x7168), plus the GLM-5.4
+wk_weights_proj 160x6144. W is read from HBM in a load-time
 packed layout (`pack_weight`, a permutation: every 16-byte lane load is one piece of a 1 KB run). Contract
 (`reference.py`): the fp64 product rounded once to bf16; every element within one bf16 ulp (plus fp32 noise of
 cancelling sums), per-row cosine >= 0.99999, deterministic bits (K split across workgroups is summed in split order by

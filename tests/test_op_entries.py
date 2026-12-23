@@ -87,6 +87,7 @@ def test_uncovered_keys_decline_with_a_reason():
         norm.mhc_post_collapse_rmsnorm_blocker(meta(4, 2, 5120)),
         norm.mhc_gate_finish_blocker(meta(4, 64, 32, dtype=torch.float32), meta(4, 7168)),
         activation.clamp_silu_mul_mxfp8_blocker(meta(4, 2 * 1536)),
+        activation.swiglu_mxfp8_blocker(meta(4, 2 * 3072)),
         sampling.markov_chain_blocker(meta(200064, 256), meta(4, 5, dtype=torch.int64)),
         sampling.rejection_sample_blocker(meta(4, 3, 129280), 4),
         engram.ngram_rows_blocker(4, 2, 24),
@@ -132,6 +133,7 @@ def test_entries_route_to_the_shape_package(stub):
     norm.mhc_post_collapse_rmsnorm(meta(16, 4, 5120), 1, 2, eps=1e-6)
     norm.mhc_gate_finish(meta(16, 64, 32, dtype=f32), meta(16, 5120), 1, 2, 3)
     activation.clamp_silu_mul_mxfp8(meta(16, 4608))
+    activation.swiglu_mxfp8(meta(16, 2 * 2048))
     sampling.markov_chain(1, meta(129280, 256), 2, 3, 4, meta(16, 5, dtype=i64), 5, 6, 7, 8, 9)
     sampling.rejection_sample(1, meta(16, 5, 129280), 2, 3, meta(16, dtype=torch.int32), 4, 5)
     engram.gated_post(meta(16, 4, 5120), meta(16, 5 * 5120), 1, 2)
@@ -145,12 +147,53 @@ def test_entries_route_to_the_shape_package(stub):
     assert called == [
         "sparse_mla_decode", "rope_fp8_kv_insert", "compressor_insert", "indexer_topk", "q_rope_mxfp4_quant",
         "router_topk", "router_topk", "rmsnorm_mxfp8", "rmsnorm_dual_mxfp8", "mhc_post_pre_rmsnorm",
-        "mhc_post_collapse_rmsnorm", "mhc_gate_finish", "clamp_silu_mul_mxfp8", "markov_chain", "rejection_sample",
-        "gated_post", "postmix_gemm", "postmix_gemm", "grouped_gemm_mxfp8", "bf16_gemm_n129280_k5120", "gemm",
+        "mhc_post_collapse_rmsnorm", "mhc_gate_finish", "clamp_silu_mul_mxfp8", "swiglu_mxfp8", "markov_chain",
+        "rejection_sample", "gated_post", "postmix_gemm", "postmix_gemm", "grouped_gemm_mxfp8",
+        "bf16_gemm_n129280_k5120", "gemm",
     ]  # fmt: skip
     # the routed add goes in the package's argument order (residual, routed, post_mix, comb_mix)
-    assert stub.calls[17][1][4:8] == (3, 6, 4, 5)
+    assert stub.calls[18][1][4:8] == (3, 6, 4, 5)
     assert stub.calls[6][2] == {"weight_shuffled": True}
+
+
+def test_fp8_indexer_entries_route_to_the_shape_package(stub):
+    f32, u8 = torch.float32, torch.uint8
+    q = meta(4, 32, 128)
+    indexer.q_rope_fp8_quant(q, meta(4, dtype=torch.int64), meta(16, 64, dtype=f32), meta(4, 32), 1.0)
+    k = meta(8, 128)
+    indexer.indexer_k_norm_rope_insert(
+        k, meta(8, dtype=torch.int64), meta(16, 64, dtype=f32), meta(128), meta(128), 1e-6,
+        meta(8, dtype=torch.int64), meta(8, 64, 132, dtype=u8),
+    )
+    qp = meta(4, 32, 128, dtype=torch.float8_e4m3fn)
+    indexer.fp8_paged_score_topk(
+        qp, meta(4, 32), meta(8, 64, 132, dtype=u8), meta(2, 8, dtype=torch.int32), meta(3, dtype=torch.int32),
+        meta(4, dtype=torch.int32), 2, meta(4, 2048, dtype=torch.int32), meta(4, 2048),
+    )
+    qc = meta(4, 32, 128, dtype=torch.float8_e4m3fn)
+    indexer.fp8_prefill_score(
+        qc, meta(4, 32), meta(16, 128, dtype=torch.float8_e4m3fn), meta(16), meta(4, dtype=torch.int32),
+        meta(16, dtype=torch.int32), meta(4, 16),
+    )
+    indexer.fp8_prefill_topk(meta(4, 16), meta(4, dtype=torch.int32), meta(16, dtype=torch.int32),
+                             meta(4, 2048, dtype=torch.int32))
+    called = [name for name, _, _ in stub.calls]
+    assert called == ["q_rope_fp8_quant", "indexer_k_norm_rope_insert", "fp8_paged_score_topk",
+                      "score_rows", "topk_rows"]
+
+
+def test_fp8_blockers_decline_uncovered_shapes():
+    assert indexer.q_rope_fp8_quant_blocker(
+        meta(4, 16, 128), meta(4, dtype=torch.int64), meta(16, 64), meta(4, 16), 1.0
+    ) is not None
+    assert indexer.indexer_k_norm_rope_insert_blocker(
+        meta(8, 64), meta(8, dtype=torch.int64), meta(16, 64), meta(64), meta(64), 1e-6,
+        meta(8, dtype=torch.int64), meta(8, 32, 132, dtype=torch.uint8),
+    ) is not None
+    assert indexer.fp8_prefill_score_blocker(
+        meta(4, 16, 128, dtype=torch.float8_e4m3fn), meta(4, 16), meta(16, 128, dtype=torch.float8_e4m3fn),
+        meta(16), meta(4, dtype=torch.int32), meta(16, dtype=torch.int32), meta(4, 16),
+    ) is not None
 
 
 def test_uncovered_call_raises_the_reason():

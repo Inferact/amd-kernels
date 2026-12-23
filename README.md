@@ -13,7 +13,7 @@ How callers use the op entries and how to add a kernel: [docs/op_entries.md](doc
 
 - MI355X or MI350X (gfx950).
 - The vLLM ROCm nightly image, `vllm/vllm-openai-rocm:nightly` (retagged every day): its ROCm, Python, PyTorch,
-  [AITER](https://github.com/ROCm/aiter) and [FlyDSL](https://github.com/ROCm/FlyDSL) (>= 0.5.0) are the ones the
+  [AITER](https://github.com/ROCm/aiter) and [FlyDSL](https://github.com/ROCm/FlyDSL) (>= 0.5.5) are the ones the
   tests and CI run with. `source env.sh` warns when the image is older than Docker Hub's nightly
   (`docker pull vllm/vllm-openai-rocm:nightly`); `tools/enroot_test.sh` imports the current one itself.
 

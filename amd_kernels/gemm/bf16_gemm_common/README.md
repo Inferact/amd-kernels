@@ -3,7 +3,7 @@
 ## What it does
 
 `x @ W^T` in bf16 (fp32 accumulate) for a wide weight (lm_head, a vocabulary shard), optionally in the package's load-
-time shuffled layout, keyed by the weight's (N, K): 50016 x 6144, 100032 x 6144, 129280 x 5120. And one GEMM that
+time shuffled layout, keyed by the weight's (N, K): 50016 x 6144, 100032 x 6144, 129280 x 5120, 154880 x 6144. And one GEMM that
 writes its first columns in fp32 and the rest in bf16, keyed by (K, bf16 columns): (5120, 32). `bf16_gemm_blocker`
 also declines the rows of 129280 x 5120 where vLLM's lm_head GEMM was faster (it wins at 113-128 and 496-512 rows).
 Numerics are the packages' `reference.py`.

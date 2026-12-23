@@ -95,7 +95,7 @@ def mfma_fp4(a4, b4, acc, scale_a, scale_b, opsel_b=0):
     row / column r, K elements 32 h .. 32 h + 31 of the 64 of the step; ``scale_a`` is that lane's e8m0 scale,
     ``scale_b`` a dword whose byte ``opsel_b`` is the column's. Lane (c, h) of the result holds rows
     8 (i // 4) + 4 h + i % 4, column c."""
-    fp4 = ir.Attribute.parse("#rocdl<matrix_format fp4_e2m1>")
+    fp4 = ir.Attribute.parse("#rocdl.matrix_format<fp4_e2m1>")
     i32 = ir.IntegerType.get_signless(32)
 
     def pad(v):

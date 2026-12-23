@@ -32,6 +32,7 @@ from amd_kernels.common import buffer_ops
 from amd_kernels.gemm.mxfp8_common.mxfp8_gemm_decode import (
     PRELOAD_HINTS,
     W_CACHE_MOD,
+    _SALU_CROSSES,
     _lookahead,
     _mfma,
     _pack8,
@@ -237,17 +238,14 @@ def compile_qkv_fused(RT: int, NI: int, KW: int, KS: int, LA: tuple | None = Non
                 return _pack8(buffer_ops.buffer_load(rsrc, dw, soffset_bytes=s * 2048, **kw),
                               buffer_ops.buffer_load(rsrc, dw, soffset_bytes=s * 2048 + 1024, **kw))
 
-            def load_scales(rsrc, dws, s, shift):
-                vals = [fx.Int32(buffer_ops.buffer_load(rsrc, dw, vec_width=1, dtype=fx.Int32,
+            def load_scales(rsrc, dws, s):
+                return [fx.Int32(buffer_ops.buffer_load(rsrc, dw, vec_width=1, dtype=fx.Int32,
                                                         soffset_bytes=(s // 2) * 256)) for dw in dws]
-                if const_expr(shift is None):
-                    return vals
-                return [v.shrui(sh) for v, sh in zip(vals, shift)]
 
             def load_w_step(s):
                 bb = [load_pair(w_rsrc, w_dw[ni], s, True) for ni in range_constexpr(NI)]
                 if const_expr(s % 2 == 0):
-                    return bb, (load_scales(ws_rsrc, ws_dw, s, w_shift), load_scales(as_rsrc, as_dw, s, None))
+                    return bb, (load_scales(ws_rsrc, ws_dw, s), load_scales(as_rsrc, as_dw, s))
                 return bb, None
 
             def load_a(t):
@@ -268,6 +266,8 @@ def compile_qkv_fused(RT: int, NI: int, KW: int, KS: int, LA: tuple | None = Non
                 bb, sc = w_q[s]
                 if const_expr(s % 2 == 0):
                     sw, sa = sc
+                    if const_expr(w_shift is not None):
+                        sw = [v.shrui(sh) for v, sh in zip(sw, w_shift)]
                 for rt in range_constexpr(RT):
                     t = s * RT + rt
                     if const_expr(t + LA_A < NA):
@@ -276,7 +276,7 @@ def compile_qkv_fused(RT: int, NI: int, KW: int, KS: int, LA: tuple | None = Non
                     a_q[t] = None
                     for ni in range_constexpr(NI):
                         acc[rt][ni] = _mfma(bb[ni], a_op, acc[rt][ni], sw[ni if NI % 2 else ni // 2], sa[rt // 2],
-                                            0 if NI % 2 else ni % 2, rt % 2, s % 2)
+                                            0 if NI % 2 else ni % 2, rt % 2, s % 2, fence=_SALU_CROSSES)
                 w_q[s] = None
             return _pin_accumulators([acc[rt][ni] for rt in range(RT) for ni in range(NI)])
 

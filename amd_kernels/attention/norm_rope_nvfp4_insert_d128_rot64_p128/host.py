@@ -28,7 +28,8 @@ def _run_compiled(exe, *args):
 ROT = 64
 TP4 = (16, 1, 1)  # (q heads, KV heads, index heads) per rank
 TP2 = (32, 2, 2)
-SERVED = (TP4, TP2)
+TP1 = (64, 4, 4)
+SERVED = (TP4, TP2, TP1)
 
 
 def insert_blocker(
@@ -44,12 +45,12 @@ def insert_blocker(
     cos_sin_cache: torch.Tensor | None = None,
 ) -> str | None:
     """Why a sparse attention layer (this rank's heads) does not fit the insert and its one-call QKV forms (None: it
-    fits): 16 query, 1 KV and 1 index head (TP4) or 32, 2 and 2 (TP2) of 128 dims, NeoX RoPE on dims 0-63, an e4m3
+    fits): 16 / 1 / 1 (TP4), 32 / 2 / 2 (TP2), or 64 / 4 / 4 (TP1) heads of 128 dims, NeoX RoPE on dims 0-63, an e4m3
     index-q, a contiguous bf16 cos / sin cache [rows, 64]. The entries assert the same."""
     if (num_heads, num_kv_heads, num_index_heads) not in SERVED:
         return (
             f"{num_heads} query / {num_kv_heads} KV / {num_index_heads} index heads per rank "
-            f"(q16 kv1 iq1 at TP4, q32 kv2 iq2 at TP2)"
+            f"(q16 kv1 iq1 at TP4, q32 kv2 iq2 at TP2, q64 kv4 iq4 at TP1)"
         )
     if (head_dim, index_head_dim) != (_kernel.D, _kernel.D):
         return f"head dim {head_dim}, index head dim {index_head_dim} ({_kernel.D})"
@@ -137,12 +138,22 @@ def _tp2_launcher(n: int, prefill: bool):
     return _get_prefill_kernel(*TP2, ROT, 4)
 
 
+def _tp1_launcher(n: int, prefill: bool):
+    if n < 8 and not prefill:
+        return _get_kernel(*TP1, ROT, 1)
+    return _get_prefill_kernel(*TP1, ROT, 4)
+
+
 def _launcher(n: int, heads: tuple, prefill: bool = False, split_k: int = 0):
     """The compiled launcher a call of ``n`` rows takes (``split_k``: the split-K form)."""
     if split_k:
         pairs = _reduce_token_pairs(n, split_k) if heads == TP4 else _tp2_reduce_token_pairs(n)
         return _get_reduce_kernel(*heads, ROT, pairs, split_k)
-    return _tp4_launcher(n, prefill) if heads == TP4 else _tp2_launcher(n, prefill)
+    if heads == TP4:
+        return _tp4_launcher(n, prefill)
+    if heads == TP2:
+        return _tp2_launcher(n, prefill)
+    return _tp1_launcher(n, prefill)
 
 
 def norm_rope_nvfp4_insert(

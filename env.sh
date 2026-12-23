@@ -17,12 +17,12 @@ fi
 export ROCM_PATH
 export PATH="$ROCM_PATH/bin:$PATH"
 export PYTHONPATH="$AMD_KERNELS_REPO${PYTHONPATH:+:$PYTHONPATH}"
-# FlyDSL 0.5.0 or newer (it keys a compiled launcher by its traced MLIR). An image with an older FlyDSL gets
-# flydsl==$AKR_FLYDSL from PyPI into <repo>/.cache/flydsl-<version>, ahead of the image's on PYTHONPATH.
-AKR_FLYDSL="${AKR_FLYDSL:-0.5.0}"
+# FlyDSL 0.5.5 or newer (updated ROCDL enum attribute syntax and MLIR-keyed launchers). An image with an older FlyDSL
+# gets flydsl==$AKR_FLYDSL from PyPI into <repo>/.cache/flydsl-<version>, ahead of the image's on PYTHONPATH.
+AKR_FLYDSL="${AKR_FLYDSL:-0.5.5}"
 if ! python3 -c 'import re, sys, flydsl
 v = tuple(int(x) for x in re.findall(r"\d+", flydsl.__version__.split("+")[0])[:3])
-sys.exit(v < (0, 5, 0))' 2>/dev/null; then
+sys.exit(v < (0, 5, 5))' 2>/dev/null; then
   _fly="$AMD_KERNELS_REPO/.cache/flydsl-$AKR_FLYDSL"
   if [[ ! -f "$_fly/.installed" ]]; then
     rm -rf "$_fly.tmp.$$"

@@ -44,16 +44,14 @@ from amd_kernels.common import buffer_ops
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr.rocdl.experimental import sched_agpr, sched_vgpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .mxfp8_gemm_4wave import _acc_read
-
 W_CACHE_MOD = 2  # non-temporal W loads: a decode GEMM reads every weight byte once
-# VGPRs the kernel may hold at once. An MFMA operand is 8 contiguous VGPRs, so the register
-# allocator runs out well before all 256 are live (measured: clean at 199 live, parking
-# operands in AGPRs at 202). A parked operand is copied back with v_accvgpr_read right
-# before its MFMA and races the AGPR write: wrong sums, some of them only now and then.
+# VGPRs the lookahead may fill with operands in flight. An MFMA operand is 8 contiguous VGPRs, so
+# the register allocator runs out well before all 256 are live (clean at 199 live, operands
+# parked in AGPRs at 202); the tuned rows were swept at this budget.
 VGPR_BUDGET = 192
 # kernel arguments preloaded into SGPRs instead of s_load'ed before the first loads
 PRELOAD_HINTS = {
@@ -82,9 +80,7 @@ _PARK_ALL_ROWS = frozenset(
 )
 
 
-# Read owned accumulators inside the owning K-wave's branch. Explicit reads avoid
-# LLVM copying them before both wave branches (144 -> 96 static reads, same LDS writes).
-# The public-entry A/B at M193-256 / 321-512 is 2.0-2.9% faster, bitwise equal.
+# Rows whose kernel name carries ``_ownread`` (``OWNER_READ``; callers and tests key on it).
 _OWNER_READ_ROWS = frozenset((6144, 2048, rt, 6, 2, 1) for rt in (4, 6, 7, 8))
 
 # (N, K, RT, NI, KW, KS) rows whose output stores are non-temporal (``OUT_CM``). The next launch
@@ -106,6 +102,19 @@ _NT_OUT_ROWS = frozenset([
 # M385-448 -4.2..-4.7%. Other rows keep the W-first burst.
 _INTERLEAVED_PRIME_ROWS = frozenset((
     (2560, 6144, 4, 4, 1, 3), (6144, 2048, 5, 6, 4, 1), (6144, 2048, 7, 6, 2, 1),
+))
+
+# (N, K, RT, NI, KW, KS) rows whose steps issue their first A block and their scales ahead of
+# the W tiles (``A_FIRST``), so a step's first MFMA waits for its own W tile only; the
+# fused-quant rows also prime A ahead of W. The rows where that measured faster (others lose
+# 1-3%).
+_A_FIRST_ROWS = frozenset((
+    (2560, 6144, 1, 1, 2, 1),
+    (2560, 6144, 1, 1, 3, 1),
+    (2560, 6144, 1, 1, 4, 1),
+    (6144, 2048, 1, 2, 2, 1),
+    (6144, 2048, 2, 3, 1, 1),
+    (6144, 2048, 8, 6, 2, 1),
 ))
 
 
@@ -147,28 +156,39 @@ def _pack8(h0, h1):
     )
 
 
-def _mfma(w_op, a_op, acc, sw, sa, jw, ia, k2):
-    """One scaled 16x16x128 fp8 MFMA, accumulator pinned in AGPR (``=a`` / tied ``0``).
-    Operand order (W, A): lane (q, r) accumulates out[row r, columns 4q .. 4q+3].
-    Scale byte of a dword = op_sel + 2 * op_sel_hi (16-row / 16-col half, 128-K half)."""
-    src2 = "$0" if acc is not None else "0"
-    asm = (
-        f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {src2}, $3, $4 "
-        f"op_sel:[{jw},{ia},0] op_sel_hi:[{k2},{k2},0] cbsz:0 blgp:0"
+# sched_barrier masks: what may cross an MFMA's fences (MFMAs, VMEM and LDS ops never do)
+_ALU_CROSSES = 0x406  # VALU, SALU, transcendental
+_SALU_CROSSES = 0x404  # SALU, transcendental
+
+
+def _mfma(w_op, a_op, acc, sw, sa, jw, ia, k2, k2a=None, fence=_ALU_CROSSES, agpr_reg=None, vgpr_reg=None):
+    """One scaled 16x16x128 fp8 MFMA. Operand order (W, A): lane (q, r) accumulates
+    out[row r, columns 4q .. 4q+3]. Scale byte of a dword = 16-row / 16-col half
+    (``jw`` / ``ia``) + 2 * 128-K half (``k2``); ``k2a``: the A scale's K half when it
+    differs from W's. Loads, LDS ops and MFMAs keep their source order around it
+    (the lookahead issues the loads ahead of their MFMAs); ``fence``: the
+    sched_barrier mask of what else may cross (``None`` omits the inner fences);
+    ``agpr_reg`` / ``vgpr_reg``: when set, pins the accumulator quad in place to
+    ``a[r:r+4]`` or ``v[r:r+4]``."""
+    k2a = k2 if k2a is None else k2a
+    pin = (lambda x: sched_agpr(x, regnum=agpr_reg)) if agpr_reg is not None else (
+        (lambda x: sched_vgpr(x, regnum=vgpr_reg)) if vgpr_reg is not None else None
     )
-    ops = [
-        fx.as_ir_value(w_op),
-        fx.as_ir_value(a_op),
-        fx.as_ir_value(sw),
-        fx.as_ir_value(sa),
-    ]
-    cons = "=a,v,v,v,v"
-    if acc is not None:
-        ops.append(fx.as_ir_value(acc))
-        cons += ",0"
-    return llvm.inline_asm(
-        Vec.make_type(4, fx.Float32), ops, asm, cons, has_side_effects=True
+    c = Vec.filled(4, 0.0, fx.Float32) if acc is None else (pin(acc) if pin is not None else acc)
+    if fence is not None:
+        fx.rocdl.sched_barrier(fence)
+    r = fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+        T.vec(4, T.f32),
+        [
+            fx.as_ir_value(w_op), fx.as_ir_value(a_op), fx.as_ir_value(c), 0, 0,
+            jw + 2 * k2, fx.as_ir_value(sw), ia + 2 * k2a, fx.as_ir_value(sa),
+        ],
     )
+    if pin is not None:
+        r = pin(r)
+    if fence is not None:
+        fx.rocdl.sched_barrier(fence)
+    return r
 
 
 def _pk_max_u16(a, b):
@@ -272,28 +292,10 @@ def _quant_bf16(dwords, scale):
 
 
 def _pin_accumulators(values):
-    """Route the accumulators through an inline asm that outputs them again (tied
-    ``=a`` / ``0``) with the XDL wait states inside: the reads that follow depend on
-    this fence and cannot be hoisted right behind the last inline-asm MFMA (the
-    compiler sees no hazard through the asm; without it the last MFMA of a wave is
-    missing from half of each accumulator)."""
-    one = len(values) == 1  # an inline asm with one output returns it bare
-    ty = ir.Type.parse(
-        "vector<4xf32>"
-        if one
-        else "!llvm.struct<(" + ", ".join(["vector<4xf32>"] * len(values)) + ")>"
-    )
-    constraints = ",".join(["=a"] * len(values) + [str(i) for i in range(len(values))])
-    r = llvm.inline_asm(
-        ty,
-        [_raw(v) for v in values],
-        "s_nop 15\ns_nop 15",
-        constraints,
-        has_side_effects=True,
-    )
-    if one:
-        return [r]
-    return [llvm.extractvalue(T.vec(4, T.f32), r, [i]) for i in range(len(values))]
+    """The accumulators behind a scheduling fence: the epilogue that reads them starts after
+    the last MFMA."""
+    fx.rocdl.sched_barrier(0)
+    return list(values)
 
 
 def compile_mxfp8_gemm_decode(
@@ -339,9 +341,10 @@ def compile_mxfp8_gemm_decode(
     compute junk that the store masks.
 
     ``LA`` = (W steps, A blocks) in flight ahead of the MFMAs, by default the deepest
-    pair that fits ``vgpr_budget`` VGPRs; ``sched_barriers`` keeps the loads where the
-    source issues them (off, the scheduler hoists them: a little faster while the
-    registers last). The tuned rows carry the values the sweep found clean and fastest.
+    pair that fits ``vgpr_budget`` VGPRs; loads keep their place relative to the MFMAs;
+    ``sched_barriers`` also fences each row tile's MFMAs (off, VALU work stays between
+    the MFMAs and the scale bytes are moved down at the step that reads them). The tuned
+    rows carry the values the sweep found clean and fastest.
 
     ``GROUPED`` forces the grouped XCD order of the m-blocks on or off (a shape folder's rows,
     sweeps); None: the built-in rows below.
@@ -349,19 +352,20 @@ def compile_mxfp8_gemm_decode(
     ``INTERLEAVE_PRIME=False`` runs the preceding W-first burst prologue for A/B tests.
     Measured rows otherwise alternate one W step and its A fragments (A first for o_proj).
 
-    ``OWNER_READ=False`` runs the preceding owner-copy epilogue for A/B tests.
+    ``OWNER_READ`` only names the kernel (``_ownread`` / ``_ownread0``): the accumulators are
+    the MFMAs' own registers, so the owner adds its partial without a copy in either form.
 
     ``OUT_CM`` is the output stores' cache modifier (default: non-temporal, 2, on the rows of
     ``_NT_OUT_ROWS``, else 0 = the default policy); it changes no byte of the output.
 
     ``PARK_ALL`` (default: the measured rows of ``_PARK_ALL_ROWS``) is the K-reduce form
-    with ``KW`` > 1: every K-wave parks every tile in LDS straight from its AGPRs, those of a
+    with ``KW`` > 1: every K-wave parks every tile in LDS, those of a
     row tile right after the next row tile's MFMAs of the last step, and wave w then sums
     tiles w, w + KW, ... from LDS in wave order (all LDS reads of a group of tiles before
     its first store; the tile's part of the store offset in the scalar offset) -- the sums
-    of the owner form below, bit for bit, without its per-wave code copies and the
-    AGPR-to-VGPR copies of the owned tiles. ``False``: the owner form (the owner of tile
-    i = K-wave i % KW keeps its own partial in registers and adds the others' from LDS)."""
+    of the owner form below, bit for bit, without its per-wave code copies. ``False``: the
+    owner form (the owner of tile i = K-wave i % KW keeps its own partial in registers and
+    adds the others' from LDS)."""
     interleave_auto = ((N, K, RT, NI, KW, KS) in _INTERLEAVED_PRIME_ROWS
                        and not A_BF16 and LA is None)
     a_first_prime = (N, K) == (6144, 2048)
@@ -395,6 +399,7 @@ def compile_mxfp8_gemm_decode(
     ), (FOLD, RT, SW)
     RPT = 16 // FOLD  # rows per 16-row tile
     NA = SW * RT // FOLD  # A blocks per K-wave
+    A_FIRST = (N, K, RT, NI, KW, KS) in _A_FIRST_ROWS
     assert 1 <= LA_W <= SW and 1 <= LA_A <= NA, (LA_W, LA_A, SW, RT, FOLD)
     RED_SLOT = RT * NI * 64 * 16  # bytes parked per K-wave
     # the measured rows (the module's _PARK_ALL_ROWS)
@@ -573,6 +578,12 @@ def compile_mxfp8_gemm_decode(
                 )
                 for dw in dws
             ]
+            return vals, shift
+
+        def scale_dwords(loaded):
+            """A step pair's scale dwords with their byte moved down (``load_scales`` returns
+            them unshifted)."""
+            vals, shift = loaded
             if const_expr(shift is None):
                 return vals
             if const_expr(isinstance(shift, list)):
@@ -594,13 +605,24 @@ def compile_mxfp8_gemm_decode(
             )
 
         def load_w_step(s):
-            bb = [load_pair(w_rsrc, w_dw[ni], s, True) for ni in range_constexpr(NI)]
+            def tiles():
+                return [load_pair(w_rsrc, w_dw[ni], s, True) for ni in range_constexpr(NI)]
+
+            bb = None if A_FIRST else tiles()
+            sc = None
             if const_expr(s % 2 == 0):
-                return bb, (
-                    load_scales(ws_rsrc, ws_dw, s, w_shift),
-                    None if A_BF16 else load_scales(as_rsrc, as_dw, s, a_shift),
-                )
-            return bb, None
+                sa_l = None if A_BF16 else load_scales(as_rsrc, as_dw, s, a_shift)
+                if const_expr(sched_barriers):
+                    sc = (
+                        scale_dwords(load_scales(ws_rsrc, ws_dw, s, w_shift)),
+                        None if A_BF16 else scale_dwords(sa_l),
+                    )
+                else:
+                    # without the row-tile fences the shifts move to the step that reads them (below)
+                    sc = (load_scales(ws_rsrc, ws_dw, s, w_shift), sa_l)
+                if const_expr(A_FIRST):
+                    fx.rocdl.sched_barrier(_ALU_CROSSES)
+            return (tiles() if A_FIRST else bb), sc
 
         def load_a(t):
             rt, s = t % RT, (t // RT) * FOLD  # block t: row tile, first step
@@ -675,6 +697,18 @@ def compile_mxfp8_gemm_decode(
                 if const_expr(a_first_prime and p < LA_W):
                     w_q[p] = load_w_step(p)
                     fx.rocdl.sched_barrier(0)
+        elif const_expr(A_BF16 and A_FIRST):
+            # each step's A blocks ahead of its W step
+            for p in range_constexpr(max(LA_W, (LA_A + RT - 1) // RT if FOLD == 1 else LA_A * FOLD)):
+                if const_expr(FOLD == 1):
+                    for rt in range_constexpr(RT):
+                        if const_expr(p * RT + rt < LA_A):
+                            a_q[p * RT + rt] = load_a(p * RT + rt)
+                elif const_expr(p % FOLD == 0 and p // FOLD < LA_A):
+                    a_q[p // FOLD] = load_a(p // FOLD)
+                if const_expr(p < LA_W):
+                    w_q[p] = load_w_step(p)
+                fx.rocdl.sched_barrier(0)
         else:
             for s in range_constexpr(LA_W):
                 w_q[s] = load_w_step(s)
@@ -685,17 +719,26 @@ def compile_mxfp8_gemm_decode(
         sw = sa = None
         held = None  # folded mode: the block's quantized operand and scale dword
         for s in range_constexpr(SW):
+            # A_FIRST: the step's first A block goes out ahead of its W step
+            if const_expr(A_FIRST and FOLD == 1 and s * RT + LA_A < NA):
+                a_q[s * RT + LA_A] = load_a(s * RT + LA_A)
+            if const_expr(A_FIRST and FOLD > 1 and s % FOLD == 0 and s // FOLD + LA_A < NA):
+                a_q[s // FOLD + LA_A] = load_a(s // FOLD + LA_A)
             if const_expr(s + LA_W < SW):
                 w_q[s + LA_W] = load_w_step(s + LA_W)
             bb, sc = w_q[s]
             if const_expr(s % 2 == 0):
                 sw, sa = sc
+                if const_expr(not sched_barriers):
+                    sw = scale_dwords(sw)
+                    if const_expr(not A_BF16):
+                        sa = scale_dwords(sa)
                 if const_expr(RT > 1 and RT % 2 == 1):
                     sa_raw, sa = sa, [None] * RP  # repaired at first use (both steps)
             for rt in range_constexpr(RT):
                 if const_expr(FOLD == 1):
                     t = s * RT + rt
-                    if const_expr(t + LA_A < NA):
+                    if const_expr((rt > 0 or not A_FIRST) and t + LA_A < NA):
                         a_q[t + LA_A] = load_a(t + LA_A)
                     if const_expr(A_BF16):
                         a_op, sa_v = quantize(a_q[t], rt, s)
@@ -707,7 +750,7 @@ def compile_mxfp8_gemm_decode(
                 else:
                     b, j = s // FOLD, s % FOLD
                     if const_expr(j == 0):
-                        if const_expr(b + LA_A < NA):
+                        if const_expr(not A_FIRST and b + LA_A < NA):
                             a_q[b + LA_A] = load_a(b + LA_A)
                         held = quantize(a_q[b], rt, s)
                         a_q[b] = None
@@ -718,6 +761,7 @@ def compile_mxfp8_gemm_decode(
                             [Vec(held[0])[i] for i in range(8)] + [held[1]], RPT * j
                         )
                         a_op, sa_v = Vec.from_elements(moved[:8], fx.Int32), moved[8]
+                pin_agpr = KW <= 4 and RT * NI * 4 > 128
                 for ni in range_constexpr(NI):
                     acc[rt][ni] = _mfma(
                         bb[ni],
@@ -728,15 +772,17 @@ def compile_mxfp8_gemm_decode(
                         0 if NI % 2 else ni % 2,
                         rt % 2,
                         s % 2,
+                        # without the row-tile fences LLVM hoists later steps' scale shifts above
+                        # earlier MFMAs, and their vmcnt waits drain the lookahead: VALU stays put
+                        fence=_ALU_CROSSES if sched_barriers else _SALU_CROSSES,
+                        agpr_reg=(rt * NI + ni) * 4 if pin_agpr else None,
                     )
-                # the loads depend on nothing, so the scheduler would pull later steps'
-                # loads up to here: more operands alive than _lookahead budgeted
+                # ALU work stays with its row tile
                 if const_expr(sched_barriers):
                     fx.rocdl.sched_barrier(0)
                 if const_expr(park_all and s == SW - 1 and rt >= 1):
-                    # row tile rt - 1 is final: park it behind row tile rt's NI MFMAs (the
-                    # >= 2 * 32 cycles they issue in cover the XDL-write -> LDS-read wait
-                    # states, which the compiler cannot see through the asm); the fences
+                    # row tile rt - 1 is final: park it behind row tile rt's NI MFMAs (their
+                    # issue cycles cover the XDL-write -> LDS-read wait states); the fences
                     # keep the writes there
                     if const_expr(not sched_barriers):
                         fx.rocdl.sched_barrier(0)
@@ -868,10 +914,6 @@ def compile_mxfp8_gemm_decode(
                             )
 
                 def owned_value(v):
-                    if const_expr(owner_read):
-                        # Side-effecting AGPR reads stay after the ownership branch.
-                        # Other rows retain their compiler-selected copies and ISA.
-                        return Vec.from_elements([_acc_read(v, z) for z in range(4)], fx.Float32)
                     return Vec(v)
 
                 def reduce_store(o):

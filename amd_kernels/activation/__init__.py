@@ -7,5 +7,7 @@ from amd_kernels.routes import available
 
 from . import clamp_silu_mul_mxfp8_common  # noqa: F401
 from .clamp_silu_mul_mxfp8_common import *  # noqa: F403
+from . import swiglu_mxfp8_common  # noqa: F401
+from .swiglu_mxfp8_common import *  # noqa: F403
 
-__all__ = sorted({"available", *clamp_silu_mul_mxfp8_common.__all__})
+__all__ = sorted({"available", *clamp_silu_mul_mxfp8_common.__all__, *swiglu_mxfp8_common.__all__})

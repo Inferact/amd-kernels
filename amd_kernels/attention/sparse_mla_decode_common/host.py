@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Sparse MLA decode with the inverse-RoPE MXFP8 epilogue: routes a call by (query heads, head dim) of ``q`` to the
-shape package (``_ROUTES``)."""
+"""Sparse MLA decode: routes a call by (query heads, head dim) of ``q`` to the shape package (``_ROUTES``).
+(64, 512) serves the inverse-RoPE MXFP8 epilogue (or bf16) over 512-byte rows; (64, 576) serves the GLM-5.4
+latent-512 + RoPE-64 layout over 576-byte rows with a bf16 latent output."""
 
 from amd_kernels.routes import Routes, Rows, check, first, previous_form
 
-_ROUTES = Routes("sparse_mla_decode", {(64, 512): "amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64"},
-                 ("heads", "dim"))
-# decode rows at which the kernel beat AITER's sparse MLA + MXFP8 quant on MI355X (vLLM DeepSeek-V4.1 DEP8 routes)
-_ROWS = Rows((1, 768))
+_ROUTES = Routes("sparse_mla_decode", {
+    (64, 512): "amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64",
+    (64, 576): "amd_kernels.attention.sparse_mla_decode_fp8kv_h64_kv512_rot64",
+}, ("heads", "dim"))
+# Row ranges at which each shape package beat the served path on MI355X.
+# (64, 512): vLLM DeepSeek-V4.1 DEP8 routes; the kernel + MXFP8 quant gains up to 768 rows.
+# (64, 576): GLM-5.4 TP1/DP8, measured 1.01-1.50x from 1..8192 rows (host README).
+_ROWS = {
+    (64, 512): Rows((1, 768)),
+    (64, 576): Rows((1, 8192)),
+}
 
 
 def sparse_mla_decode_shapes() -> frozenset:
@@ -42,7 +50,11 @@ def sparse_mla_decode_blocker(q, main_cache, main_indptr=None, main_indices=None
                               **kwargs) -> str | None:  # fmt: skip
     """None when a package serves this call and beats the served path at its row count. ``keys_per_row``: the most
     keys a row has (window plus top-k), which the tensors do not show."""
-    return first(_unsupported(q, main_cache, None, keys_per_row), _ROWS.blocker("sparse_mla_decode", q.shape[0]))
+    def rows_blocker() -> str | None:
+        spans = _ROWS.get(tuple(q.shape[1:])) if q.dim() == 3 else None
+        return None if spans is None else spans.blocker("sparse_mla_decode", q.shape[0])
+
+    return first(_unsupported(q, main_cache, None, keys_per_row), rows_blocker())
 
 
 def sparse_mla_decode(q, main_cache, main_indptr, main_indices, extra_cache, extra_indptr, extra_indices, attn_sink,

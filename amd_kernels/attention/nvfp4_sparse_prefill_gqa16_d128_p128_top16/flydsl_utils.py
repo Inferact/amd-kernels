@@ -217,7 +217,7 @@ def _mfma_fp8(a, b, acc):
 def _mfma128(a, b, acc):
     """v_mfma_scale_f32_16x16x128_f8f6f4 with e4m3 operands (8 dwords each) and unit scales."""
     zero = fx.as_ir_value(fx.Int32(0))
-    e4m3 = _ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
+    e4m3 = _ir.Attribute.parse("#rocdl.matrix_format<fp8_e4m3>")
     sel = _ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0)
     return Vec(
         _rocdl_ops.mfma_scale_f32_16x16x128_f8f6f4(
