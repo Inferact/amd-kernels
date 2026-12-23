@@ -99,6 +99,7 @@ NPART = H // 128  # square-sum partials per inbox row: one per GEMM2 column tile
 MCOPY_WAVE = 128
 MCOPY_BLOCK = 8 * MCOPY_WAVE
 
+SENDERS = 32  # workgroups that send a rank's rows from ``send_from`` tokens on (``compile_fused``)
 # 8-wave tier with bf16 rows, a call whose rank receives at least PS_ROWS rows: the GEMM2 tiles store their remote rows
 # into a staging region of this rank's pool, and the workgroups that pop the first PS_MOVERS GEMM2 items of each XCD
 # leave the item loop after them and copy the staged rows to the owners' inboxes (the movers, ``_mover_for``)
@@ -1741,7 +1742,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, sq_from=0):
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, fp8_ret=False,
-                  w2r=0, sq_from, push=True):
+                  w2r=0, sq_from, push=True, send_from=0):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine.
     ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``). On the 8-wave tier every work item comes from its XCD's
     queue (item ``8 k + xcd``), and expert e's GEMM2 tiles are rotated by e: each (expert, column tile) of the
@@ -1752,7 +1753,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     8-wave tier with bf16 rows on 8 ranks whose pools hold the staging rows (``push``; ``psk``): a rank that receives at
     least ``PS_ROWS`` rows (call-uniform, from the plan)
     stages its GEMM2 rows and pushes them from movers (``_mover_for``): the workgroups that pop XCD-local GEMM2 items 0
-    .. ``PS_MOVERS`` - 1 (with 4 movers, the tiles of walk position 0) leave the item loop after them."""
+    .. ``PS_MOVERS`` - 1 (with 4 movers, the tiles of walk position 0) leave the item loop after them.
+    8-wave tier with ``send_from`` > 0: on a rank with ``m >= send_from`` the first ``SENDERS`` workgroups run the
+    dispatch's ``nd`` parts, ``nd // SENDERS`` each in turn. On long calls few senders deliver a rank's rows sooner than
+    ``nd`` do, and the launch's other memory accesses are faster meanwhile.
+    """
     nt = 64 * nwv
     xcdq = nwv == 8
     sq = xcdq and sq_from > 0
@@ -1764,6 +1769,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                            fp8_ret=fp8_ret, w2r=w2r, sq=sq, ps=psk)
     mover = _mover_for(world=world, epr=epr) if psk else None
     c2 = H // tn2
+    few = xcdq and send_from > 0
+    assert nd % SENDERS == 0 and SENDERS % XCDS == 0
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, sq_from=sq_from if sq else 0)
     red = _reduce_tile(world=world, epr=epr, tn2=tn2, nt=nt, fp8_ret=fp8_ret)
     red_sq = _reduce_sq_tile(world=world, epr=epr, nt=nt, fp8_ret=fp8_ret) if sq else None
@@ -1780,7 +1787,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     name = (f"moe_fused_ep{world}x{epr}_a8w4_relu2_norm_h8192_i4096_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in") + ("_fp8ret" if fp8_ret else "")
-            + ("_w2r" if w2r else "") + (f"_sq{sq_from}" if sq else ""))
+            + ("_w2r" if w2r else "") + (f"_sq{sq_from}" if sq else "") + (f"_ns{SENDERS}from{send_from}" if few else ""))
 
     @fx.struct
     class Shared:
@@ -1811,8 +1818,17 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         ep = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(LOC[LOC_EP]))))
         par = ep & 1
         _trace(loc, bid, 0)
-        if bid < nd:
-            dispatch(plan, bid, me, m, ep, par, X, XS, TID, TW, pools, ctls, loc)
+        if const_expr(not few):
+            if bid < nd:
+                dispatch(plan, bid, me, m, ep, par, X, XS, TID, TW, pools, ctls, loc)
+        else:
+            senders = (m >= send_from).select(fx.Int32(SENDERS), fx.Int32(nd))
+            parts = (m >= send_from).select(fx.Int32(nd // SENDERS), fx.Int32(1))
+            if bid < senders:
+                part = fx.Int32(0)
+                while part < parts:
+                    dispatch(plan, bid + part * senders, me, m, ep, par, X, XS, TID, TW, pools, ctls, loc)
+                    part = part + 1
         _trace(loc, bid, 1)
         def pop():
             """Thread 0: the next work item. Items [0, nw) come from the queue of this XCD (``8 k + xcd``), so the first

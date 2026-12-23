@@ -184,6 +184,7 @@ def test_ranks8_experts32(w2_rows):
         ("uniform", [1024] * WORLD, True, False),
         ("uniform", [64] * WORLD, True, False),
         ("uniform", [1024] * WORLD, False, False),
+        ("skew", [384, 383, 500, 1000, 1, 769, 0, 448], True, True),  # both sender counts, parts of 0 to 8 rows
         ("hot", [1024] * WORLD, True, False),  # one rank receives every route: staged and direct row blocks in one call
     ]
     graphs = [[64] * WORLD, [768] * WORLD, [768, 1, 0, 33, 200, 64, 5, 3]]

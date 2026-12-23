@@ -46,7 +46,7 @@ def _launchers():
         assert nwv == 8
         out.append(compile_fused(world=8, epr=epr, nd=host.ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1, tn2=tn2,
                                  pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=True, fp8_ret=fp8, w2r=int(w2r),
-                                 sq_from=host.SQ_FROM))
+                                 sq_from=host.SQ_FROM, send_from=host.SEND_FROM))
     return out
 
 
