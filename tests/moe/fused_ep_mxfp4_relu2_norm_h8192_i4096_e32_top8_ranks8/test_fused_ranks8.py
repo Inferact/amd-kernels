@@ -12,6 +12,7 @@ import dataclasses
 import pytest
 import torch
 import torch.distributed as dist
+from amd_kernels.moe import prepare_relu2_norm_expert_parallel
 from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import ExpertParallel, ExpertWeights
 from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import reference as ref
 from tests.multi_gpu import run_on_gpus
@@ -28,7 +29,7 @@ def _cos(a, b):
             torch.nn.functional.cosine_similarity(a.double(), b.double(), dim=1).min().item())
 
 
-def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
+def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False, max_tokens=1024):
     from flydsl.compiler.jit_function import MlirCompiler
 
     world = dist.get_world_size()
@@ -46,7 +47,10 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
     if w2_rows and torch.equal(w.w2, shuffled.w2):
         errors.append(f"rank {rank}: the row layout left w2's bytes unchanged")
     ns = wl.make_norm_scale(epr * world, dev)
-    ep = ExpertParallel(rank, world, dist.group.WORLD, dev, epr=epr)
+    ep = prepare_relu2_norm_expert_parallel(rank, world, dist.group.WORLD, dev, hidden=8192, inter=4096, top_k=8,
+                                            experts_per_rank=epr, max_tokens=max_tokens)
+    assert isinstance(ep, ExpertParallel)
+    assert ep.max_tokens == (2048 if max_tokens > 1024 else 1024)
     ep.warm_up(w, fp8_return=fp8)
     if w2_rows:
         ep.warm_up(shuffled, fp8_return=fp8)
@@ -99,10 +103,10 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
             torch.cuda.synchronize()
             if not torch.equal(out, third):
                 errors.append(f"{tag}: the run after other tokens on the same routes differs")
-            k = min(m, CHECKED)
-            if k:
-                q, s = ref.quantize_mxfp8(x[:k]) if bf16 else (codes[:k], scales[:k])
-                check(tag, out, q, s, tw[:k], ids[:k])
+            for start in range(0, m, 1024):
+                rows = slice(start, min(m, start + CHECKED))
+                q, s = ref.quantize_mxfp8(x[rows]) if bf16 else (codes[rows], scales[rows])
+                check(tag, out[rows], q, s, tw[rows], ids[rows])
         # CUDA graph: replay with new inputs equals the eager run on them, bit for bit
         for graph_counts in graph_cases:
             m = graph_counts[rank]
@@ -157,6 +161,17 @@ def test_ranks8_experts32(w2_rows):
     ]
     graphs = [[64] * WORLD, [768] * WORLD, [768, 1, 0, 33, 200, 64, 5, 3]]
     run_on_8_gpus(worker, 32, cases, graphs, False, w2_rows, timeout=2400)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_ranks8_prefill(fp8):
+    cases = [
+        ("uniform", [1025] * WORLD, True, True),
+        ("hot", [2048] * WORLD, True, False),
+        ("skew", [2048, 0, 16, 192, 1024, 1025, 1536, 2047], False, True),
+    ]
+    graphs = [[2048] * WORLD, [0, 1, 1024, 1025, 1536, 2047, 2048, 33]]
+    run_on_8_gpus(worker, 32, cases, graphs, fp8, True, 1025 if fp8 else 2048, timeout=2400)
 
 
 def test_ranks8_experts33():
