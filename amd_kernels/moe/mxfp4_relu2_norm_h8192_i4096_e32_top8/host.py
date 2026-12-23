@@ -26,6 +26,9 @@ PREFILL_CONFIG = (64, 3, 4, 3, 512, 3, 3, 8, True, 1)
 # the same fields for the decode-size sorted launches (``_use_sorted_decode``; column tiles rotated by expert id);
 # with the decode combine tree outputs do not depend on its GEMM2 tile width; swept at 288-448: sweep_sorted_decode.py
 SORTED_DECODE_CONFIG = (32, 4, 4, 4, 256, 4, 4, 4, True, 1)
+# w2 in the row layout: GEMM2's ring also holds the weights, and two tiles must fit a CU's 160 KB of LDS (3 stages:
+# 64 KB a tile, 4: 84 KB)
+SORTED_DECODE_CONFIG_W2R = (32, 4, 4, 4, 256, 4, 3, 4, True, 1)
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weight loads for experts with several blocks (1 GEMM2,
 # 2 GEMM1, 3 both), waves per workgroup, tokens per combine workgroup);
@@ -318,9 +321,9 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
         decode = n <= PREFILL_ABOVE
-        return _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset,
-                                      SORTED_DECODE_CONFIG if decode else PREFILL_CONFIG, rotate=decode,
-                                      qs=decode)
+        cfg = (SORTED_DECODE_CONFIG_W2R if w.w2_rows else SORTED_DECODE_CONFIG) if decode else PREFILL_CONFIG
+        return _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset, cfg,
+                                      rotate=decode, qs=decode)
     cfg = config_for(n, w.w2_rows)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)

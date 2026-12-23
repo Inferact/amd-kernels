@@ -210,6 +210,7 @@ def compile_gemms_sorted(*, bm=64, pf1=3, ni=4, nb1=3, tn2=512, pf2=3, nb2=3, nw
     g2, lds2 = _gemm2_tile(tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=I // tn1, combine=False, hot=True, nwv=nwv, ne=ne,
                            sorted_out=True, w2r=w2r, rotate=rotate, qskip=qs)
     lds = max(lds1, lds2)
+    assert not rotate or lds <= 81920, f"{lds} B of LDS: one decode tile a CU"
     c1, c2 = I // tn1, H // tn2
     name = (f"moe_gemms_a8w4_relu2_sorted_ssq_h8192_i4096_bm{bm}_g1_tn{tn1}_pf{pf1}_r{nb1}"
             + (f"_ks{ks}" if ks != 1 else "") + ("_afull" if afull else "") + f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
