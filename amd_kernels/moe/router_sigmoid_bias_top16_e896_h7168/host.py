@@ -6,6 +6,7 @@ import struct
 
 import torch
 
+from amd_kernels.routes import compute_units
 from amd_kernels.warm_up import entry
 
 from .aux import WORKSPACE_WORDS, aux_capacity
@@ -19,6 +20,12 @@ MOE_BUF_COLS = 3584  # the latent width of the MoE output the aux launch zeroes
 # measured (benchmark_router.py, graph, min of 15): up to 48 rows more K splits to use every CU; above, two row splits of
 # half the K splits (half the slab bytes; the pair of workgroups sharing the weights sits on one XCD)
 CONFIG_BY_MT = {mt: (16, 4, 1) if mt <= 3 else (8, 4, 1, 2) for mt in range(1, MT_MAX + 1)}
+
+
+def max_rows() -> int:
+    """The most rows of one launch: workgroups 0..M-1 wait for the whole grid, so some CUs must be left to run the rest."""
+    cus = compute_units()
+    return MAX_M if cus is None or cus > MAX_M else (cus - 1) // 16 * 16
 
 
 def supports(w: torch.Tensor, bias: torch.Tensor | None = None) -> bool:
@@ -202,17 +209,18 @@ def _router(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, routed_scaling
             out: tuple | None = None, *, shuffled: bool = False, aux: dict | None = None):
     """(topk_weights fp32 [M, 16], topk_ids int32 [M, 16]) of the router: x [M, 7168] @ W^T, then AITER's biased top-16
     (sigmoid, + bias, renormalised, times ``routed_scaling_factor``; slots in descending score order). W = w (row-major
-    [896, 7168]) or shuffle_weight's layout. Any M (above 192 rows: launches of 192 rows). One launch, deterministic, no
+    [896, 7168]) or shuffle_weight's layout. Any M (above ``max_rows()``: several launches). One launch, deterministic, no
     atomics into outputs, CUDA-graph safe. One call at a time per stream (the workspace)."""
     m = x.shape[0]
     assert bias.dtype == torch.float32 and bias.shape == (E,) and bias.is_contiguous()
     if out is None:
         out = (torch.empty(m, TOPK, dtype=torch.float32, device=x.device),
                torch.empty(m, TOPK, dtype=torch.int32, device=x.device))
-    if m > MAX_M:
-        assert aux is None, "the sort covers one launch of at most 192 rows"
-        for i in range(0, m, MAX_M):
-            _router(x[i:i + MAX_M], w, bias, routed_scaling_factor, (out[0][i:i + MAX_M], out[1][i:i + MAX_M]),
+    step = max_rows()
+    if m > step:
+        assert aux is None, f"the sort covers one launch of at most {step} rows"
+        for i in range(0, m, step):
+            _router(x[i:i + step], w, bias, routed_scaling_factor, (out[0][i:i + step], out[1][i:i + step]),
                     shuffled=shuffled)
         return out
     if m:
@@ -233,5 +241,5 @@ def _inputs(mode, n, x, w, bias, routed_scaling_factor=1.0, out=None, *, shuffle
 
 
 router_sigmoid_bias_top16_e896_h7168 = entry(
-    "moe/router_sigmoid_bias_top16_e896_h7168", mode=_mode, sizes=lambda mode: [16 * mt for mt in range(1, MT_MAX + 1)],
+    "moe/router_sigmoid_bias_top16_e896_h7168", mode=_mode, sizes=lambda mode: range(16, max_rows() + 1, 16),
     inputs=_inputs)(_router)

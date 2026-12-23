@@ -61,8 +61,8 @@ def router_sigmoid_bias_topk_blocker(x, w, bias, routed_scaling_factor=1.0, out=
     if x.ndim != 2 or x.shape[1] != h or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.device != w.device:
         return f"{_OP}: x must be contiguous bf16 [M, {h}] on the weight's device"
     m = x.shape[0]
-    if not 1 <= m <= host.MAX_M:
-        return f"{_OP}: {m} rows (the kernel takes 1..{host.MAX_M})"
+    if not 1 <= m <= host.max_rows():
+        return f"{_OP}: {m} rows (the kernel takes 1..{host.max_rows()})"
     if out is not None:
         ow, oi = out
         if (ow.shape != (m, topk) or oi.shape != (m, topk) or ow.dtype != torch.float32 or oi.dtype != torch.int32

@@ -34,6 +34,7 @@ def meta(*shape, dtype=torch.bfloat16):
     return torch.empty(shape, dtype=dtype, device="meta")
 
 
+needs_flydsl = pytest.mark.skipif(importlib.util.find_spec("flydsl") is None, reason="needs FlyDSL")
 F8, U8 = torch.float8_e4m3fn, torch.uint8
 
 
@@ -255,12 +256,34 @@ def test_mxfp8_linear_registry_covers_the_new_shapes():
     assert linear(16, 2560, 6144) is None
 
 
-@pytest.mark.parametrize("vocab,steps,workgroups", ((129280, 5, 253), (262144, 6, 256), (262144, 8, 256)))
-def test_markov_chain_needs_its_workgroups_resident(monkeypatch, vocab, steps, workgroups):
-    args = (None, meta(vocab, 256), None, None, None, meta(4, steps, dtype=torch.int64))
-    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: workgroups)
-    assert sampling.markov_chain_blocker(*args) is None
-    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: workgroups - 1)
-    assert f"needs {workgroups} CUs" in sampling.markov_chain_blocker(*args)
-    with pytest.raises(ValueError, match="CUs"):  # and not a launch that never ends
-        sampling.warmup_markov_chain("cpu", vocab, 256, steps)
+# the packages whose workgroups wait for ones dispatched later, and the workgroups that must fit
+RESIDENT = {
+    "amd_kernels.attention.kda_mono_decode_k1_h12_d128": 256,
+    "amd_kernels.moe.layer_tail_k2_h7168_ranks8.host": 256,
+    "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5": 253,
+    "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256": 256,
+    "amd_kernels.sampling.markov_gumbel_fused_v163840_r512": 256,
+}
+
+
+@needs_flydsl
+@pytest.mark.parametrize("package", RESIDENT)
+def test_package_needs_its_workgroups_resident(monkeypatch, package):
+    routed = [(routes, key) for routes in ROUTES.values() for key, host in routes.hosts.items() if host == package]
+    assert routed
+    monkeypatch.setattr("amd_kernels.routes.available", lambda: True)
+    for routes, key in routed:
+        monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: RESIDENT[package])
+        assert routes.blocker(key) is None
+        monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: RESIDENT[package] - 1)
+        assert f"needs {RESIDENT[package]} CUs" in routes.blocker(key)
+        with pytest.raises(ValueError, match="CUs"):  # and not a launch that never ends
+            routes.package(key)
+
+
+@needs_flydsl
+@pytest.mark.parametrize("cus,rows", ((None, 192), (256, 192), (128, 112)))
+def test_router_leaves_cus_for_the_workgroups_it_waits_for(monkeypatch, cus, rows):
+    host = importlib.import_module("amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host")
+    monkeypatch.setattr(host, "compute_units", lambda: cus)
+    assert host.max_rows() == rows

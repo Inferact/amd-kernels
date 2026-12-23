@@ -8,6 +8,7 @@ import torch
 
 from amd_kernels.common.rank8_comm import Rank8Comm
 from amd_kernels.common.tensor_shim import _run_compiled
+from amd_kernels.routes import check, resident_blocker
 from amd_kernels.warm_up import entry
 
 from . import kernel as _kernel
@@ -21,6 +22,7 @@ class ShardedMarkovComm:
     capture and call ``markov_gumbel_sharded`` on every rank in the same order."""
 
     def __init__(self, rank: int, group, device):
+        check(resident_blocker("markov_gumbel_sharded", __package__))
         self.rank = rank
         self.comm = Rank8Comm(rank, group, device, _kernel.BLOCK_BYTES, counters=16)
         self.device = self.comm.device

@@ -14,6 +14,8 @@ import functools
 import importlib
 import importlib.util
 
+FULL_CUS = 256  # an MI355X, which every grid fits
+
 
 @functools.cache
 def available() -> bool:
@@ -38,19 +40,28 @@ def _import(name: str):
     return importlib.import_module(name)
 
 
+def resident_blocker(what: str, package: str) -> str | None:
+    """Why this GPU cannot hold a launch of ``package`` (the module its ``Routes`` name), or None. A package whose
+    workgroups wait for ones dispatched later sets ``RESIDENT``, the workgroups that must be on the GPU together, one a
+    CU: with fewer CUs the launch never ends."""
+    cus = compute_units()
+    if cus is None or cus >= FULL_CUS or not available():
+        return None
+    need = getattr(_import(package), "RESIDENT", 0)
+    return f"{what} needs {need} CUs, this GPU has {cus}" if cus < need else None
+
+
 class Routes:
     """One op's registry: shape key -> the shape package (dotted module name) that serves it.
 
-    ``names`` labels the key's fields in the reason text; without it the key is printed as is. ``resident``: the
-    workgroups of a key's launch that wait for each other, one a CU. With fewer CUs the launch never ends, so the key
-    is declined there.
+    ``names`` labels the key's fields in the reason text; without it the key is printed as is. A key whose package
+    needs more CUs than the GPU has (``resident_blocker``) is declined.
     """
 
-    def __init__(self, op: str, hosts: dict, names: tuple[str, ...] | None = None, resident: dict | None = None):
+    def __init__(self, op: str, hosts: dict, names: tuple[str, ...] | None = None):
         self.op = op
         self.hosts = dict(hosts)
         self.names = names
-        self.resident = dict(resident or {})
 
     def shapes(self) -> frozenset:
         return frozenset(self.hosts)
@@ -62,10 +73,7 @@ class Routes:
 
     def blocker(self, key) -> str | None:
         if key in self.hosts:
-            need, cus = self.resident.get(key, 0), compute_units()
-            if cus is not None and cus < need:
-                return f"{self.op}: {self.describe(key)} needs {need} CUs, this GPU has {cus}"
-            return None
+            return resident_blocker(f"{self.op}: {self.describe(key)}", self.hosts[key])
         return f"{self.op}: no kernel for {self.describe(key)} (covered: {sorted(self.hosts)})"
 
     def host(self, key):

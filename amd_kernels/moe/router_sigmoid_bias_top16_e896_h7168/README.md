@@ -2,8 +2,8 @@
 
 ## What it does
 One launch: `topk_weights fp32 [M, 16]`, `topk_ids int32 [M, 16]` from `x bf16 [M, 7168]`, the gate `W bf16 [896, 7168]`
-(replicated) and the fp32 `e_score_correction_bias [896]`, M <= 192 (above that, launches of 192 rows): the bf16 GEMM
-(fp32 sums), AITER's `biased_grouped_topk` with one group (sigmoid, + bias, top-16, renormalise, times
+(replicated) and the fp32 `e_score_correction_bias [896]`, M <= 192, or 112 on 128 CUs (above that, several launches):
+the bf16 GEMM (fp32 sums), AITER's `biased_grouped_topk` with one group (sigmoid, + bias, top-16, renormalise, times
 `routed_scaling_factor`) and, optionally (`aux`), the BM=16 MoE sort of those 16 experts in AITER's auxiliary layout
 (`register_presorted_moe`: sorted_token_ids, sorted_weights, sorted_expert_ids, num_valid_ids, m_indices,
 reverse_sorted) and the zeroed [M, 3584] bf16 buffer AITER's atomic stage 2 accumulates into.
