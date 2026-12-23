@@ -10,23 +10,31 @@ import torch
 from amd_kernels.warm_up import entry
 
 from .common import BLOCK, CANDIDATES, ENTRY_BYTES, H, TOPK
-from .kernel_blocks import PLAIN_SLOTS, SEGB, SOURCE_SLOTS, compile_block_select
 from .kernel_cand_logits import compile_candidate_logits
 from .kernel_scores import compile_block_scores
 from .kernel_select import compile_select
+from .kernel_stream import compile_stream_select
 from .kernel_tokens import compile_tokens_select
 
 MAX_ROWS = 2048  # rows of a step the ragged lists cover
 MAX_ENTRIES = 1 << 20  # entries per row the entries support
-BLOCK_CTX_MAX = 262144  # entries per row of the one-workgroup block select; above, the long path (kernel_blocks)
 MAX_CTX = MAX_ENTRIES
 SHORT_ENTRIES = 262144  # the slot table of the gathered token select up to this many entries
+GATHER_CTX_MAX = 262144  # the candidate consumer's gather select holds the page tables of rows up to this in LDS
 TIERS = (4096, 8192, 16384, 32768, 65536, 131072)  # blocks of a row's context
 SEG_GRID = 1024
 LONG_TILES = 8192  # tiles of 32 entries: 262144 entries
 # score workgroups (requests x segments) a step stays within: 4 a CU is one resident wave of the walk (218 VGPRs: 2
 # waves a SIMD, 2-wave workgroups); a few more would leave a partial second wave. Segments of 8-128 tiles of 32
 # entries.
+# The block select (kernel_select: a row's block maxima in registers, one row a CU) serves bounds of at most
+# SELECT_CTX_MAX entries in steps of at most SELECT_ROWS rows; the streaming select (kernel_stream: three or four rows a
+# CU, any row length) the rest, with 512-thread workgroups up to STREAM_WIDE_ROWS rows. The split candidate consumer's
+# token select is the streaming select above SELECT_ROWS rows. Crossovers measured at 18-768 rows, bounds 32768-1048576.
+SELECT_CTX_MAX = 131072
+SELECT_ROWS = 256
+STREAM_WIDE_ROWS = 336
+WALK_MIN_SEG = 32  # the walk's segments at bounds above 2 * LONG_TILES tiles: at least this many tiles
 SELECT_THREADS = 512  # the dense select's workgroup (two rows a CU)
 GATHER_SELECT_THREADS = 1024  # the candidate consumer's gather select
 # Short contexts: the walk writes every token's logit and a small workgroup a row selects from them (kernel_tokens);
@@ -60,6 +68,15 @@ class Ragged(NamedTuple):
     is_valid: torch.Tensor
     slot_block_table: torch.Tensor
     slot_block_size: int
+
+
+def streamed(max_ctx: int, rows: int) -> bool:
+    """Whether a dense / source layer's block path is the streaming select (else the block select)."""
+    return max_ctx > SELECT_CTX_MAX or rows > SELECT_ROWS
+
+
+def _stream_threads(rows: int) -> int:
+    return 512 if rows <= STREAM_WIDE_ROWS else 256
 
 
 def _ragged_args(ragged: "Ragged | None", rows: int):
@@ -126,8 +143,8 @@ def _run(exe, *args):
 
 
 @functools.cache
-def _scores_exe(next_n: int, page_entries: int, tokens: bool = False):
-    return compile_block_scores(next_n, page_entries, tokens)
+def _scores_exe(next_n: int, page_entries: int, tokens: bool = False, min_seg: int = 0):
+    return compile_block_scores(next_n, page_entries, tokens, min_seg)
 
 
 @functools.cache
@@ -139,41 +156,20 @@ def _tokens_exe(
     emit_candidates: bool = False,
     gathered: bool = False,
     max_position: int = SHORT_ENTRIES,
-    min_end: int = 0,
 ):
     return compile_tokens_select(
-        next_n, tokens, TOKEN_TIERS[tokens], slot_log2, slot_rows, emit_candidates, gathered, max_position, min_end
+        next_n, tokens, TOKEN_TIERS[tokens], slot_log2, slot_rows, emit_candidates, gathered, max_position
     )
 
 
 @functools.cache
-def _blocks_exe(mode: str, k: int, newest: bool, min_end: int, merged: int = 4096):
-    return compile_block_select(mode, k, newest, min_end, merged)
+def _cand_logits_exe(next_n: int, page_entries: int):
+    return compile_candidate_logits(next_n, page_entries, CAND_TPS)
 
 
 @functools.cache
-def _compact(device: torch.device, rows: int, entries: int):
-    """The long path's compact lists (ids, maxima) [rows, entries]: slots no segment writes stay -1 / -inf."""
-    return (
-        torch.full((rows, entries), -1, dtype=torch.int32, device=device),
-        torch.full((rows, entries), float("-inf"), dtype=torch.float32, device=device),
-    )
-
-
-@functools.cache
-def _aux_stream(device: torch.device) -> torch.cuda.Stream:
-    return torch.cuda.Stream(device)
-
-
-@functools.cache
-def _cand_buffer(device: torch.device, rows: int) -> torch.Tensor:
-    """The long path's candidate blocks [rows, 2048] int32, one per (device, rows): launches on one stream."""
-    return torch.empty(rows, CANDIDATES, dtype=torch.int32, device=device)
-
-
-@functools.cache
-def _cand_logits_exe(next_n: int, page_entries: int, min_end: int = 0, cand_blocks: int = CANDIDATES):
-    return compile_candidate_logits(next_n, page_entries, CAND_TPS, min_end, cand_blocks)
+def _stream_exe(next_n: int, page_entries: int, blocks: int, mode: str, slot_log2: int, slot_rows: int, nt: int):
+    return compile_stream_select(next_n, page_entries, blocks, mode, slot_log2, slot_rows, nt)
 
 
 @functools.cache
@@ -185,7 +181,6 @@ def _select_exe(
     emit_candidates: bool = False,
     slot_log2: int = 0,
     slot_rows: int = SELECT_THREADS,
-    skip_long: bool = False,
 ):
     return compile_select(
         next_n,
@@ -196,7 +191,6 @@ def _select_exe(
         emit_candidates=emit_candidates,
         slot_log2=slot_log2,
         slot_rows=slot_rows,
-        skip_long=skip_long,
     )
 
 
@@ -250,8 +244,12 @@ def _indexer_block_scores(
     assert scores.shape[0] >= rows and scores.shape[1] >= nb + 64 and scores.dtype == torch.float32
     tiles = -(-max_ctx // 32)
     nseg = max(-(-tiles // 128), min(tiles // 8, SEG_GRID // (rows // next_n))) or 1
+    min_seg = 0
     if tiles > LONG_TILES:  # a long request among short ones: finer segments (64 tiles) balance the walk
         nseg = max(nseg, -(-tiles // 64))
+        # at the widest bounds most rows are far shorter: segments of at least WALK_MIN_SEG tiles (the surplus
+        # workgroups exit at their length check)
+        min_seg = 0 if tokens or tiles <= 2 * LONG_TILES else WALK_MIN_SEG
     ptrs = (
         q.data_ptr(),
         q_scale.data_ptr(),
@@ -262,7 +260,7 @@ def _indexer_block_scores(
         scores.data_ptr(),
     )
     strides = (kv_cache.stride(0), block_table.stride(0), scores.stride(0))
-    _run(_scores_exe(next_n, P, tokens), *ptrs, *strides, nseg, rows // next_n, torch.cuda.current_stream())
+    _run(_scores_exe(next_n, P, tokens, min_seg), *ptrs, *strides, nseg, rows // next_n, torch.cuda.current_stream())
     return scores
 
 
@@ -283,7 +281,7 @@ def _indexer_topk(
 ) -> torch.Tensor:
     """The 512 best keys of every decode row of the MXFP4 index cache, into ``out`` [rows, 512] int32: positions
     ascending, -1 padded; ties to the lower position (``reference.py``). ``max_ctx``: an upper bound of the entries of
-    a row, at most ``MAX_ENTRIES`` (above 262144 the rows longer than that take the long path, ``kernel_blocks``). ``candidates_out`` [rows, 2048] int32 (the candidate source layer): also the row's 2048 candidate blocks, the
+    a row, at most ``MAX_ENTRIES``. ``candidates_out`` [rows, 2048] int32 (the candidate source layer): also the row's 2048 candidate blocks, the
     8-token block of its newest key and the 2047 best others by block maximum, ids ascending, -1 padded; ``ragged``:
     also the sparse attention's slot lists (``Ragged``). CUDA-graph
     safe: lengths are read on the device, nothing is allocated when ``scores`` (the block maxima [rows, tier + 64] fp32)
@@ -300,26 +298,20 @@ def _indexer_topk(
             q, q_scale, weights, kv_cache, block_table, row_ends, out, ntok, next_n, max_ctx, ragged, rows, P,
             candidates_out
         )
-    long = max_ctx > BLOCK_CTX_MAX  # rows above the block select's tier go to the long path (kernel_blocks)
     scores = _indexer_block_scores(
         q, q_scale, weights, kv_cache, block_table, row_ends, next_n=next_n, max_ctx=max_ctx, scores=scores
     )
-    stream = torch.cuda.current_stream()
-    if long:
-        nb = blocks_tier(BLOCK_CTX_MAX)
-        aux = _aux_stream(q.device)  # the long rows' chain runs beside the block select of the short rows
-        aux.wait_stream(stream)
-        with torch.cuda.stream(aux):
-            _topk_long(
-                q, q_scale, weights, kv_cache, block_table, row_ends, out, next_n, max_ctx, candidates_out, ragged, rows,
-                P, scores
-            )
     cand = candidates_out
     if cand is not None:
         assert cand.shape == (rows, CANDIDATES) and cand.dtype == torch.int32 and cand.is_contiguous()
     rargs, slot_log2 = _ragged_args(ragged, rows)
+    if streamed(max_ctx, rows):
+        mode = "dense" if cand is None else "source"
+        exe = _stream_exe(next_n, P, nb, mode, slot_log2, slot_rows(rows), _stream_threads(rows))
+    else:
+        exe = _select_exe(next_n, P, nb, False, cand is not None, slot_log2, slot_rows(rows))
     _run(
-        _select_exe(next_n, P, nb, False, cand is not None, slot_log2, slot_rows(rows), long),
+        exe,
         scores.data_ptr(),
         0,
         0 if cand is None else cand.data_ptr(),
@@ -336,10 +328,8 @@ def _indexer_topk(
         rows // next_n,
         *rargs,
         groups(rows // next_n, next_n),
-        stream,
+        torch.cuda.current_stream(),
     )
-    if long:
-        stream.wait_stream(aux)
     return out
 
 
@@ -366,68 +356,16 @@ def _topk_from_tokens(
     return out
 
 
-def _topk_long(
-    q, q_scale, weights, kv_cache, block_table, row_ends, out, next_n, max_ctx, candidates_out, ragged, rows, P, scores
-):
-    """Rows above the block select's entries (it left them alone): the best blocks from the walk's block maxima
-    (``kernel_blocks``: 512, or the candidate list of the source layer), then the candidate consumer's scorer and token
-    select, also for those rows only."""
-    newest = candidates_out is not None
-    if newest:
-        assert candidates_out.shape == (rows, CANDIDATES) and candidates_out.dtype == torch.int32
-        assert candidates_out.is_contiguous()
-    cand = candidates_out if newest else _cand_buffer(q.device, rows)
-    split_end = blocks_tier(BLOCK_CTX_MAX) * BLOCK
-    segments = max(1, blocks_tier(max_ctx) // SEGB)
-    slots = SOURCE_SLOTS if newest else PLAIN_SLOTS
-    merged = max(4096, segments * slots)
-    ids2, vals2 = _compact(q.device, rows, merged)
-    stream = torch.cuda.current_stream()
-    _run(
-        _blocks_exe("seg", CANDIDATES - 1 if newest else TOPK, newest, split_end),
-        scores.data_ptr(),
-        ids2.data_ptr(),
-        vals2.data_ptr(),
-        row_ends.data_ptr(),
-        0,
-        scores.stride(0),
-        merged,
-        0,
-        rows,
-        segments,
-        stream,
-    )
-    _run(
-        _blocks_exe("merge", CANDIDATES if newest else TOPK, newest, split_end, merged),
-        vals2.data_ptr(),
-        ids2.data_ptr(),
-        0,
-        row_ends.data_ptr(),
-        cand.data_ptr(),
-        merged,
-        merged,
-        segments * slots,
-        rows,
-        1,
-        stream,
-    )
-    rargs, slot_log2 = _ragged_args(ragged, rows)
-    _select_from_candidates(
-        q, q_scale, weights, kv_cache, block_table, row_ends, cand, out, next_n, P, rows, rargs, slot_log2, max_ctx,
-        split_end, CANDIDATES if newest else TOPK
-    )
-
-
 def _select_from_candidates(
-    q, q_scale, weights, kv_cache, block_table, row_ends, candidates, out, next_n, P, rows, rargs, slot_log2, max_ctx,
-    min_end=0, cand_blocks=CANDIDATES
+    q, q_scale, weights, kv_cache, block_table, row_ends, candidates, out, next_n, P, rows, rargs, slot_log2, max_ctx
 ):
     """The 512 best tokens among the candidate blocks' tokens: ``kernel_cand_logits`` scores them on (row, segment)
-    workgroups, ``kernel_tokens`` (gathered) selects; rows of at most ``min_end`` entries are left alone."""
-    logits = _workspace(q.device, rows, cand_blocks * BLOCK, True)
+    workgroups, the token select (``kernel_tokens`` gathered; above ``SELECT_ROWS`` rows the streaming select,
+    ``kernel_stream`` gathered) picks the 512 best."""
+    logits = _workspace(q.device, rows, CANDIDATES * BLOCK, True)
     stream = torch.cuda.current_stream()
     _run(
-        _cand_logits_exe(next_n, P, min_end, cand_blocks),
+        _cand_logits_exe(next_n, P),
         q.data_ptr(),
         q_scale.data_ptr(),
         weights.data_ptr(),
@@ -442,10 +380,32 @@ def _select_from_candidates(
         rows,
         stream,
     )
+    if rows > SELECT_ROWS:
+        _run(
+            _stream_exe(next_n, P, MAX_ENTRIES // BLOCK, "gathered", slot_log2, slot_rows(rows), _stream_threads(rows)),
+            logits.data_ptr(),
+            candidates.data_ptr(),
+            0,
+            q.data_ptr(),
+            q_scale.data_ptr(),
+            weights.data_ptr(),
+            kv_cache.data_ptr(),
+            block_table.data_ptr(),
+            row_ends.data_ptr(),
+            out.data_ptr(),
+            kv_cache.stride(0),
+            block_table.stride(0),
+            logits.stride(0),
+            rows // next_n,
+            *rargs,
+            groups(rows // next_n, next_n),
+            stream,
+        )
+        return
     _run(
         _tokens_exe(
-            next_n, cand_blocks * BLOCK, slot_log2, slot_rows(rows), False, True,
-            MAX_ENTRIES if max_ctx > SHORT_ENTRIES else SHORT_ENTRIES, min_end,
+            next_n, CANDIDATES * BLOCK, slot_log2, slot_rows(rows), False, True,
+            MAX_ENTRIES if max_ctx > SHORT_ENTRIES else SHORT_ENTRIES,
         ),
         logits.data_ptr(),
         row_ends.data_ptr(),
@@ -483,7 +443,7 @@ def _indexer_candidate_topk(
     from amd_kernels import warm_up
 
     warming = warm_up._in_warm_up.get()  # the warm-up (one size) compiles both variants
-    long = max_ctx > BLOCK_CTX_MAX  # the gather select's tables do not fit: always the split path
+    long = max_ctx > GATHER_CTX_MAX  # the gather select's tables do not fit: always the split path
     split = long or (rows <= CAND_SPLIT_ROWS and max_ctx >= CAND_SPLIT_CTX0 + CAND_SPLIT_CTX_ROW * rows)
     if split or warming:
         _select_from_candidates(
@@ -532,7 +492,10 @@ def _mode(
 
 
 def _sizes(mode):
-    return (mode[0],)
+    """Row counts that reach every variant: the block select / token select, the 512- and the 256-thread streaming
+    select."""
+    nn = mode[0]
+    return tuple(nn * -(-r // nn) for r in (nn, SELECT_ROWS + 1, STREAM_WIDE_ROWS + 1))
 
 
 def _zeros(n, next_n, kv_cache, block_table, device):
@@ -581,6 +544,8 @@ def _inputs(
     scores=None,
 ):
     kw = {"next_n": next_n, "max_ctx": max_ctx}
+    if scores is not None and scores.shape[0] >= n:
+        kw["scores"] = scores
     if candidates_out is not None:
         kw["candidates_out"] = torch.zeros(n, CANDIDATES, dtype=torch.int32, device=q.device)
     if ragged is not None:

@@ -29,17 +29,15 @@ FLIGHT = 4  # tiles whose K loads are in flight together
 
 @functools.cache
 @launcher
-def compile_candidate_logits(
-    next_n: int, page_entries: int, tps: int, min_end: int = 0, cand_blocks: int = CANDIDATES
-):
+def compile_candidate_logits(next_n: int, page_entries: int, tps: int):
     """Logits of the candidate tokens, ``tps`` tiles (a multiple of ``4 * FLIGHT``, dividing 512) a workgroup; grid
     (512 / tps, rows)."""
     P, NN = page_entries, next_n
-    TILES = cand_blocks * BLOCK // 32  # tiles of 32 tokens a row
+    TILES = CANDIDATES * BLOCK // 32  # tiles of 32 tokens a row
     assert P in (64, 128) and TILES % tps == 0 and tps % (NW * FLIGHT) == 0
     LOGP = P.bit_length() - 1
     NI = tps // NW  # tiles a wave
-    name = f"indexer_mxfp4_candidate_logits_h32_d128_nn{NN}_p{P}_t{tps}" + (f"_min{min_end}" if min_end else "") + (f"_c{cand_blocks}" if cand_blocks != CANDIDATES else "")
+    name = f"indexer_mxfp4_candidate_logits_h32_d128_nn{NN}_p{P}_t{tps}"
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -68,63 +66,61 @@ def compile_candidate_logits(
             return buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=n)
 
         end = I(buffer_ops.buffer_load(res(row_ends + I64(row) * 4, 4), 0, vec_width=1, dtype=I, is_scalar=True))
-        go = (end > I(min_end)) if min_end else (I(0) == I(0))  # min_end 0: every row, empty ones write -inf
-        if go:
-            qr = res(q + I64(row) * (H * 64), H * 64)
-            qsw = I(buffer_ops.buffer_load(res(q_scale + I64(row) * (H * 4), H * 4), col, vec_width=1, dtype=I))
-            qv = [
-                Vec(buffer_ops.buffer_load(qr, (col * 64 + kb * 32 + h * 16) // 4, vec_width=4, dtype=I))
-                for kb in range_constexpr(2)
-            ]
-            sa = [(qsw >> ((2 * kb + h) * 8)) & 0xFF for kb in range_constexpr(2)]
-            wr = res(weights + I64(row) * (H * 4), H * 4)
-            wv = []
-            for j in range_constexpr(4):
-                v = Vec(buffer_ops.buffer_load(wr, 8 * j + 4 * h, vec_width=4, dtype=F))
-                wv += [F(v[0]), F(v[1]), F(v[2]), F(v[3])]
-            btr = res(block_table + I64(req) * I64(bt_stride) * 4, I64(bt_stride) * 4)
-            cr = res(cand + I64(row) * (CANDIDATES * 4), CANDIDATES * 4)
-            sr = res(logits + I64(row) * I64(logits_stride) * 4, I64(logits_stride) * 4)
+        qr = res(q + I64(row) * (H * 64), H * 64)
+        qsw = I(buffer_ops.buffer_load(res(q_scale + I64(row) * (H * 4), H * 4), col, vec_width=1, dtype=I))
+        qv = [
+            Vec(buffer_ops.buffer_load(qr, (col * 64 + kb * 32 + h * 16) // 4, vec_width=4, dtype=I))
+            for kb in range_constexpr(2)
+        ]
+        sa = [(qsw >> ((2 * kb + h) * 8)) & 0xFF for kb in range_constexpr(2)]
+        wr = res(weights + I64(row) * (H * 4), H * 4)
+        wv = []
+        for j in range_constexpr(4):
+            v = Vec(buffer_ops.buffer_load(wr, 8 * j + 4 * h, vec_width=4, dtype=F))
+            wv += [F(v[0]), F(v[1]), F(v[2]), F(v[3])]
+        btr = res(block_table + I64(req) * I64(bt_stride) * 4, I64(bt_stride) * 4)
+        cr = res(cand + I64(row) * (CANDIDATES * 4), CANDIDATES * 4)
+        sr = res(logits + I64(row) * I64(logits_stride) * 4, I64(logits_stride) * 4)
 
-            for g0 in range_constexpr(0, NI, FLIGHT):
-                ids = []
-                for ti in range_constexpr(g0, g0 + FLIGHT):
-                    tile = seg * tps + ti * NW + wave
-                    ids.append(I(buffer_ops.buffer_load(cr, tile * 4 + (col >> 3), vec_width=1, dtype=I)))
-                info = []
-                for ti, idv in zip(range_constexpr(g0, g0 + FLIGHT), ids):
-                    tile = seg * tps + ti * NW + wave
-                    pos = (idv << 3) | (col & 7)
-                    ok = (idv >= I(0)) & (pos < end)
-                    at = ok.select(pos >> LOGP, I(0))
-                    info.append((tile, pos, ok, I(buffer_ops.buffer_load(btr, at, vec_width=1, dtype=I))))
-                ks = []
-                for tile, pos, ok, page in info:
-                    within = pos & 31
-                    a0 = (
-                        kv
-                        + page.to(I64) * page_stride
-                        + (((pos & (P - 1)) >> 5) << 11).to(I64)
-                        + (h * 512 + (within << 4)).to(I64)
+        for g0 in range_constexpr(0, NI, FLIGHT):
+            ids = []
+            for ti in range_constexpr(g0, g0 + FLIGHT):
+                tile = seg * tps + ti * NW + wave
+                ids.append(I(buffer_ops.buffer_load(cr, tile * 4 + (col >> 3), vec_width=1, dtype=I)))
+            info = []
+            for ti, idv in zip(range_constexpr(g0, g0 + FLIGHT), ids):
+                tile = seg * tps + ti * NW + wave
+                pos = (idv << 3) | (col & 7)
+                ok = (idv >= I(0)) & (pos < end)
+                at = ok.select(pos >> LOGP, I(0))
+                info.append((tile, pos, ok, I(buffer_ops.buffer_load(btr, at, vec_width=1, dtype=I))))
+            ks = []
+            for tile, pos, ok, page in info:
+                within = pos & 31
+                a0 = (
+                    kv
+                    + page.to(I64) * page_stride
+                    + (((pos & (P - 1)) >> 5) << 11).to(I64)
+                    + (h * 512 + (within << 4)).to(I64)
+                )
+                a2 = (
+                    kv
+                    + page.to(I64) * page_stride
+                    + (P * 64 + ((pos & (P - 1)) >> 5) * 128 + h * 64 + (within << 1)).to(I64)
+                )
+                ks.append(
+                    (
+                        Vec(fx.generic_load(gptr(a0), dtype=I, count=4)),
+                        Vec(fx.generic_load(gptr(a0 + 1024), dtype=I, count=4)),
+                        I(fx.Int16(fx.generic_load(gptr(a2, 2, T.i16), dtype=fx.Int16)).to(I)) & 0xFFFF,
                     )
-                    a2 = (
-                        kv
-                        + page.to(I64) * page_stride
-                        + (P * 64 + ((pos & (P - 1)) >> 5) * 128 + h * 64 + (within << 1)).to(I64)
-                    )
-                    ks.append(
-                        (
-                            Vec(fx.generic_load(gptr(a0), dtype=I, count=4)),
-                            Vec(fx.generic_load(gptr(a0 + 1024), dtype=I, count=4)),
-                            I(fx.Int16(fx.generic_load(gptr(a2, 2, T.i16), dtype=fx.Int16)).to(I)) & 0xFFFF,
-                        )
-                    )
-                for (tile, pos, ok, page), (kd0, kd1, ksw) in zip(info, ks):
-                    acc = mfma_fp4(qv[0], kd0, Vec.filled(16, 0.0, F), sa[0], ksw, 0)
-                    acc = mfma_fp4(qv[1], kd1, acc, sa[1], ksw, 1)
-                    buffer_ops.buffer_store(
-                        ok.select(token_logit(acc, wv), F(NEG_INF)), sr, tile * 32 + col, mask=h == 0
-                    )
+                )
+            for (tile, pos, ok, page), (kd0, kd1, ksw) in zip(info, ks):
+                acc = mfma_fp4(qv[0], kd0, Vec.filled(16, 0.0, F), sa[0], ksw, 0)
+                acc = mfma_fp4(qv[1], kd1, acc, sa[1], ksw, 1)
+                buffer_ops.buffer_store(
+                    ok.select(token_logit(acc, wv), F(NEG_INF)), sr, tile * 32 + col, mask=h == 0
+                )
 
     @flyc.jit
     def launch(

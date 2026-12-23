@@ -5,7 +5,7 @@ positions (the exact selection up to rounding at the 512th rank, equal to the re
 candidate consumer, rows per request 1-8, 64- and 128-entry pages, contexts 4k-130k at 3-128 requests (decode rows
 18-768),
 short and empty rows, tied logits (equal keys, zero queries), repeat runs bit-identical, graph replay with new inputs;
-the first call's warm-up compiles every variant and nothing compiles later (the long path of ``test_long_context.py``
+the first call's warm-up compiles every variant and nothing compiles later (the streaming select of ``test_long_context.py``
 included)."""
 
 import json

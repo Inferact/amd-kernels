@@ -11,14 +11,13 @@ maximum logit of every 8-token block; a row's 512 best keys lie in its 512 best 
 superset of those blocks, scores their tokens again with the same arithmetic and selects exactly.
 `indexer_candidate_topk` selects from a row's 2048 candidate blocks (the two-level indexer's consumer layers); the
 candidate source also writes that list (newest key's block + the 2047 best by block maximum). Both can emit the sparse
-attention's ragged slot lists. Four bit-identical paths (the tests compare them; each kernel's docstring holds its
-design): token (up to 16384 entries, `kernel_tokens`), block (up to 262144, `kernel_select`), long (rows above 262144,
-`kernel_blocks`), split candidate consumer (`kernel_cand_logits`).
+attention's ragged slot lists. Bit-identical paths (the tests compare them; each kernel's docstring holds its design):
+token (up to 16384 entries, `kernel_tokens`), block (bounds up to 131072 entries, steps up to 256 rows,
+`kernel_select`), streaming (every other step: any row length up to the bound in one launch, three or four rows a CU,
+`kernel_stream`), split candidate consumer (`kernel_cand_logits`, then `kernel_tokens` or `kernel_stream`).
 
 Up to `MAX_ENTRIES` = 1048576 entries per row (`blocker` refuses more). `max_ctx` is the static bound of the launch and
-must be at least the longest row (a longer row is truncated). A bound above 262144 adds about 5-10 us of long-path
-launches even when no row is long, and a long row is a chain of five dependent kernels (~57 us): fall back to AITER for
-the dense and source layers above 262144 entries below about 64 rows a step; the consumer layers win at every size.
+must be at least the longest row (a longer row is truncated).
 Producers: `indexer/q_rope_mxfp4_quant_h32_d128_rot64` (`q`, `q_scale`, `weights`) and the index pages of
 `attention/compressor_insert_d512_idx128_rot64`; `attention/sparse_mla_decode_fp8kv_h64_d512_rot64` reads
 `Ragged.slots` / `indptr` as its `extra_indices` / `extra_indptr`.
@@ -42,15 +41,16 @@ baseline: vLLM's path over AITER (schedule / 4, `paged_mxfp4_mqa_logits`, `top_k
 
 | context | 18 rows | 66 | 192 | 384 | 768 |
 |---|---|---|---|---|---|
-| 4096 | 21.8 / 13.5 (1.62x) | 23.0 / 14.5 (1.59x) | 24.0 / 17.4 (1.38x) | 32.2 / 21.8 (1.47x) | 46.8 / 30.6 (1.53x) |
-| 8192 | 22.8 / 16.9 (1.35x) | 25.5 / 19.9 (1.28x) | 28.9 / 22.8 (1.27x) | 43.8 / 33.0 (1.33x) | 68.3 / 48.7 (1.40x) |
-| 16384 | 25.8 / 25.0 (1.03x) | 31.2 / 28.5 (1.10x) | 38.8 / 35.2 (1.10x) | 58.7 / 54.7 (1.07x) | 98.5 / 89.8 (1.10x) |
-| 32768 | 30.8 / 26.2 (1.17x) | 38.1 / 30.1 (1.27x) | 52.6 / 44.3 (1.19x) | 88.2 / 81.7 (1.08x) | 149.4 / 146.4 (1.02x) |
-| 65536 | 36.4 / 27.9 (1.30x) | 54.9 / 39.4 (1.40x) | 80.0 / 66.2 (1.21x) | 142.8 / 127.7 (1.12x) | 257.4 / 237.0 (1.09x) |
-| 131072 | 43.0 / 34.6 (1.24x) | 71.8 / 54.9 (1.31x) | 140.8 / 113.3 (1.24x) | 257.6 / 217.3 (1.19x) | 488.8 / 421.0 (1.16x) |
+| 4096 | 21.1 / 13.6 (1.55x) | 22.5 / 15.1 (1.49x) | 23.7 / 17.5 (1.36x) | 31.4 / 22.1 (1.42x) | 46.0 / 31.4 (1.46x) |
+| 8192 | 22.9 / 16.8 (1.37x) | 25.1 / 19.8 (1.27x) | 28.5 / 23.1 (1.23x) | 43.8 / 33.6 (1.31x) | 67.6 / 50.3 (1.34x) |
+| 16384 | 25.1 / 25.0 (1.00x) | 30.5 / 28.3 (1.08x) | 37.4 / 36.5 (1.02x) | 58.3 / 56.6 (1.03x) | 97.9 / 93.9 (1.04x) |
+| 32768 | 30.7 / 27.2 (1.13x) | 37.5 / 31.2 (1.20x) | 52.0 / 44.3 (1.17x) | 86.5 / 74.8 (1.16x) | 151.0 / 133.7 (1.13x) |
+| 65536 | 36.6 / 29.0 (1.26x) | 52.2 / 39.8 (1.31x) | 80.1 / 65.3 (1.23x) | 142.5 / 123.8 (1.15x) | 264.1 / 227.0 (1.16x) |
+| 131072 | 43.7 / 36.1 (1.21x) | 79.6 / 56.2 (1.42x) | 142.3 / 115.7 (1.23x) | 263.4 / 215.4 (1.22x) | 504.7 / 408.8 (1.23x) |
 
-Limit: package power (the walk runs at 1.30 kW, 2.10 GHz) and VALU / MFMA overlapping at most ~30% of the MFMA time;
-at 192 rows / 130k the walk reaches 2.7 TB/s, 38% of the 7.14 TB/s HBM stream and 80% of its compute-alone time.
+At the decode bounds of a 1M-token model (dense 524288, source / consumer 1048576 entries, the agentic context mix
+`MIX_CDF`), 18 / 66 / 192 / 432 / 720 rows: dense 1.04 / 1.04 / 1.56 / 1.30 / 1.24x, source 1.27 / 1.46 / 2.02 / 1.62 /
+1.55x, consumer 1.61 / 1.61 / 1.60 / 1.86 / 1.91x. The walk is bound by package power (1.30 kW, 2.10 GHz) and VALU.
 
 ## Tests
 
