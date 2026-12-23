@@ -14,12 +14,13 @@ vllm-project/vllm#74421.
 Numerics are ``kernel.py``'s (``reference.py``): bf16 Q / K / V exact, fp32 scores, online softmax in fp32 (exp2),
 P rounded to bf16, fp32 accumulation, partials merged in a fixed order, bf16 output.
 
-Work: every workgroup serves one request. The ``G`` workgroups (one per CU) are shared out in proportion to the
-requests' window chunks (``_balance``, computed on device from ``seq_lens``). A workgroup's range is split into 4
-contiguous runs of whole chunk pairs, one per wave; the waves merge through LDS and leave the range's normalized O
-(fp32 rows) and log2-sum-exp in partial slot ``wg``; ``combine`` merges a request's slots in workgroup order. Query
-columns: an MFMA tile is 16 columns = 2 positions x 8 heads (column n: position 2 j + n // 8 of tile j, head n % 8);
-lane (n, g) holds column n, dims 16 dt + 4 g .. + 4.
+Work: a problem is one (request, KV head), problem ``HKV r + h`` (``kernel.py``); every workgroup serves one problem.
+The ``G`` workgroups (one per CU) are shared out in proportion to the problems' window chunks (``_balance``, computed
+on device from ``seq_lens``). A workgroup's range is split into 4 contiguous runs of whole chunk pairs, one per wave;
+the waves merge through LDS and leave the range's normalized O (fp32 rows) and log2-sum-exp in partial slot ``wg``;
+``combine`` merges a problem's slots in workgroup order. Query columns: an MFMA tile is 16 columns = 2 positions x 8
+heads (column n: position 2 j + n // 8 of tile j, head n % 8 of the KV head's); lane (n, g) holds column n, dims
+16 dt + 4 g .. + 4.
 """
 
 import flydsl.compiler as flyc
@@ -35,6 +36,8 @@ from flydsl.expr.typing import Vector as Vec
 
 from amd_kernels.common import buffer_ops
 
+from .kernel import kv_row
+
 D = 128
 HG = 8
 NDT = D // 16
@@ -45,7 +48,7 @@ NS = 2  # chunks per loop step
 RESCALE = 8.0  # log2 headroom before the running max is raised
 M_INIT = -1.0e30
 LOG2E = 1.4426950409
-MAX_REQS = 64  # one wave lane each in the work map
+MAX_REQS = 64  # (request, KV head)s: one wave lane each in the work map
 PRELOAD_HINTS = {"llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}}
 
 
@@ -113,13 +116,13 @@ def _scan(x, lane):
     return x
 
 
-def _balance(arg_seq, i32_reqs, lane, ql, window, i32_g):
-    """One request per workgroup: per lane l (request l) its sequence length, first window chunk, window chunk count,
+def _balance(arg_seq, i32_probs, lane, ql, window, i32_g, hkv):
+    """One problem per workgroup: per lane l (problem l) its sequence length, first window chunk, window chunk count,
     chunk-pair units, workgroup count w (in proportion to the units, at least one each, at most one per unit, ``i32_g``
     at most in all) and first workgroup."""
     seq_p = _global_i32_ptr(arg_seq)
-    ok = lane < i32_reqs
-    s = fx.Int32(seq_p[ok.select(lane, fx.Int32(0))])
+    ok = lane < i32_probs
+    s = fx.Int32(seq_p[ok.select(lane if hkv == 1 else lane // hkv, fx.Int32(0))])
     s = ok.select(s, fx.Int32(0))
     w0_tok = s - (ql + window - 1)
     fc = (w0_tok > 0).select(w0_tok, fx.Int32(0)) // CH
@@ -185,10 +188,12 @@ def _max4(vec):
     return arith.maximumf(arith.maximumf(_raw(vec[0]), _raw(vec[1])), arith.maximumf(_raw(vec[2]), _raw(vec[3])))
 
 
-def compile_main(ql: int, window: int, causal: bool, block_size: int):
-    """``ql`` query positions per request (1..8), ``block_size`` tokens per page (a multiple of 32)."""
-    assert 1 <= ql <= 8 and block_size % 32 == 0 and window >= 1
-    QL, W, BS = ql, window, block_size
+def compile_main(ql: int, window: int, causal: bool, block_size: int, kv_heads: int = 1):
+    """``ql`` query positions per request (1..8), ``block_size`` tokens per page (a multiple of 32), ``kv_heads`` 1 or
+    2."""
+    assert 1 <= ql <= 8 and block_size % 32 == 0 and window >= 1 and kv_heads in (1, 2)
+    QL, W, BS, HKV = ql, window, block_size, kv_heads
+    HeadB = fx.Constexpr[int] if HKV == 1 else fx.Int64  # one KV head: not a kernel argument
     CPP = BS // CH
     NT = tiles(QL)
     PF = part_floats(QL)
@@ -202,6 +207,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
     MRG_B = NW * NDT * 64 * 16 + NW * 2 * 64 * 4
     LDS_B = max(NW * WAVE_B, MRG_B)
     name = f"swa_draft_block_bf16kv_gqa8_d128_merge_r{QL}_w{W}_p{BS}" + ("_c" if causal else "")
+    name += "" if HKV == 1 else "_kv2"
 
     @fx.struct
     class Shared:
@@ -213,6 +219,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         i32_g: fx.Int32,
         i32_bt_s: fx.Int32,
         i32_page_b: fx.Int32,
+        i64_head_b: HeadB,  # cache KV-head stride (bytes)
         f32_c: fx.Float32,  # sm_scale * log2(e)
         arg_seq: fx.Int64,
         arg_bt: fx.Int64,
@@ -233,9 +240,10 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         inv_c = arith.divf(_f32(1.0), c_scale)
         neg_inf = fx.Float32(float("-inf"))
 
+        probs = i32_reqs if HKV == 1 else i32_reqs * HKV  # ``req`` below: the workgroup's problem
         s_lane = fc_lane = nch_lane = u_lane = w_lane = st_lane = req = fx.Int32(0)
-        if i32_reqs == 1:
-            # one request: _balance in closed form, min(G, units) workgroups from workgroup 0
+        if HKV == 1 and i32_reqs == 1:
+            # one problem: _balance in closed form, min(G, units) workgroups from workgroup 0
             s_lane = fx.Int32(_global_i32_ptr(arg_seq)[0])
             w0_tok = s_lane - (QL + W - 1)
             fc_lane = (w0_tok > 0).select(w0_tok, fx.Int32(0)) // CH
@@ -245,14 +253,14 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
             st_lane = fx.Int32(0)
             req = (w_lane <= wg).select(fx.Int32(1), fx.Int32(0))
         else:
-            s_lane, fc_lane, nch_lane, u_lane, w_lane, st_lane = _balance(arg_seq, i32_reqs, lane, QL, W, i32_g)
-            # requests (padding ones included, w = 0) that end at or before this workgroup
+            s_lane, fc_lane, nch_lane, u_lane, w_lane, st_lane = _balance(arg_seq, probs, lane, QL, W, i32_g, HKV)
+            # problems (padding ones included, w = 0) that end at or before this workgroup
             req = fx.Int32(
-                fx.rocdl.readfirstlane(T.i32, _popcount_ballot((lane < i32_reqs) & (st_lane + w_lane <= wg)))
+                fx.rocdl.readfirstlane(T.i32, _popcount_ballot((lane < probs) & (st_lane + w_lane <= wg)))
             )
 
         qr = buffer_ops.create_buffer_resource_from_addr(
-            arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * (HG * D * 2)
+            arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * (HKV * HG * D * 2)
         )
         btr = buffer_ops.create_buffer_resource_from_addr(arg_bt, num_records_bytes=fx.Int64(0x7FFFFFF0))
         page_b = fx.Int64(i32_page_b)
@@ -276,7 +284,8 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         ml_base = NW * NDT * 64 * 4  # dwords
         ml = fx.recast_iter(fx.Int32, vptr)
 
-        if req < i32_reqs:
+        if req < probs:
+            rq, kvh = (req, None) if HKV == 1 else (req // HKV, req % HKV)
             seq_len = fx.Int32(fx.rocdl.readlane(T.i32, s_lane, req))
             fc = fx.Int32(fx.rocdl.readlane(T.i32, fc_lane, req))
             nch = fx.Int32(fx.rocdl.readlane(T.i32, nch_lane, req))
@@ -311,7 +320,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     right_start = seq_len // CH
                 right_start = (right_start > left_end).select(right_start, left_end)
                 right_start = (right_start < end).select(right_start, end)
-                row_base = req * i32_bt_s
+                row_base = rq * i32_bt_s
 
                 def col_tok(n):
                     t = n // HG
@@ -327,6 +336,8 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
 
                 def issue(chunk_clamped, pid):
                     base = fx.Int64(pid) * page_b + fx.Int64((chunk_clamped % CPP) * CH * TOK_B)
+                    if HKV > 1:
+                        base = base + fx.Int64(kvh) * i64_head_b
                     loads = [_global_load16(k_lanes[ks] + base) for ks in range_constexpr(4)]
                     loads += [_global_load16(v_lanes[ks] + base) for ks in range_constexpr(4)]
                     return loads
@@ -462,7 +473,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                 qf = []
                 for nt in range_constexpr(NT):
                     n = li + 16 * nt
-                    qbase = ((req * QL + col_tok(n)) * HG + n % HG) * D
+                    qbase = (kv_row(rq * QL + col_tok(n), kvh) * HG + n % HG) * D
                     for ks in range_constexpr(4):
                         raw4 = buffer_ops.buffer_load(qr, (qbase + ks * 32 + g * 8) // 2, vec_width=4, dtype=fx.Int32)
                         qf.append(_raw(Vec(raw4).bitcast(fx.BFloat16)))
@@ -474,7 +485,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                 _fence()
                 # the partials' arguments are needed from here on (not preloaded)
                 pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
-                # the request's slot range for the combine, after the slots (workgroup idx 0 always has chunks)
+                # the problem's slot range for the combine, after the slots (workgroup idx 0 always has chunks)
                 buffer_ops.buffer_store(
                     (lane == 0).select(st_r, wr), pr, i32_g * PF + req * 2 + lane,
                     mask=(idx == 0) & (w == 0) & (lane < 2),
@@ -531,7 +542,7 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
                     lse = (l_tot > fx.Float32(0.0)).select(big + fx.math.log2(l_tot), neg_inf)
                     buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + row_j, mask=(w == 0) & (g == 0) & (t_j < QL))
             else:
-                # a request with fewer chunk pairs than workgroups: an empty partial
+                # a problem with fewer chunk pairs than workgroups: an empty partial
                 pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
                 for j in range_constexpr(NT):
                     t_j = 2 * j + li // HG
@@ -553,26 +564,28 @@ def compile_main(ql: int, window: int, causal: bool, block_size: int):
         i32_page_b: fx.Int32,
         f32_c: fx.Float32,
         stream: fx.Stream,
+        i64_head_b: HeadB = 0,
     ):
-        kernel(i32_reqs, i32_g, i32_bt_s, i32_page_b, f32_c, arg_seq, arg_bt, arg_q, arg_cache, arg_part,
+        kernel(i32_reqs, i32_g, i32_bt_s, i32_page_b, i64_head_b, f32_c, arg_seq, arg_bt, arg_q, arg_cache, arg_part,
                i32_part_bytes).launch(grid=(i32_g, 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name
-    launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1}
+    launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1 if HKV == 1 else (1, 1)}  # as in kernel.py
     return launch
 
 
-def compile_combine(ql: int, heads: int, loads: int):
-    """Merge of ``compile_main``'s partials: a workgroup per (request, query position, ``heads`` heads); thread (head,
+def compile_combine(ql: int, heads: int, loads: int, kv_heads: int = 1):
+    """Merge of ``compile_main``'s partials: a workgroup per (problem, query position, ``heads`` heads); thread (head,
     group s, quad q) loads head dims 4 q .. 4 q + 3 of every ``8 / heads``-th slot from s, ``loads`` slots at a time,
     merges them in fp32 and a head's groups merge through LDS in group order; bf16 output rows."""
     assert HG % heads == 0
-    QL, HW, U = ql, heads, loads
+    QL, HW, U, HKV = ql, heads, loads, kv_heads
     THREADS = 256
     GR = THREADS // (32 * HW)
     PF = part_floats(QL)
     LSE0 = QL * HG * D
     name = f"swa_draft_block_bf16kv_gqa8_d128_merge_combine_r{QL}_h{HW}_u{U}"
+    name += "" if HKV == 1 else "_kv2"
 
     @fx.struct
     class Shared:
@@ -589,9 +602,10 @@ def compile_combine(ql: int, heads: int, loads: int):
         dq = tx % 32
         bx = fx.block_idx.x
         req = bx // (QL * (HG // HW))
+        rq, kvh = (req, None) if HKV == 1 else (req // HKV, req % HKV)  # ``req``: the problem
         t = (bx // (HG // HW)) % QL
         row = t * HG + (bx % (HG // HW)) * HW + hl
-        seq = fx.Int32(_global_i32_ptr(arg_seq)[req])
+        seq = fx.Int32(_global_i32_ptr(arg_seq)[rq])
         neg_inf = fx.Float32(float("-inf"))
         zero4 = Vec.filled(4, 0.0, fx.Float32)
         pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i32_part_bytes)
@@ -661,9 +675,9 @@ def compile_combine(ql: int, heads: int, loads: int):
                         x = x + fx.Float32(sh[hbase + (gg * 6 + 2 + e) * 32 + dq]) * wts[gg]
                     o.append(x * inv)
                 outr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_out, num_records_bytes=fx.Int64(i32_reqs * QL) * (HG * D * 2)
+                    arg_out, num_records_bytes=fx.Int64(i32_reqs * QL) * (HKV * HG * D * 2)
                 )
-                orow = ((req * QL + t) * HG + row % HG) * D
+                orow = (kv_row(rq * QL + t, kvh) * HG + row % HG) * D
                 o2 = Vec.from_elements([_pk_bf16(o[0], o[1]), _pk_bf16(o[2], o[3])], fx.Int32)
                 buffer_ops.buffer_store(o2, outr, (orow + 4 * dq) // 2)
 
@@ -671,7 +685,7 @@ def compile_combine(ql: int, heads: int, loads: int):
     def launch(arg_seq: fx.Int64, arg_part: fx.Int64, i32_part_bytes: fx.Int32, arg_out: fx.Int64, i32_reqs: fx.Int32,
                i32_g: fx.Int32, stream: fx.Stream):
         kernel(i32_reqs, i32_g, arg_seq, arg_part, i32_part_bytes, arg_out).launch(
-            grid=(i32_reqs * (QL * (HG // HW)), 1, 1), block=(THREADS, 1, 1), stream=stream
+            grid=(i32_reqs * (HKV * QL * (HG // HW)), 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 
     launch.kernel_name = name

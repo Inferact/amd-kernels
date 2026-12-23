@@ -6,8 +6,9 @@ The chunk loop, the split partials and the cross-lane helpers follow ``swa_decod
 operand mapping is new: the MFMA N dimension is 16 query rows = 2 positions x 8 heads (query tile c holds positions
 2 c, 2 c + 1), and K / V are bf16, so V^T is transposed in registers from 16-byte loads.
 
-A workgroup is one (request, split), 4 waves; the request's keys are cut in 32-key chunks, chunk i of the window
-goes to wave (i mod 4 S) of the request's 4 S waves. One wave step is one chunk for every query tile:
+A workgroup is one (request, KV head, split), 4 waves: KV head h (of 1 or 2) serves query heads 8 h .. 8 h + 7 from
+the pages ``h * head stride`` after the block's. The request's keys are cut in 32-key chunks, chunk i of the window
+goes to wave (i mod 4 S) of the (request, KV head)'s 4 S waves. One wave step is one chunk for every query tile:
 
   S^T = K Q^T      v_mfma_f32_16x16x32_bf16, A = K (16 keys x 32 dims), B = Q^T (from LDS, staged once)
   online softmax   fp32 (exp2, the score scale folded into one FMA), lane (n, g) holds keys 8 g .. 8 g + 7
@@ -100,14 +101,28 @@ def _sb():
     fx.rocdl.sched_barrier(0)
 
 
-def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: int):
-    """``ql`` query positions per request (1..8), ``splits`` workgroups per request, ``block_size`` tokens per page
-    (a multiple of 32)."""
-    assert 1 <= ql <= 8 and splits >= 1 and block_size % CH == 0 and window >= CH
-    QL, S, W, BS = ql, splits, window, block_size
+def wave_chunks(window: int, splits: int) -> int:
+    """The most chunks one wave attends: the window and the query block span one chunk more than they fill."""
+    return -(-(-(-(window + 8) // CH) + 1) // (splits * NW))
+
+
+def kv_row(row, kvh):
+    """``row`` of KV head ``kvh`` in the [rows * KV heads, 8, 128] view of q, the output and the partials."""
+    return row if kvh is None else row * 2 + kvh
+
+
+def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: int, kv_heads: int = 1):
+    """``ql`` query positions per request (1..8), ``splits`` workgroups per (request, KV head), ``block_size`` tokens
+    per page (a multiple of 32), ``kv_heads`` 1 or 2."""
+    assert 1 <= ql <= 8 and splits >= 1 and block_size % CH == 0 and window >= CH and kv_heads in (1, 2)
+    QL, S, W, BS, HKV = ql, splits, window, block_size, kv_heads
     QT = (QL + 1) // 2  # query tiles of 16 rows
     NWT = S * NW
+    # page registers (lane l of register h: the page of the wave's chunk 64 h + l); one KV head: the host's min_splits
+    NPG = 2 if HKV == 1 else -(-wave_chunks(W, S) // 64)
+    HeadB = fx.Constexpr[int] if HKV == 1 else fx.Int64  # one KV head: not a kernel argument
     name = f"swa_draft_block_bf16kv_gqa8_d128_w32k_r{QL}_s{S}_w{W}_p{BS}" + ("_c" if causal else "")
+    name += "" if HKV == 1 else "_kv2"
 
     @fx.struct
     class Shared:
@@ -120,12 +135,13 @@ def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: in
         i32_reqs: fx.Int32,
         i32_bt_s: fx.Int32,  # block-table row stride (elements)
         i32_page_b: fx.Int32,  # cache page stride (bytes)
+        i64_head_b: HeadB,  # cache KV-head stride (bytes)
         arg_seq: fx.Int64,  # [reqs] int32
         arg_bt: fx.Int64,  # [reqs, stride] int32
-        arg_q: fx.Int64,  # [reqs * QL, 8, 128] bf16
-        arg_cache: fx.Int64,  # [pages, 1, BS, 256] bf16 (K then V)
-        arg_out: fx.Int64,  # [reqs * QL, 8, 128] bf16 (S = 1)
-        arg_part: fx.Int64,  # S > 1: [reqs, S, QT, NDT + 1, 64, 4] fp32
+        arg_q: fx.Int64,  # [reqs * QL, 8 HKV, 128] bf16
+        arg_cache: fx.Int64,  # [pages, HKV, BS, 256] bf16 (K then V)
+        arg_out: fx.Int64,  # [reqs * QL, 8 HKV, 128] bf16 (S = 1)
+        arg_part: fx.Int64,  # S > 1: [reqs, HKV, S, QT, NDT + 1, 64, 4] fp32
         f32_c: fx.Float32,  # sm_scale * log2(e)
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
@@ -134,7 +150,9 @@ def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: in
         lane = tx % 64
         w = I(fx.rocdl.readfirstlane(T.i32, tx // 64))
         n, g = lane % 16, lane // 16
-        req = bx // S
+        req = bx // (HKV * S)
+        kvh = None if HKV == 1 else (bx // S) % HKV
+        cache = arg_cache if HKV == 1 else arg_cache + fx.Int64(kvh) * i64_head_b
         split = bx % S
         req_ok = req < i32_reqs
         reqc = req_ok.select(req, I(0))
@@ -153,10 +171,9 @@ def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: in
         n_my = (n_ch > gw).select((n_ch - gw + (NWT - 1)) // NWT, I(0))
         n_my = I(fx.rocdl.readfirstlane(T.i32, n_my))
 
-        # page of this wave's chunk ``lane`` and ``lane + 64``
         btr = buffer_ops.create_buffer_resource_from_addr(arg_bt, num_records_bytes=0x7FFFFFF0)
         pgs = []
-        for h in range_constexpr(2):
+        for h in range_constexpr(NPG):
             it_l = lane + 64 * h
             ok = it_l < n_my
             blk = ((c_first + gw + it_l * NWT) * CH) // BS
@@ -167,9 +184,10 @@ def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: in
             """This lane's K (2 tiles x 4 k-steps x 16 B) and V (8 keys x 16 B) dwords of the wave's chunk ``it``
             (past the wave's chunks: its first one, unused)."""
             itc = (it < n_my).select(it, I(0))
-            p0 = I(fx.rocdl.readlane(T.i32, pgs[0], itc % 64))
-            p1 = I(fx.rocdl.readlane(T.i32, pgs[1], itc % 64))
-            pg = (itc < 64).select(p0, p1)
+            ps = [I(fx.rocdl.readlane(T.i32, p, itc % 64)) for p in pgs]
+            pg = ps[0]
+            for h in range_constexpr(1, NPG):
+                pg = (itc < 64 * h).select(pg, ps[h])
             cc = c_first + gw + itc * NWT
             tok0 = (cc * CH) % BS
             valid = seq_len - (cc * CH - tok0)
@@ -177,7 +195,7 @@ def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: in
             valid = (valid < 0).select(I(0), valid)
             valid = I(fx.rocdl.readfirstlane(T.i32, valid))
             pr = buffer_ops.create_buffer_resource_from_addr(
-                arg_cache + fx.Int64(pg) * fx.Int64(i32_page_b), num_records_bytes=valid * TOK_B)
+                cache + fx.Int64(pg) * fx.Int64(i32_page_b), num_records_bytes=valid * TOK_B)
             raw = []
             for st in range_constexpr(2):
                 kr = tok0 + 8 * (n // 4) + 4 * st + n % 4
@@ -202,7 +220,7 @@ def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: in
             t_i = 2 * ci + (li % 16) // 8
             h_i = li % 8
             ok = (item < QT * NKS * 64) & (t_i < QL)
-            row = reqc * QL + ok.select(t_i, I(0))
+            row = kv_row(reqc * QL + ok.select(t_i, I(0)), kvh)
             qv = Vec(buffer_ops.buffer_load(qr, ((row * HG + h_i) * D + 32 * (li // 16) + 8 * ksi) // 2, vec_width=4,
                                             dtype=I))
             qv = Vec.from_elements([ok.select(I(qv[i]), I(0)) for i in range_constexpr(4)], I)
@@ -341,14 +359,14 @@ def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: in
                 if const_expr(S == 1):
                     inv = (l_tot > F(0.0)).select(F(1.0) / l_tot, F(0.0))
                     live = row_live[ci] & (qlen > 0)
-                    orow = (reqc * QL + 2 * ci + n // 8) * HG + n % 8
+                    orow = kv_row(reqc * QL + 2 * ci + n // 8, kvh) * HG + n % 8
                     # lane holds dims 8 (4 g + e) + dt: dims 32 g + 8 e .. + 8 contiguous over dt
                     for e in range_constexpr(4):
                         val = Vec.from_elements([_pk_bf16(acc[2 * j][e] * inv, acc[2 * j + 1][e] * inv)
                                                  for j in range_constexpr(4)], I)
                         buffer_ops.buffer_store(val, outr, (orow * D + 32 * g + 8 * e) // 2, mask=live)
                 else:
-                    pbase = ((reqc * S + split) * QT + ci) * (NDT + 1)
+                    pbase = ((kv_row(reqc, kvh) * S + split) * QT + ci) * (NDT + 1)
                     for dt in range_constexpr(NDT):
                         buffer_ops.buffer_store(acc[dt].bitcast(I), partr, ((pbase + dt) * 64 + lane) * 4,
                                                 mask=req_ok)
@@ -358,22 +376,23 @@ def compile_main(ql: int, splits: int, window: int, causal: bool, block_size: in
     @flyc.jit
     def launch(i32_reqs: fx.Int32, i32_bt_s: fx.Int32, i32_page_b: fx.Int32, arg_seq: fx.Int64, arg_bt: fx.Int64,
                arg_q: fx.Int64, arg_cache: fx.Int64, arg_out: fx.Int64, arg_part: fx.Int64, f32_c: fx.Float32,
-               i32_grid: fx.Int32, stream: fx.Stream):
-        kernel(i32_reqs, i32_bt_s, i32_page_b, arg_seq, arg_bt, arg_q, arg_cache, arg_out, arg_part, f32_c).launch(
-            grid=(i32_grid, 1, 1), block=(64 * NW, 1, 1), stream=stream)
+               i32_grid: fx.Int32, stream: fx.Stream, i64_head_b: HeadB = 0):
+        kernel(i32_reqs, i32_bt_s, i32_page_b, i64_head_b, arg_seq, arg_bt, arg_q, arg_cache, arg_out, arg_part,
+               f32_c).launch(grid=(i32_grid, 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name
-    # one wave per SIMD: O^T (32 registers per query tile) and two chunks' loads exceed 256 VGPRs
-    launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1}
+    # one wave per SIMD; (1, 1) also forbids two, with which the 3- and 4-row kernels return wrong softmax weights
+    launch.compile_hints = {**PRELOAD_HINTS, "waves_per_eu": 1 if HKV == 1 else (1, 1)}
     return launch
 
 
-def compile_combine(ql: int, splits: int):
-    """Merge the S partials of every (request, query tile, d-tile) in split order: one wave per (request, tile,
-    d-tile); lane (n, g) writes dims 8 (4 g + e) + dt of row n."""
-    QL, S = ql, splits
+def compile_combine(ql: int, splits: int, kv_heads: int = 1):
+    """Merge the S partials of every (request, KV head, query tile, d-tile) in split order: one wave each; lane
+    (n, g) writes dims 8 (4 g + e) + dt of row n."""
+    QL, S, HKV = ql, splits, kv_heads
     QT = (QL + 1) // 2
     name = f"swa_draft_block_bf16kv_gqa8_d128_w32k_combine_r{QL}_s{S}"
+    name += "" if HKV == 1 else "_kv2"
 
     @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def kernel(i32_reqs: fx.Int32, arg_seq: fx.Int64, arg_part: fx.Int64, arg_out: fx.Int64):
@@ -381,7 +400,8 @@ def compile_combine(ql: int, splits: int):
         bx = fx.block_idx.x
         dt = bx % NDT
         ci = (bx // NDT) % QT
-        req = bx // (NDT * QT)
+        req = bx // (NDT * QT * HKV)
+        kvh = None if HKV == 1 else (bx // (NDT * QT)) % HKV
         n, g = lane % 16, lane // 16
         neg_inf = F(float("-inf"))
         seqr = buffer_ops.create_buffer_resource_from_addr(arg_seq, num_records_bytes=0x7FFFFFF0)
@@ -390,7 +410,7 @@ def compile_combine(ql: int, splits: int):
         seq_len = I(buffer_ops.buffer_load(seqr, reqc, vec_width=1, dtype=I))
         live = req_ok & (seq_len >= QL) & ((2 * ci + n // 8) < QL)
         partr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=0x7FFFFFF0)
-        bases = [((reqc * S + sp) * QT + ci) * (NDT + 1) for sp in range_constexpr(S)]
+        bases = [((kv_row(reqc, kvh) * S + sp) * QT + ci) * (NDT + 1) for sp in range_constexpr(S)]
         mls = [Vec(buffer_ops.buffer_load(partr, ((b + NDT) * 64 + lane) * 4, vec_width=2, dtype=I)) for b in bases]
         parts = [Vec(buffer_ops.buffer_load(partr, ((b + dt) * 64 + lane) * 4, vec_width=4, dtype=I)).bitcast(F)
                  for b in bases]
@@ -407,7 +427,7 @@ def compile_combine(ql: int, splits: int):
             acc = acc + parts[sp] * Vec.filled(4, ws[sp], F)
         inv = (l_all > F(0.0)).select(F(1.0) / l_all, F(0.0))
         outr = buffer_ops.create_buffer_resource_from_addr(arg_out, num_records_bytes=0x7FFFFFF0)
-        orow = (reqc * QL + 2 * ci + n // 8) * HG + n % 8
+        orow = kv_row(reqc * QL + 2 * ci + n // 8, kvh) * HG + n % 8
         for e in range_constexpr(4):
             bf = Vec.from_elements([F(acc[e] * inv)], F).to(fx.BFloat16).bitcast(fx.Int16)
             buffer_ops.buffer_store(bf[0], outr, orow * D + 8 * (4 * g + e) + dt, mask=live)
