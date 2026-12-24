@@ -9,6 +9,7 @@ import torch
 from amd_kernels.warm_up import entry
 
 from . import kernel as _kernel
+from . import kernel_coalesced as _coalesced
 
 H, CHUNKS = _kernel.H, _kernel.CHUNKS
 MAX_ROWS = 4096
@@ -44,9 +45,22 @@ def _config(m: int) -> tuple[int, int, int]:
     return 1, ks, 8 if ks > 1 else 16
 
 
+def _coalesced_config(m: int, ident_pre: bool) -> tuple[int, int] | None:
+    """(splits, waves) of ``kernel_coalesced`` with a carried pre gate above 288 rows, else None (``kernel.py``); from
+    the 288-1024 row sweeps in ``benchmarks/norm/mhc_post_pre_rmsnorm_h5120``."""
+    if ident_pre or m <= 288:
+        return None
+    return (10, 8) if m <= 384 else (10, 4)
+
+
 @functools.cache
 def _kernel_exe(rt, ks, waves, has_post, ident_pre, quant, mean, repeat):
     return _kernel.compile_mhc_seam(rt, ks, waves, has_post, ident_pre, quant, mean, repeat)
+
+
+@functools.cache
+def _coalesced_exe(ks, waves, has_post, quant, mean, repeat):
+    return _coalesced.compile_mhc_seam_coalesced(ks, waves, has_post, quant, mean, repeat)
 
 
 def _run_compiled(exe, *args):
@@ -129,11 +143,17 @@ def _mhc_post_pre_rmsnorm(
     scale = torch.empty((m, H // 32), dtype=torch.uint8, device=dev) if quant else out
     mean = torch.empty((m, H), dtype=torch.bfloat16, device=dev) if aux_mean else None
     if m:
-        rt, ks, waves = _config(m)
-        part, ctrl = _scratch_for(dev, rt)
+        cc = _coalesced_config(m, ident)
+        if cc is not None:
+            part, ctrl = _scratch_for(dev, 1)
+            exe = _coalesced_exe(*cc, has_post, quant, mean is not None, sinkhorn_repeat)
+        else:
+            rt, ks, waves = _config(m)
+            part, ctrl = _scratch_for(dev, rt)
+            exe = _kernel_exe(rt, ks, waves, has_post, ident, quant, mean is not None, sinkhorn_repeat)
         p = lambda t: t.data_ptr()  # noqa: E731
         _run_compiled(
-            _kernel_exe(rt, ks, waves, has_post, ident, quant, mean is not None, sinkhorn_repeat),
+            exe,
             p(residual),
             p(fn_packed),
             p(sublayer_out) if has_post else p(residual),
@@ -174,7 +194,7 @@ def _mode(residual, fn_packed, hc_scale, hc_base, norm_weight, *, sublayer_out=N
 def _sizes(mode):
     seen = {}
     for m in range(16, MAX_ROWS + 1, 16):
-        seen.setdefault(_config(m), m)
+        seen.setdefault(_coalesced_config(m, mode[1]) or _config(m), m)
     return tuple(sorted(seen.values()))
 
 

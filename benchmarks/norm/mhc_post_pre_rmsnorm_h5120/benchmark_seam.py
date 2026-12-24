@@ -9,7 +9,7 @@ from aiter.ops.mhc import mhc_post
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import mhc_post_pre_rmsnorm, pack_gate_weight
 
 H, N, ROUNDS = 5120, 100, 5
-ROWS = (16, 32, 64, 128, 256, 384, 512, 768)
+ROWS = (16, 32, 64, 128, 256, 336, 384, 432, 512, 612, 720, 768)
 
 
 def graph_us(fn, stream):
@@ -48,17 +48,20 @@ def main():
         y = [torch.randn(m, H, device=dev).bfloat16() for _ in range(N)]
         pm, pre = torch.rand(m, 4, device=dev), torch.rand(m, 4, device=dev)
         cm = torch.softmax(torch.randn(m, 4, 4, device=dev), -1)
-        for mode in ("bf16", "mxfp8", "mxfp8+aux"):
+        for mode in ("bf16", "mxfp8", "mxfp8+aux", "nopost"):
             aux = mode.endswith("aux")
+            post = mode != "nopost"
+            pk = dict(sublayer_out=y, post_mix=pm, comb_mix=cm) if post else {}
 
             def ours(i):
-                mhc_post_pre_rmsnorm(R[i], fnp, sc, base, w, pre_mix=pre, sublayer_out=y[i], post_mix=pm, comb_mix=cm,
-                                     quant=mode != "bf16", aux_mean=aux, **kw)
+                mhc_post_pre_rmsnorm(R[i], fnp, sc, base, w, pre_mix=pre, quant=mode != "bf16", aux_mean=aux, **kw,
+                                     **{k: v[i] if k == "sublayer_out" else v for k, v in pk.items()})
 
             def theirs(i):
-                out = mega_mhc(R[i], fnb, sc, base, 1e-6, 1e-6, 1e-6, 1.5, 20, pre, y[i], pm, cm, w, 1e-6,
-                               residual_out=torch.empty_like(R[i]), w_preshuffle_bf16=True,
-                               out_dtype="bf16" if mode == "bf16" else "mxfp8")
+                hk = dict(sublayer_out=y[i], post_layer_mix=pm, comb_res_mix=cm, residual_out=torch.empty_like(R[i]))
+                out = mega_mhc(R[i], fnb, sc, base, 1e-6, 1e-6, 1e-6, 1.5, 20, pre, norm_weight=w, norm_eps=1e-6,
+                               w_preshuffle_bf16=True, out_dtype="bf16" if mode == "bf16" else "mxfp8",
+                               **(hk if post else {}))
                 if aux:
                     r = torch.empty_like(R[i])
                     mhc_post(r, y[i], R[i], pm, cm)

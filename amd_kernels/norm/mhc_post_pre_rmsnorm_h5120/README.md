@@ -8,7 +8,9 @@ carried pre gate, and the RMSNorm of the collapse. `reference.py` is the contrac
 tolerance); AITER's HIP `mega_mhc` agrees with it to cosine >= 0.9999997 on every output. The projection multiplies bf16
 `R'` by `fn` split into bf16 hi + lo (`pack_gate_weight`, once at load time), fp32 accumulation; reductions have a fixed
 order, so repeated calls are bitwise identical. Rows m <= 4096 (tuned at 16 ... 768). No post-mix (`sublayer_out`
-absent) and no carried gate (`pre_mix` absent: stream 0) are variants.
+absent) and no carried gate (`pre_mix` absent: stream 0) are variants. With a carried gate above 288 rows
+`kernel_coalesced.py` serves (whole rows per wave); against `kernel.py` its new residual and MXFP8 scales are bitwise,
+the gates within 3e-6 and the layer input within one bf16 ulp (another summation order of the rstd).
 
 Outputs: new residual bf16, `post [m,4,1]`, `comb [m,4,4]`, `next_pre [m,4]` (fp32, the next seam's gates) and the
 normed bf16 `layer_input`. `quant=True` adds, in the same launch, MXFP8 codes e4m3 `[m,5120]` and row-major E8M0
@@ -27,26 +29,32 @@ standalone post + mean launches (the last one comes from `norm/mhc_post_collapse
 - `pack_gate_weight`: `fn` -> the kernel's B operands, once per layer weight.
 - `warmup_mhc_post_pre_rmsnorm`: compiles every variant.
 
-Dispatch: `host._config` picks (splits, waves) by row count.
+Dispatch: `host._coalesced_config` (carried gate, above 288 rows) and `host._config` pick the kernel and its (splits,
+waves) by row count.
 
 ## Performance
 
 One MI355X, shared with other jobs. Graphs of 100 distinct inputs, five replays, rounds A B B A, median us. Baseline:
-AITER `mega_mhc` (one HIP launch; `mxfp8` is its fused MXFP8 mode; `+aux` adds `mhc_post` and `mean` launches).
+AITER `mega_mhc` (one HIP launch; `mxfp8` is its fused MXFP8 mode; `+aux` adds `mhc_post` and `mean` launches; no-post:
+`mxfp8` without the post-mix).
 
-| rows | bf16 HIP | bf16 here | MXFP8 HIP | MXFP8 here | +aux HIP | +aux here |
-|---:|---:|---:|---:|---:|---:|---:|
-| 16 | 8.82 | 8.50 | 8.95 | 8.75 | 15.36 | 9.20 |
-| 32 | 9.55 | 8.73 | 9.65 | 8.94 | 16.52 | 9.31 |
-| 64 | 9.82 | 9.17 | 10.02 | 9.38 | 17.71 | 9.84 |
-| 128 | 10.17 | 9.33 | 10.28 | 9.54 | 19.30 | 10.07 |
-| 256 | 14.48 | 11.78 | 14.73 | 12.08 | 25.86 | 12.64 |
-| 384 | 15.82 | 16.02 | 16.29 | 16.39 | 29.99 | 19.54 |
-| 512 | 19.00 | 21.25 | 19.51 | 22.25 | 35.21 | 24.04 |
-| 768 | 28.64 | 29.44 | 29.45 | 31.16 | 50.67 | 32.52 |
+| rows | bf16 HIP | bf16 here | MXFP8 HIP | MXFP8 here | +aux HIP | +aux here | no-post HIP | no-post here |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 7.87 | 8.38 | 7.85 | 8.82 | 14.06 | 8.99 | 7.81 | 6.97 |
+| 64 | 8.71 | 9.09 | 8.73 | 9.53 | 16.74 | 10.14 | 8.21 | 7.61 |
+| 128 | 10.06 | 9.26 | 10.14 | 9.71 | 19.50 | 10.30 | 8.51 | 8.18 |
+| 256 | 11.13 | 12.31 | 11.67 | 12.34 | 23.12 | 12.76 | 9.39 | 9.66 |
+| 336 | 15.00 | 13.40 | 15.37 | 13.67 | 28.62 | 14.66 | 11.52 | 10.52 |
+| 384 | 15.52 | 13.66 | 15.87 | 13.94 | 30.30 | 14.98 | 11.85 | 10.75 |
+| 432 | 18.24 | 19.16 | 18.70 | 19.73 | 34.01 | 20.96 | 13.12 | 14.56 |
+| 512 | 18.76 | 19.33 | 19.16 | 19.95 | 35.88 | 21.06 | 13.49 | 14.95 |
+| 612 | 24.27 | 19.93 | 24.72 | 20.59 | 43.52 | 21.57 | 16.81 | 15.42 |
+| 720 | 24.99 | 20.66 | 25.35 | 21.25 | 47.07 | 22.31 | 17.14 | 16.79 |
+| 768 | 25.17 | 20.76 | 25.93 | 21.37 | 47.88 | 22.50 | 17.23 | 16.93 |
 
-Faster up to 256 rows (3-19%), level at 384, slower at 512 and 768 (5-12%); +aux is faster at every size (the baseline
-needs two more launches). HBM floor at 8 TB/s: 0.2 us at 16 rows, 9.8 us at 768 (79 MB); graph-node floor about 2.6 us.
+Above 288 rows (`kernel_coalesced.py`) faster at 336-384 and 612-768 rows (9-19 % with the MXFP8 output), slower at
+432-512 (3-5 %); +aux is faster at every size (the baseline needs two more launches). HBM floor at 8 TB/s: 0.2 us at 16
+rows, 9.8 us at 768 (79 MB); graph-node floor about 2.6 us.
 
 ## Tests
 
@@ -56,5 +64,6 @@ python3 benchmarks/norm/mhc_post_pre_rmsnorm_h5120/benchmark_seam.py
 ```
 
 Rows 1 ... 4096 (every dispatch bucket and a partial block), the variants against `reference.py` (per-row cosine
->= 0.99999, MXFP8 codes and bytes exact against the bf16 output), repeat bitwise, zero rows, poisoned graph outputs
-with changed inputs, warm-up coverage (no compile afterwards), dispatch bounds.
+>= 0.99999, MXFP8 codes and bytes exact against the bf16 output), repeat bitwise, `kernel_coalesced.py` against
+`kernel.py`, zero rows, poisoned graph outputs with changed inputs, warm-up coverage (no compile afterwards), dispatch
+bounds.
