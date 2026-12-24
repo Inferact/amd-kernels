@@ -27,6 +27,8 @@ the swap keeps those reads free of bank conflicts. In the fused launch up to 256
 that ReLU² zeroes: a GEMM1 tile writes its block's live mask (a bit per intermediate column with a nonzero code in some
 row of the block) write-through before its ready count, and a GEMM2 tile turns the weight DMA of each dead K row into
 an out-of-range load with the same instructions. That LDS slot keeps stale finite codes, which multiply exact zeros.
+With the skip, a GEMM2 workgroup also reads each activation row once: its waves DMA two K steps at a time into a second,
+``A_STAGES``-stage LDS ring under the weight ring's marks and barriers, where each wave would otherwise load all of it.
 
 ``compile_experts`` runs the three in one launch: workgroups [0, N1) are GEMM1 tiles, then GEMM2 tiles, then
 ``COMBINE_WGS`` combine workgroups of ``cw`` tokens, so a GEMM2 tile starts on the CUs GEMM1 leaves while its last
@@ -59,6 +61,7 @@ from amd_kernels.warm_up import launcher
 H, I, E, TOPK = 8192, 4096, 32, 8  # E: the tuned default of the local expert count (EPLB: up to NE_MAX)
 NE_MAX = 64  # the sort's wave scan holds 64 experts (one per lane); routes elsewhere count in slot NE_MAX
 KT1, KT2 = H // 128, I // 128  # 128-K MFMA steps of GEMM1 / GEMM2
+A_STAGES = 3  # GEMM2's activation ring beside the weight ring (``skip``), two K steps a stage
 THREADS = 256
 SC1 = 16  # cache policy bit: device-scope (write-through) stores
 READY_STRIDE = 256  # bytes between two blocks' counters (ready count, then consumer count)
@@ -579,7 +582,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
     st_kw = {"cache_modifier": SC1} if signal else {}
     assert w2r in (0, 1) and (not w2r or (tn in (256, 512) and nbw >= 2 and (nbuf == 0 or apipe)))
     # skip: the dead K rows of GEMM1's live mask (after the rows of ``A``) load out of range (module docstring)
-    assert not skip or (w2r and nbuf == 0 and bm == 16 and signal and tn == 256)
+    assert not skip or (w2r and nbuf == 0 and bm == 16 and signal and tn == 256 and nbw <= 5)  # nbw: A_STAGES' reach
     if w2r and nbuf:
         nbw = nbuf  # the weight stages share the activation ring's stages, marks and barriers
     w_off = nbuf * pitch + (sc_bytes if nbuf else 0)  # LDS offset of the weight ring (w2r)
@@ -590,7 +593,8 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
         n_wdma = 2 * cpr // nwv  # DMAs per wave and stage (64 lanes x 16 bytes each)
         rows_j = 64 * nwv // cpr  # K rows one DMA round covers
         assert ni % 2 == 0 and n_wdma * nwv * 1024 == wv_bytes and rows_j * cpr * 16 == 1024 * nwv
-        lds = max(lds, w_off + nbw * wv_bytes)
+        a_off = w_off + nbw * wv_bytes  # LDS offset of the activation ring (skip): 16 rows x 256 K bytes a stage
+        lds = max(lds, a_off + A_STAGES * 4096 if skip else a_off)
 
     @flyc.jit
     def tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows, nmb, ready, done):
@@ -688,6 +692,16 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                         _dma(wr, st + (wi + nwv * j) * 1024, src,
                              t * (128 * (W2R_SLICE // 2)) + j * rows_j * (W2R_SLICE // 2), aux=wcm)
 
+                def issue_a(t):
+                    # the four waves bring the activation codes of K steps t and t + 1, 1 KB each
+                    if const_expr(t % 2 == 0):
+                        _dma(ar, base + a_off + (t // 2 % A_STAGES) * 4096 + wave * 1024,
+                             mb * (KT2 * 2048) + wave * 1024 + lane * 16, t * 2048)
+
+                def lds_a(k):
+                    st = base + a_off + (k // 2 % A_STAGES) * 4096 + (k % 2) * 2048
+                    return _lds_load8(st, lane * 16, 1024 + lane * 16)
+
                 def lds_w(k):
                     st = stage_base(k)
                     out = []
@@ -716,7 +730,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
             def load_a(k):
                 if const_expr(nbuf):
                     return None, None
-                aa = [_load8(ar, ad[mi], k * 2048, 1024) for mi in range_constexpr(mr)]
+                aa = None if const_expr(skip) else [_load8(ar, ad[mi], k * 2048, 1024) for mi in range_constexpr(mr)]
                 sa = [_load_u8(sr, sd[mi] * 4 + q16, k * 64) for mi in range_constexpr(mr)]
                 return aa, sa
 
@@ -748,8 +762,12 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                     _raw(_tensor_addr(A) + fx.Int64(rows) * I + fx.Int64(mb) * ((I // 32) * 4)),
                     num_records_bytes=(I // 32) * 4)
                 mv[0] = Vec(buffer_ops.buffer_load(mskr, lane * 2, vec_width=2, dtype=fx.Int32))
+                for t in range_constexpr(npre):
+                    issue_a(t)
+                fx.rocdl.asyncmark()
                 for t in range_constexpr(npre, min(nbw - 1, KT2)):
                     issue_w(t, masked=True)
+                    issue_a(t)
                     fx.rocdl.asyncmark()
             if const_expr(nbuf):
                 for t in range_constexpr(nbuf - 1):
@@ -760,7 +778,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 st = base + (k % nbuf) * pitch
                 return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
 
-            wnext = [None]
+            wnext, anext = [None], [None]
             if const_expr(apipe):
                 fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1))
                 fx.gpu.barrier()
@@ -772,8 +790,12 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 fx.rocdl.wait_asyncmark(min(nbw - 2, KT2 - 1))
                 fx.gpu.barrier()
                 wnext[0] = lds_w(0)
+                if const_expr(skip):
+                    anext[0] = lds_a(0)
                 if const_expr(nbw - 1 < KT2):
                     issue_w(nbw - 1, masked=skip)
+                    if const_expr(skip):
+                        issue_a(nbw - 1)
                     fx.rocdl.asyncmark()
             for k in range_constexpr(KT2):
                 if const_expr(nbuf and not apipe):
@@ -786,7 +808,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                         wring.append(load_w(k + pf))
                     aring.append(load_a(k + pf))
                 if const_expr(w2r):
-                    bb, sb = wnext[0], sring.pop(0)
+                    bb, sb, acur = wnext[0], sring.pop(0), anext[0]
                     if const_expr(not apipe and k + 1 < KT2):
                         # step k + 1's stage has landed in every wave, and every wave has read step k's slot (its
                         # fragments are in registers) before the slot is refilled with step k + nbw
@@ -794,12 +816,18 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                         fx.rocdl.s_waitcnt(lgkmcnt=0)
                         fx.gpu.barrier()
                         wnext[0] = lds_w(k + 1)
+                        if const_expr(skip):
+                            anext[0] = lds_a(k + 1)
                         if const_expr(k + nbw < KT2):
                             issue_w(k + nbw, masked=skip)
+                            if const_expr(skip):
+                                issue_a(k + nbw)
                             fx.rocdl.asyncmark()
                 else:
                     bb, sb = wring.pop(0)
                 aa, sa = aring.pop(0)
+                if const_expr(skip):
+                    aa = [acur]
                 if const_expr(nbuf):
                     sa = lds_sa(k)
                 if const_expr(apipe):

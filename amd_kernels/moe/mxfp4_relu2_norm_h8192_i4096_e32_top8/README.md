@@ -46,6 +46,14 @@ replay of one layer (1.14 GB of weights, past the MALL; `benchmark_experts.py`),
 | uniform | 229.9 | 233.1 | 284.0 | 377.3 | 635.7 | 1164.2 | 2256.9 |
 | skewed | 238.4 | 228.8 | 273.5 | 373.2 | 654.5 | 755.6 | 1998.1 |
 
+Row layout with three quarters of each expert's intermediate rows dead (`benchmark_experts.py --w2-rows --dead 0.75`,
+`--dist uniform` / `skew`):
+
+| T tokens | 28 | 56 | 112 | 216 |
+|---|---|---|---|---|
+| uniform | 86.3 | 125.8 | 137.9 | 146.9 |
+| skewed | 72.6 | 86.5 | 134.4 | 162.9 |
+
 Limits: up to T 448 the HBM weight stream (35.6 MB per expert); T 72 uniform reads 28 experts (1.0 GB) at 6.0 TB/s,
 88% of the 6.9 TB/s pure-read ceiling of this GPU; the rest is the GEMM1 -> GEMM2 hand-off and the combine tail. At
 T 2048 the prefill launches stream the 1.14 GB of weights at 4.6 TB/s; from T 8192 the GEMMs run at 2.3-2.4 PFLOP/s,
