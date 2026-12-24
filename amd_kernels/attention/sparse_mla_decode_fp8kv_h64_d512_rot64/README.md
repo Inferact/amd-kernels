@@ -31,21 +31,23 @@ request), A B B A, two passes, us; baseline AITER Triton `sparse_mla_fwd` + cast
 
 | T | AITER us | ours us | x | p_terms=1 us | x |
 |---|---|---|---|---|---|
-| 16 | 17.2 | 13.8 | 1.25 | 12.8 | 1.35 |
-| 32 | 18.7 | 14.3 | 1.31 | 13.3 | 1.41 |
-| 48 | 18.9 | 14.5 | 1.31 | 13.4 | 1.41 |
-| 64 | 20.7 | 14.6 | 1.42 | 13.5 | 1.53 |
-| 96 | 21.1 | 15.4 | 1.37 | 14.9 | 1.41 |
-| 128 | 21.5 | 15.7 | 1.37 | 15.2 | 1.42 |
-| 192 | 27.3 | 22.6 | 1.21 | 20.8 | 1.31 |
-| 256 | 28.3 | 24.1 | 1.17 | 21.6 | 1.31 |
-| 384 | 45.5 | 41.2 | 1.10 | 37.4 | 1.22 |
-| 512 | 53.6 | 45.0 | 1.19 | 40.4 | 1.33 |
-| 768 | 77.9 | 66.7 | 1.17 | 58.0 | 1.34 |
+| 16 | 17.2 | 12.8 | 1.34 | 12.3 | 1.41 |
+| 32 | 18.7 | 13.4 | 1.40 | 12.8 | 1.46 |
+| 48 | 18.9 | 13.5 | 1.40 | 12.9 | 1.46 |
+| 64 | 20.7 | 13.6 | 1.52 | 13.0 | 1.59 |
+| 96 | 21.0 | 15.3 | 1.37 | 15.0 | 1.40 |
+| 128 | 21.5 | 15.7 | 1.37 | 15.4 | 1.40 |
+| 192 | 27.3 | 21.3 | 1.28 | 19.7 | 1.39 |
+| 256 | 28.3 | 23.1 | 1.23 | 21.2 | 1.34 |
+| 384 | 45.5 | 39.9 | 1.14 | 35.9 | 1.27 |
+| 512 | 53.5 | 43.4 | 1.23 | 38.6 | 1.39 |
+| 768 | 78.0 | 63.6 | 1.23 | 55.8 | 1.40 |
 
-At T = 768 the key-tile loop runs at the measured L2 / MALL -> LDS row-gather ceiling (5.57 TB/s, 1.45 us per 32 KB
-tile); the whole kernel reaches 68% of it (3.8 TB/s) because every row pays its prologue and epilogue (FP8 MFMA 24-36%,
-HBM 31%: neither binds).
+Where the time goes (s_memrealtime phase stamps, 432 rows, hg 64, 2 rows a workgroup): a 64-key tile takes 1.3-1.4 us,
+about twice its MFMA or LDS time (~0.65 us each); the QK wave's chain is critical (S ready 0.52 us, then the softmax
+0.58 us, serially). The key loop is not bound by the KV gather: L2-resident keys are only 4% faster than cold 1 GiB
+pools. A row's fixed cost is 9-11 us: the cold chain indptr -> list -> first tile (~5 us), the epilogue (~2.5 us) and,
+at two or more rows a workgroup, the next row's start.
 
 ## Tests
 ```bash
