@@ -26,6 +26,11 @@ those of ``kernel.py``. What this file does differently:
 - hg = 64 is persistent: a workgroup runs its units (rows ``j + k wgs`` of its XCD's chunk) one after the other, the
   ids list is double buffered in LDS, and the next unit's first two tiles load right after the last tile's barrier
   while the epilogue runs. The next unit's indptr entries pass in ``rec`` (LDS).
+- Epilogue cost: a block without RoPE is quantized from its bf16 pairs (the |x| max as an unsigned max of the bf16
+  bit patterns, x * 2^k -> e4m3 by ``v_cvt_scalef32_pk_fp8_bf16``: the same bytes as the fp32 path at a third of the
+  VALU); at hg = 64 the two RoPE tasks run on different SIMDs; the sink is first used after the key loop's last DMA
+  wait, so its load does not make the PV waves wait (in order) for the previous unit's stores and the next unit's
+  tile DMAs at the unit start.
 """
 
 from types import SimpleNamespace
@@ -53,6 +58,17 @@ OSTAGE = 2 * TILE_B  # the bf16 rows O / sum of the epilogue sit in the ring's s
 SLACK = 3.0  # log2 headroom of the first reference: later tiles rarely exceed it
 
 
+def _pk_max_u16(a, b):
+    return fx.Int32(_llvm.inline_asm(T.i32, [fx.as_ir_value(fx.Int32(a)), fx.as_ir_value(fx.Int32(b))],
+                                     "v_pk_max_u16 $0, $1, $2", "=v,v,v", has_side_effects=False))
+
+
+def _opaque_f32(x):
+    """A copy the compiler cannot move or see through: the first use of a load (and its vmcnt wait) stays here."""
+    return fx.Float32(_llvm.inline_asm(T.f32, [fx.as_ir_value(fx.Float32(x))], "v_mov_b32 $0, $1", "=v,v",
+                                       has_side_effects=True))
+
+
 def _dma16(src, dst):
     _rocdl_ods.global_load_async_lds(src, dst, 16, 0, aux=_ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0))
 
@@ -74,6 +90,12 @@ def compile_sparse_mla_decode_hg(
     NWV = NQW + NPW
     NTASK = 8 * max(1, HG // 32)  # epilogue tasks: 2 blocks of 32 dims of 32 heads
     COLTERM = HG == 16 and p_terms == 2
+    # epilogue tasks of wave w (round i: TASKS[w][i]); at 12 waves the RoPE tasks 7 and 15 would both run on SIMD 3
+    # (waves 7 and 3): wave 2 takes task 15 (and wave 3 task 14)
+    TASKS = [[w + NWV * i for i in range(-(-NTASK // NWV)) if w + NWV * i < NTASK] for w in range(NWV)]
+    if NWV == 12 and NTASK == 16:
+        TASKS[2][1], TASKS[3][1] = TASKS[3][1], TASKS[2][1]
+    ROPE_WS = [w for w in range(NWV) if any(t % 8 == 7 for t in TASKS[w])]
     PV_TERMS = 1 if COLTERM else p_terms
     P_ROWS = p_terms * HG if HG >= 32 else 32
     P_BUF = P_ROWS * PPITCH
@@ -521,7 +543,7 @@ def compile_sparse_mla_decode_hg(
 
             def finalize(acc_f, m_f, l_f):
                 """O / (sum + sink) of this PV wave's dims, as bf16 rows (global, bf16 mode) or staged in LDS."""
-                rv = ks / (l_f + _exp2(sink2 - m_f + PQ))
+                rv = ks / (l_f + _exp2(sink2 * LOG2E - m_f + PQ))
                 if const_expr(COLTERM):
                     comb = []
                     for d in range_constexpr(4):
@@ -592,38 +614,8 @@ def compile_sparse_mla_decode_hg(
                     arg_osc, num_records_bytes=fx.Int64(i32_T) * fx.Int64(H * D // 32)
                 )
 
-                def task(t):
-                    blk = 2 * (t % 8) + lane % 2
-                    head = lane // 2 + 32 * (t // 8)
-                    base = lds_kv + OSTAGE + head * 1024 + 128 * (t % 8)
-                    t8 = (4 * (lane % 2)) ^ (head & 7)
-                    dws = []
-                    for j in range_constexpr(4):
-                        v4 = _ld128(base + 16 * (t8 ^ j))
-                        dws += [v4[0], v4[1], v4[2], v4[3]]
-                    vals = []
-                    for j in range_constexpr(16):
-                        vals += [_as_f32(fx.Int32(dws[j]) << 16), _as_f32(fx.Int32(dws[j]) & fx.Int32(-65536))]
-                    if t % 8 == 7:
-                        rot = []
-                        for i in range_constexpr(16):
-                            ev, od = vals[2 * i], vals[2 * i + 1]
-                            rot += [
-                                fx.math.fma(ev, cs_vals[i], od * cs_vals[16 + i]),
-                                fx.math.fma(od, cs_vals[i], -(ev * cs_vals[16 + i])),
-                            ]
-                        vals = rot
-                    amax = fx.Float32(TINY_F32)
-                    for i in range_constexpr(32):
-                        amax = _maxf_nn(amax, _as_f32(_bits(vals[i]) & fx.Int32(0x7FFFFFFF)))
-                    sbf = fx.math.ceil(fx.math.log2(amax / fx.Float32(448.0))) + fx.Float32(127.0)
-                    sbf = fx.arith.minimumf(fx.arith.maximumf(sbf, fx.Float32(0.0)), fx.Float32(254.0))
-                    rs = fx.Float32(fx.math.exp2(fx.Float32(127.0) - sbf))
+                def store(dw8, sbf, blk, head):
                     ok = head < HG
-                    dw8 = [
-                        _pack4_fp8(vals[4 * a] * rs, vals[4 * a + 1] * rs, vals[4 * a + 2] * rs, vals[4 * a + 3] * rs)
-                        for a in range_constexpr(8)
-                    ]
                     off = ((rowc * H + head_base + head) * D + blk * 32) // 4
                     buffer_ops.buffer_store(Vec.from_elements(dw8[0:4], fx.Int32), ocr, off, mask=ok)
                     buffer_ops.buffer_store(Vec.from_elements(dw8[4:8], fx.Int32), ocr, off + 4, mask=ok)
@@ -634,26 +626,86 @@ def compile_sparse_mla_decode_hg(
                         mask=ok,
                     )
 
+                def task_bf16(dws, blk, head):
+                    """A block without RoPE (its values are the bf16 rows): |x| max as an unsigned max of the bf16 bit
+                    patterns, e4m3 codes by the scaled convert of the bf16 pairs (division by 2^(sbf - 127): the bytes of
+                    the fp32 path ``x * 2^(127 - sbf)``)."""
+                    m = [fx.Int32(dws[j]) & fx.Int32(0x7FFF7FFF) for j in range_constexpr(16)]
+                    for _ in range_constexpr(4):
+                        m = [_pk_max_u16(m[2 * i], m[2 * i + 1]) for i in range_constexpr(len(m) // 2)]
+                    hi16 = m[0] >> 16
+                    lo16 = m[0] & fx.Int32(0xFFFF)
+                    amax = _maxf_nn(fx.Float32(TINY_F32), _as_f32((hi16 > lo16).select(hi16, lo16) << 16))
+                    sbf = fx.math.ceil(fx.math.log2(amax / fx.Float32(448.0))) + fx.Float32(127.0)
+                    sbf = fx.arith.minimumf(fx.arith.maximumf(sbf, fx.Float32(0.0)), fx.Float32(254.0))
+                    sc = fx.Float32(fx.math.exp2(sbf - fx.Float32(127.0)))
+                    dw8 = []
+                    for a in range_constexpr(8):
+                        p_ = _llvm.mlir_undef(Vec.make_type(2, fx.Int16))
+                        for k in range_constexpr(2):
+                            src = Vec.from_elements([fx.Int32(dws[2 * a + k])], fx.Int32).bitcast(fx.BFloat16)
+                            p_ = _rocdl_ods.cvt_scalef32_pk_fp8_bf16(
+                                Vec.make_type(2, fx.Int16), p_, fx.as_ir_value(src), fx.as_ir_value(sc), k == 1
+                            )
+                        dw8.append(fx.Int32(Vec(p_).bitcast(fx.Int32)[0]))
+                    store(dw8, sbf, blk, head)
+
+                def task(t):
+                    blk = 2 * (t % 8) + lane % 2
+                    head = lane // 2 + 32 * (t // 8)
+                    base = lds_kv + OSTAGE + head * 1024 + 128 * (t % 8)
+                    t8 = (4 * (lane % 2)) ^ (head & 7)
+                    dws = []
+                    for j in range_constexpr(4):
+                        v4 = _ld128(base + 16 * (t8 ^ j))
+                        dws += [v4[0], v4[1], v4[2], v4[3]]
+                    if t % 8 != 7:
+                        task_bf16(dws, blk, head)
+                    else:
+                        task_rope(dws, blk, head)
+
+                def task_rope(dws, blk, head):
+                    """Blocks 14 / 15: the inverse RoPE in fp32, then the fp32 quantization."""
+                    vals = []
+                    for j in range_constexpr(16):
+                        vals += [_as_f32(fx.Int32(dws[j]) << 16), _as_f32(fx.Int32(dws[j]) & fx.Int32(-65536))]
+                    rot = []
+                    for i in range_constexpr(16):
+                        ev, od = vals[2 * i], vals[2 * i + 1]
+                        rot += [
+                            fx.math.fma(ev, cs_vals[i], od * cs_vals[16 + i]),
+                            fx.math.fma(od, cs_vals[i], -(ev * cs_vals[16 + i])),
+                        ]
+                    vals = rot
+                    amax = fx.Float32(TINY_F32)
+                    for i in range_constexpr(32):
+                        amax = _maxf_nn(amax, _as_f32(_bits(vals[i]) & fx.Int32(0x7FFFFFFF)))
+                    sbf = fx.math.ceil(fx.math.log2(amax / fx.Float32(448.0))) + fx.Float32(127.0)
+                    sbf = fx.arith.minimumf(fx.arith.maximumf(sbf, fx.Float32(0.0)), fx.Float32(254.0))
+                    rs = fx.Float32(fx.math.exp2(fx.Float32(127.0) - sbf))
+                    dw8 = [
+                        _pack4_fp8(vals[4 * a] * rs, vals[4 * a + 1] * rs, vals[4 * a + 2] * rs, vals[4 * a + 3] * rs)
+                        for a in range_constexpr(8)
+                    ]
+                    store(dw8, sbf, blk, head)
+
                 for i_ in range_constexpr(-(-NTASK // NWV)):
                     if w8 + NWV * i_ < NTASK:
-                        task(w8 + NWV * i_)
+                        t_ = w8 + NWV * i_
+                        for w_ in range_constexpr(NWV):
+                            if const_expr(i_ < len(TASKS[w_]) and TASKS[w_][i_] != w_ + NWV * i_):
+                                t_ = (w8 == w_).select(fx.Int32(TASKS[w_][i_]), t_)
+                        task(t_)
 
-            rope_wave = (w8 == 7) | ((w8 == 3) & (NTASK > NWV))  # the waves whose tasks quantize dims 448..511
-            sink2 = fx.Float32(0.0)
+            rope_wave = w8 == ROPE_WS[0]  # the waves whose tasks quantize dims 448..511
+            for w_ in ROPE_WS[1:]:
+                rope_wave = rope_wave | (w8 == w_)
             cs_vals = [fx.Float32(0.0) for _ in range_constexpr(32)]
-            if not isq:
-                sink2 = (
-                    fx.Float32(
-                        _llvm.load(
-                            T.f32,
-                            _g_ptr(
-                                arg_sink + fx.Int64(head_base + ((l32 % 16) if HG == 16 else (32 * ht0 + l32))) * 4
-                            ),
-                            alignment=4,
-                        )
-                    )
-                    * LOG2E
-                )
+            # every wave loads a sink (the QK waves' is unused) outside any branch: its first use is after the key loop's
+            # last DMA wait (``_opaque_f32`` below), so the in-order vmcnt wait for it costs nothing
+            wps_ = (w8 - NQW + NWV) % NWV % NPW
+            sink_head = (l32 % 16) if HG == 16 else (32 * ((wps_ // 4) if NPW == 8 else 0) + l32)
+            sink2 = fx.Float32(_llvm.load(T.f32, _g_ptr(arg_sink + fx.Int64(head_base + sink_head) * 4), alignment=4))
             init_acc = [zero16 for _ in range_constexpr(4)]
             m_f = neg_inf
             l_f = fx.Float32(0.0)
@@ -797,6 +849,7 @@ def compile_sparse_mla_decode_hg(
                     else:
                         acc_f = pv_first(fx.Int32(0), fx.Int32(0))
                     wait_dma(0)
+                sink2 = _opaque_f32(sink2)
                 if const_expr(PERSIST):
                     ptrs_n = unit_ptrs_fin(raw_n)
                     info_n = unit_info(geom_n, ptrs_n)
