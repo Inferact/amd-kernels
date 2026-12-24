@@ -31,12 +31,14 @@ tokens); a workgroup claims its next item of the own queue while it runs the cur
 of an XCD whose queue ran dry); a workgroup whose own queue is empty takes from the queue with the most items left.
 Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started workgroup
 never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
-and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
-finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 8-wave
-tiers spread over every thread of the launch): the six slots in slot order, one bf16 rounding, no atomics into outputs.
-The last workgroup to retire resets the counters (a two-level ticket). A call ends only after every rank's GEMM2
-finished, so no rank starts the next call's dispatch while a peer still reads its arena; a call needs no fences (every
-cross-rank store is a system-scope write-through store whose completion is waited for before its flag).
+and stores them in 16-byte write-through stores into the token owner's inbox, and retires once they completed (with the
+MXFP8 return in the 128-row tier the workgroup's next routed GEMM2 tile waits for them after its K loop, ``DRET_BM``);
+the last block adds 1 to this rank's finish counter on every rank. Once every rank's finish counter arrived, the combine
+reduces the tokens (in the 8-wave tiers spread over every thread of the launch): the six slots in slot order, one bf16
+rounding, no atomics into outputs. The last workgroup to retire resets the counters (a two-level ticket). A call ends
+only after every rank's GEMM2 finished, so no rank starts the next call's dispatch while a peer still reads its arena; a
+call needs no fences (every cross-rank store is a system-scope write-through store whose completion is waited for before
+its flag).
 
 Shared expert (``compile_fused(shared_expert=True)``, MXFP8 input, every tier): the weights hold the layer's FP8 e4m3
 shared expert after the local experts (``host.fp8_shared_layout``: two expert slots of weights, one of 1x32 e8m0
@@ -122,6 +124,10 @@ LOC_ARR_G, LOC_ARR = 2048, 80  # the dispatch's group counters (16 words apart) 
 RETIRE_GROUPS = 16
 PF_WIN = 2  # 8-wave tiers, arrival wait: K steps of weight prefetch loads in flight per wave
 PF_STEPS = 8  # K steps of the first GEMM1 tile the prefetch may read
+DRET_BM = 128  # MXFP8 return, launches of blocks of this many rows: a routed GEMM2 tile does not wait for its return
+# stores; the workgroup's next routed GEMM2 tile waits for them after its K loop (whose load waits cover them, in-order
+# vmcnt) and retires it, or the workgroup does before any other item and at the end of its work loop. 8 ranks, epr 49,
+# MXFP4 rows: -2.3 / -3.2 us per call at 612 / 720 tokens; the 64-row tier (mixed blocks) +0.1..+0.5 at 336 / 432
 W_CM, WHOT_CM = 2, 0  # cache policy of a single-block / multi-block expert's weight loads (2: nt)
 WS_CM, WSHOT_CM = 2, 0  # cache policy of their weight-scale loads (WS_CM from WS_NT_BM rows)
 WS_NT_BM = 64  # below, single-block experts load weight scales cached (16- / 32-row tiers: 2-4 % faster)
@@ -473,6 +479,26 @@ def _retire_fin_for(world):
                         _atomic_sys_add(ctls[r] + (CTL_FIN + 64 * me), 1)
 
     return retire
+
+
+@functools.cache
+def _retire_pending_for(world, tn):
+    """``flush(pend, ready, done, nblk, ctls, me)`` (``DRET_BM``): waits for the stores of the workgroup's pending
+    routed GEMM2 tile, if any (the words at ``pend``: 1 while one is pending, then its block), and retires it."""
+    retire = _retire_fin_for(world)
+
+    @flyc.jit
+    def flush(pend, ready, done, nblk, ctls, me):
+        if _plan_u(pend, 0) > 0:
+            fx.rocdl.s_waitcnt(vmcnt=0)
+            fx.gpu.barrier()
+            retire(ready + fx.Int64(_plan_u(pend, 4)) * READY_STRIDE, H // tn, done, nblk, ctls, me)
+            if fx.thread_idx.x == 0:
+                llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(pend, 0), alignment=4)
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.gpu.barrier()
+
+    return flush
 
 
 def _dpp(v, ctrl):
@@ -868,7 +894,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
 
 @functools.cache
 def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK, retfp8=False,
-                tid_lim=None, a4=False):
+                tid_lim=None, a4=False, dret=False):
     """The GEMM2 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, Q, QS, W, WS, pools, rows,
     ready, done, nblk, ctls, me, plan)`` of block ``mb`` (as in ``_gemm1_tile``) and column tile ``nb``, and its LDS
     bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its weight loads are in
@@ -881,9 +907,12 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
     ``expert``, ``expert + 1``; row ``j`` is the rank's token ``j`` with weight 1, returned to inbox row ``TOPK`` of
     the own pool). ``retfp8``: the rows go to the MXFP8 inbox (``_send_mxfp8_for``) when every rank's call returns
     MXFP8 (the flag at ``RET_LDS`` of the plan region ``plan``). ``a4``: the activation rows are MXFP4 (GEMM1's
-    ``a4out``): FP4 x FP4 MFMAs, a ring stage holds 64 bytes per row and K step, one 1 KB slot per 16-row tile."""
+    ``a4out``): FP4 x FP4 MFMAs, a ring stage holds 64 bytes per row and K step, one 1 KB slot per 16-row tile.
+    ``dret`` (``DRET_BM``, with ``retfp8``): the tile does not wait for its stores; it leaves itself pending in the
+    words at ``plan + PLAN_BYTES`` (``_retire_pending_for``), and first retires the pending tile after its K loop."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert not retfp8 or (not fp8 and tn == 256 and nwv == 8)
+    assert not dret or retfp8
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     assert not a4 or nbuf > 0 and bm >= 64 and not fp8
     ni, mr = tn // (16 * nwv), bm // 16
@@ -1020,6 +1049,10 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                     epi_dst.append((ok, _sel(pools, src) + slots_off
                                     + ((fx.Int64(token_row % TM) * nslot + fx.Int64(slot)) * H) * 2))
             counter = ready + fx.Int64(mb) * READY_STRIDE
+            if const_expr(dret):  # the workgroup's previous routed GEMM2 tile, if its stores are pending
+                pend = plan + PLAN_BYTES
+                pnp = _plan_u(pend, 0)
+                pmb = _plan_u(pend, 4)
             got = _poll(counter)
             wring = [load_w(k) for k in range_constexpr(pf)]
             _await(counter, signal, got)
@@ -1085,7 +1118,12 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                                                (k % 2) * 2 + j % 2, w_first=True, live=live, tile=mi, bm=bm,
                                                w8=fp8, vgpr=_pin_at(bm, mi * ni + j))
             flat = _hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
+            if const_expr(dret):  # the pending tile's stores (this K loop's load waits covered them)
+                fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
+            if const_expr(dret):
+                if pnp > 0:
+                    retire(ready + fx.Int64(pmb) * READY_STRIDE, H // tn, done, nblk, ctls, me)
             for mi in range_constexpr(mr):
                 weight = epi_w[mi]
                 for j in range_constexpr(ni):
@@ -1114,9 +1152,16 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                     v = llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16)
                     if ok:
                         _store128_sys(dst + (nb * tn + col) * 2, v)
-            fx.rocdl.s_waitcnt(vmcnt=0)
-            fx.gpu.barrier()
-            retire(counter, H // tn, done, nblk, ctls, me)
+            if const_expr(dret):  # pending until the next routed GEMM2 tile or a flush retires it
+                if fx.thread_idx.x == 0:
+                    llvm.StoreOp(_raw(fx.Int32(1)), _lds_ptr(pend, 0), alignment=4)
+                    llvm.StoreOp(_raw(fx.Int32(mb)), _lds_ptr(pend, 4), alignment=4)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+            else:
+                fx.rocdl.s_waitcnt(vmcnt=0)
+                fx.gpu.barrier()
+                retire(counter, H // tn, done, nblk, ctls, me)
 
         # an expert with several blocks reads its weights once per block: cached loads let concurrent blocks
         # share them in L2, a lone block streams them non-temporally
@@ -1553,8 +1598,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot,
                                 shared=shared_expert, **a4k, **tl, **g1o)
     c1 = I // tn1
+    dret = retfp8 and bm >= DRET_BM  # the routed GEMM2 tiles retire one tile late (``DRET_BM``)
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
-                           shared=shared_expert, nslot=nslot, **r8, **tl, **g2a)
+                           shared=shared_expert, nslot=nslot, **r8, **tl, **g2a, **({"dret": True} if dret else {}))
     c2 = H // tn2
     # the shared expert's block rows: the launch's, at most SHARED_MAX_BM (a 128-row launch runs 64-row shared blocks)
     sbm = min(bm, SHARED_MAX_BM)
@@ -1598,10 +1644,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
             + ("_r8" if retfp8 else "") + ("_mix128" if mix else "") + ("_g2a4" if a4g2 else "")
             + ("_tm" if tile_major else ""))
+    if dret:
+        flush = _retire_pending_for(world, tn2)
 
     @fx.struct
     class Shared:
-        raw: fx.Array[fx.Uint8, lds + PLAN_BYTES, 16]
+        raw: fx.Array[fx.Uint8, lds + PLAN_BYTES + (16 if dret else 0), 16]
 
     @flyc.kernel(name=name, known_block_size=[nt, 1, 1])
     def kernel(X: fx.Tensor, XS: fx.Tensor, TID: fx.Tensor, TW: fx.Tensor, W13: fx.Tensor, WS13: fx.Tensor,
@@ -1756,6 +1804,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             llvm.StoreOp(_raw(end), _lds_ptr(plan, 256 + lane * 4), alignment=4)
         if tx == 0:
             llvm.StoreOp(_raw(first), _lds_ptr(plan, 512), alignment=4)
+            if const_expr(dret):  # no pending routed GEMM2 tile
+                llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(plan, PLAN_BYTES), alignment=4)
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         fx.gpu.barrier()
 
@@ -1942,6 +1992,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             live = _uniform((nrow + 15) // 16)
             if const_expr(TRACE):
                 t_a = _rt()
+            if const_expr(dret):  # any item but a routed GEMM2 tile retires the pending one first
+                other = is1
+                if const_expr(shared_expert):
+                    other = other | (e == 0)
+                if other:
+                    flush(plan + PLAN_BYTES, ready, done, nblk, ctls, me)
             if const_expr(shared_expert):
                 sh = e == 0
                 e = sh.select(fx.Int32(epr), e - 1)
@@ -2013,6 +2069,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             fx.gpu.barrier()
             item = plan_word(128)
 
+        if const_expr(dret):
+            flush(plan + PLAN_BYTES, ready, done, nblk, ctls, me)
         _trace(loc, bid, 4)
         if const_expr(TRACE):
             if tx == 0:
