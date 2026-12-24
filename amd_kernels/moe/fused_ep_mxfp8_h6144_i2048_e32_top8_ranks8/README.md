@@ -37,16 +37,15 @@ count but receives about the mean.
 
 ## Performance
 
-8 x MI355X, MXFP8 rows (bf16 hidden states quantized in the launch), CUDA-graph replay of 16 distinct calls, us per
-call (max over ranks), median of ABBA rounds; `uniform` routing, and the GLM-5.4 DEP8 c16 per-rank spread
+8 x MI355X, FlyDSL 0.5.5, MXFP8 rows (bf16 hidden states quantized in the launch), CUDA-graph replay of 16 distinct
+calls, us per call (max over ranks), median of ABBA rounds; `uniform` routing, and the GLM-5.4 DEP8 c16 per-rank spread
 (19:0:3:7:0:4:8:17 scaled to a mean of T, idle ranks included).
 
-<!-- PLACEHOLDER: rebased run, logs/r_bench_w8_*.jsonl -->
 | T per rank | 4 | 8 | 16 | 24 | 32 | 64 | 96 |
 |---|---|---|---|---|---|---|---|
-| uniform | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| c16 spread | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| c16 spread, `rows_hint` = max count | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| uniform | 157.0 | 187.1 | 200.9 | 203.1 | 204.6 | 222.1 | 227.8 |
+| c16 spread | 155.4 | 191.3 | 203.7 | 219.2 | 218.9 | 297.2 | 395.0 |
+| c16 spread, `rows_hint` = max count | 155.5 | 191.4 | 203.7 | 218.8 | 218.7 | 235.0 | 257.9 |
 
 ## Tests
 
