@@ -523,7 +523,7 @@ def _send_mxfp8_for(world, epr, tn, nslot):
 
 @functools.cache
 def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=False, fp8=False, early=False, a4=False,
-                tid_lim=None):
+                tid_lim=None, a4out=False):
     """The GEMM1 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, rx, rxs, meta, W, WS, Q, S, rows,
     ready)`` of block ``mb`` (16-row units from ``ub``; rows ``j0``, ``j0 + js``, .. of ``expert``'s route records,
     those below ``cnt`` valid, in the first ``live`` 16-row tiles), column tile ``nb`` (``base`` its LDS), and its
@@ -536,10 +536,14 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
     of ``rx`` / ``rxs``, no records); ``early``: it runs before the arrival wait (non-temporal weight loads: cached ones
     would evict what the wait prefetches); ``a4``: the receive rows are MXFP4 (``H / 2`` code bytes per row, the
     dispatch's ``a4``), a ring stage holds 64 bytes per row and K step, one 1 KB slot per 16-row tile in FP4 operand
-    order (lane ``l16 + 16 q16`` holds K bytes ``[16 q16, 16 q16 + 16)`` of row ``l16``: one 16-byte read)."""
+    order (lane ``l16 + 16 q16`` holds K bytes ``[16 q16, 16 q16 + 16)`` of row ``l16``: one 16-byte read).
+    ``a4out``: the epilogue writes MXFP4 rows (e8m0 of ``ceil_pow2(amax / 6)`` per 32 columns, e2m1 nearest even) in
+    the FP4 operand order of ``_gemm2_tile(a4=True)``: per 16-row unit and 128-K step 1 KB (lane ``l16 + 16 q16``
+    holds K ``[32 q16, 32 q16 + 32)`` of row ``l16``) in the first half of the unit's MXFP8 step stride."""
     assert kw in (1, 2, 4) and bm in (16, 32, 64, 128) and ni in (2, 4) and (nbuf == 0 or kw == 1 and bm >= 32)
     assert nwv == 4 or bm >= 64 and nbuf > 0 and kw == 1
     assert not a4 or nbuf > 0 and bm >= 64 and not fp8
+    assert not a4out or kw == 1 and ni % 2 == 0 and not fp8
     nw = nwv // kw
     tn, kt, mr = nw * 16 * ni, KT1 // kw, bm // 16
     assert kt % 2 == 0 and I % tn == 0  # one weight-scale word covers two K steps
@@ -813,15 +817,34 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
                         for sh in range_constexpr(2):
                             z = amax.shuffle_xor(16 << sh, 64)
                             amax = _fminmax(amax, z, True)
-                        e = _e8m0(amax)
-                        scale = (e << 23).bitcast(fx.Float32)
-                        for t in range_constexpr(2):
-                            pk = _fp8(fx.Int32(0), y[t][0], y[t][1], scale, False)
-                            pk = _fp8(pk, y[t][2], y[t][3], scale, True)
-                            c16 = ecol // 16 + 2 * g + t  # 16-column tile
-                            off = (rblk * (KT2 * 2048) + (c16 // 8) * 2048 + ((c16 % 8) // 4) * 1024
-                                   + ((c16 % 4) * 16 + el16) * 16 + eq16 * 4)
-                            buffer_ops.buffer_store(pk, qr, off // 4, mask=row_ok, **st_kw)
+                        if const_expr(a4out):
+                            # the 32 columns of the pair are K [32 q, 32 q + 32) of one FP4 operand lane slot (16 B):
+                            # lane eq16 holds 4 columns (2 bytes) of each tile t; lanes eq16, eq16 ^ 1 swap halves
+                            # so that each lane stores one dword: eq16 0 / 2 the first tile's bytes 0-3 / 4-7, 1 / 3
+                            # the second tile's
+                            e = _e8m0(amax, 1.0 / 6.0)
+                            scale = (e << 23).bitcast(fx.Float32)
+                            pk = [_fp4x2(_fp4x2(fx.Int32(0), y[t][0], y[t][1], scale, 0), y[t][2], y[t][3], scale, 1)
+                                  for t in range_constexpr(2)]
+                            own = (pk[0] & 0xFFFF) | (pk[1] << 16)
+                            other = own.shuffle_xor(16, 64)
+                            odd = (eq16 % 2) == 1
+                            word = odd.select((other.shrui(fx.Int32(16))) | (own & fx.Int32(-65536)),
+                                              (own & 0xFFFF) | (other << 16))
+                            c16 = ecol // 16 + 2 * g  # the pair's first 16-column tile (even)
+                            off = (rblk * (KT2 * 2048) + (c16 // 8) * 1024 + ((c16 % 8) // 2 * 16 + el16) * 16
+                                   + ((eq16 % 2) * 2 + eq16 // 2) * 4)
+                            buffer_ops.buffer_store(word, qr, off // 4, mask=row_ok, **st_kw)
+                        else:
+                            e = _e8m0(amax)
+                            scale = (e << 23).bitcast(fx.Float32)
+                            for t in range_constexpr(2):
+                                pk = _fp8(fx.Int32(0), y[t][0], y[t][1], scale, False)
+                                pk = _fp8(pk, y[t][2], y[t][3], scale, True)
+                                c16 = ecol // 16 + 2 * g + t  # 16-column tile
+                                off = (rblk * (KT2 * 2048) + (c16 // 8) * 2048 + ((c16 % 8) // 4) * 1024
+                                       + ((c16 % 4) * 16 + el16) * 16 + eq16 * 4)
+                                buffer_ops.buffer_store(pk, qr, off // 4, mask=row_ok, **st_kw)
                         sg = ecol // 32 + g
                         s_off = rblk * (KT2 * 64) + (sg // 4) * 64 + el16 * 4 + sg % 4
                         buffer_ops.buffer_store(e.to(fx.Int8), ss, s_off,
@@ -843,7 +866,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
 
 @functools.cache
 def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK, retfp8=False,
-                tid_lim=None):
+                tid_lim=None, a4=False):
     """The GEMM2 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, Q, QS, W, WS, pools, rows,
     ready, done, nblk, ctls, me, plan)`` of block ``mb`` (as in ``_gemm1_tile``) and column tile ``nb``, and its LDS
     bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its weight loads are in
@@ -855,14 +878,16 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
     holds one more expert); ``nslot``: inbox rows per token; ``fp8``: the shared expert's body (FP8 weights in slots
     ``expert``, ``expert + 1``; row ``j`` is the rank's token ``j`` with weight 1, returned to inbox row ``TOPK`` of
     the own pool). ``retfp8``: the rows go to the MXFP8 inbox (``_send_mxfp8_for``) when every rank's call returns
-    MXFP8 (the flag at ``RET_LDS`` of the plan region ``plan``)."""
+    MXFP8 (the flag at ``RET_LDS`` of the plan region ``plan``). ``a4``: the activation rows are MXFP4 (GEMM1's
+    ``a4out``): FP4 x FP4 MFMAs, a ring stage holds 64 bytes per row and K step, one 1 KB slot per 16-row tile."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert not retfp8 or (not fp8 and tn == 256 and nwv == 8)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
+    assert not a4 or nbuf > 0 and bm >= 64 and not fp8
     ni, mr = tn // (16 * nwv), bm // 16
     tpr = tn // 8  # threads of an output row, 16 bytes each
     rpp = 64 * nwv // tpr  # rows per store pass
-    pitch = bm * 128
+    pitch = bm * (64 if a4 else 128)
     sc_bytes = (bm * (I // 32) + 1023) // 1024 * 1024  # the block's activation scale tile, staged in LDS
     row_b = tn * 2 + 16  # bytes per row of the bf16 output tile: the pad rotates the 16 rows of a store over the banks
     lds = max(nbuf * pitch + (sc_bytes if nbuf else 0), bm * row_b, 16)
@@ -898,16 +923,36 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
             swd = [((expert * (H // 32) + nb * (tn // 32) + (wave * ni + j) // 2) * (KT2 // 2)) * 64 + q16 * 16 + l16
                    for j in range_constexpr(ni)]
             if const_expr(nbuf):
-                # DMA slot d of a stage: row tile d // 2, half d % 2; this wave issues d = wave + nwv j
-                dma_src = [((ub + (wave + nwv * j) // 2) * (KT2 * 2048) + ((wave + nwv * j) % 2) * 1024
-                            + lane * 16) for j in range_constexpr(2 * mr // nwv)]
+                if const_expr(a4):
+                    # DMA slot d of a stage: row tile d (1 KB); this wave issues d = wave + nwv j (bm 64: waves 0-3)
+                    nsl = max(mr // nwv, 1)
+                    dma_src = [(ub + wave + nwv * j) * (KT2 * 2048) + lane * 16 for j in range_constexpr(nsl)]
+                else:
+                    # DMA slot d of a stage: row tile d // 2, half d % 2; this wave issues d = wave + nwv j
+                    dma_src = [((ub + (wave + nwv * j) // 2) * (KT2 * 2048) + ((wave + nwv * j) % 2) * 1024
+                                + lane * 16) for j in range_constexpr(2 * mr // nwv)]
                 lanes = {}
 
                 def k_lanes(k):  # bm >= ROW_SKIP: the bases of step k's fragment and scale reads
                     return _step_lanes(lanes, k, [base + lane * 16, base + nbuf * pitch + l16 * 4])
 
+                def issue_a4(t):
+                    if const_expr(bm >= ROW_SKIP):
+                        dst = _vcopy(base + wave * 1024)
+                        for j in range_constexpr(nsl):
+                            _dma(ar, dst + (t % nbuf) * pitch + nwv * j * 1024, dma_src[j], t * 1024)
+                    else:
+                        for j in range_constexpr(nsl):
+                            _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], t * 1024)
+
                 def issue(t):
-                    if const_expr(bm >= ROW_SKIP):  # the stage's slots from a copy of the wave's base (_step_lanes)
+                    if const_expr(a4):
+                        if const_expr(mr < nwv):
+                            if wave < mr:
+                                issue_a4(t)
+                        else:
+                            issue_a4(t)
+                    elif const_expr(bm >= ROW_SKIP):  # the stage's slots from a copy of the wave's base (_step_lanes)
                         dst = _vcopy(base + wave * 1024)
                         for j in range_constexpr(2 * mr // nwv):
                             _dma(ar, dst + (t % nbuf) * pitch + nwv * j * 1024, dma_src[j], t * 2048)
@@ -982,6 +1027,11 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
             aring = [load_a(k) for k in range_constexpr(pf)]
 
             def lds_frag(k, mi):
+                if const_expr(a4):  # one 16-byte read: the FP4 operand
+                    off = (k % nbuf) * pitch + mi * 1024
+                    if const_expr(bm >= ROW_SKIP):
+                        return Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(k_lanes(k)[0], off), alignment=16))
+                    return Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, off + lane * 16), alignment=16))
                 if const_expr(bm >= ROW_SKIP):
                     off = (k % nbuf) * pitch + mi * 2048
                     return _lds_load8(k_lanes(k)[0], off, off + 1024)
@@ -1020,7 +1070,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                                 issue(k + nbuf)
                         for j in range_constexpr(ni):
                             acc[mi][j] = _mfma(bb[j], cur, acc[mi][j], sb[j], sa[mi], (k % 2) * 2 + j % 2,
-                                               w_first=True, live=live, tile=mi, bm=bm, w8=fp8,
+                                               w_first=True, live=live, tile=mi, bm=bm, w8=fp8, a4=a4,
                                                vgpr=_pin_at(bm, mi * ni + j))
                 else:
                     if const_expr(nbuf):
@@ -1481,22 +1531,26 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False, lat
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False, retfp8=False, a4=False, mix=False):
+                  shared_expert=False, retfp8=False, a4=False, mix=False, a4g2=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
     expert; ``retfp8``: the routed rows return as MXFP8; ``a4``: the routed rows go out as MXFP4; ``mix`` (64-row tier,
-    MXFP4 rows): experts with more than 64 rows in 128-row blocks; module docstring)."""
+    MXFP4 rows): experts with more than 64 rows in 128-row blocks; ``a4g2`` (MXFP4 rows): the routed GEMM1 writes
+    MXFP4 activations and the routed GEMM2 runs FP4 x FP4; module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
+    assert not a4g2 or a4
     r8 = {"retfp8": True} if retfp8 else {}
     a4k = {"a4": True} if a4 else {}
+    g1o = {"a4out": True} if a4g2 else {}
+    g2a = {"a4": True} if a4g2 else {}
     nt = 64 * nwv
     assert not mix or (bm == 64 and a4)
     tl = {"tid_lim": MIX_TID} if mix else {}
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot,
-                                shared=shared_expert, **a4k, **tl)
+                                shared=shared_expert, **a4k, **tl, **g1o)
     c1 = I // tn1
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
-                           shared=shared_expert, nslot=nslot, **r8, **tl)
+                           shared=shared_expert, nslot=nslot, **r8, **tl, **g2a)
     c2 = H // tn2
     # the shared expert's block rows: the launch's, at most SHARED_MAX_BM (a 128-row launch runs 64-row shared blocks)
     sbm = min(bm, SHARED_MAX_BM)
@@ -1514,13 +1568,13 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g1e = g1s if early_all else _gemm1_tile(**sh1, early=True)[0]
         g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
                                  nwv=nwv, shared=True, fp8=True, nslot=nslot)
-        assert tn1s == tn1 and lds2s <= lds2
+        assert tn1s == tn1
     if mix:
         mc = MIX_CFG
         g1b, tn1b, lds1b = _gemm1_tile(world=world, epr=epr, kw=mc["kw"], pf=mc["pf1"], bm=128, ni=mc["ni"],
-                                       nbuf=mc["nb1"], nwv=nwv, hot=hot, shared=shared_expert, **a4k)
+                                       nbuf=mc["nb1"], nwv=nwv, hot=hot, shared=shared_expert, **a4k, **g1o)
         g2b, lds2b = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=128, pf=mc["pf2"], nbuf=mc["nb2"], signal=c1, hot=hot,
-                                 nwv=nwv, shared=shared_expert, nslot=nslot, **r8)
+                                 nwv=nwv, shared=shared_expert, nslot=nslot, **r8, **g2a)
         assert tn1b == tn1 and nwv == 8
     lk = {} if bm >= LATE_CLAIM_BM else {"late_from": TM + 1}
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8, **a4k, **lk)
@@ -1528,7 +1582,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     redw = _reduce_wide(world=world, epr=epr, nt=nt, nw=nw, nslot=nslot, shared=shared_expert, **r8)
     layout = pool_layout(world, epr, nslot)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
-    lds = max(lds1, lds2, lds1s if shared_expert else 0)  # an MXFP4 routed GEMM1 ring is smaller than the FP8 one
+    # an MXFP4 routed GEMM1 (``a4g2``: GEMM2) ring is smaller than the FP8 one
+    lds = max(lds1, lds2, lds1s if shared_expert else 0, lds2s if shared_expert else 0)
     if mix:
         lds = max(lds, lds1b, lds2b)
     xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
@@ -1537,7 +1592,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     name = (f"moe_fused_ep{world}x{epr}_{'a4' if a4 else 'a8'}w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
             + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
-            + ("_r8" if retfp8 else "") + ("_mix128" if mix else ""))
+            + ("_r8" if retfp8 else "") + ("_mix128" if mix else "") + ("_g2a4" if a4g2 else ""))
 
     @fx.struct
     class Shared:

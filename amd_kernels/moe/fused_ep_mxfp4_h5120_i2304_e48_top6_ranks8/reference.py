@@ -24,7 +24,8 @@ the routed slots of the 128-row tier as MXFP8 (``ep_reference(mxfp8_return=True)
 bound the cosine >= 0.99995, each row >= 0.9995). ``ExpertParallel(fp4_dispatch=True)`` sends the routed rows of
 its calls above ``host.FP4_DISPATCH_HINT`` as MXFP4 (``ep_reference(mxfp4_dispatch=True)``: the routed experts take
 ``quantize_mxfp4`` of the input values, the MXFP8 rows dequantized or the bf16 rows, the shared expert the MXFP8 rows;
-the same bounds as the MXFP8 rows).
+the same bounds as the MXFP8 rows); ``ExpertParallel(fp4_gemm2=True)`` also quantizes the routed experts' ``act`` with
+``quantize_mxfp4`` instead of ``quantize_mxfp8`` in those calls (``ep_reference(mxfp4_gemm2=True)``).
 
 Shared expert (``ep_reference(shared_expert=...)``): FP8 e4m3 ``w13 [4608, 5120]`` (gate rows, then up rows),
 ``w2 [5120, 2304]`` with e8m0 scales per 32 x 32 block (or per row and 32 K), as the checkpoint holds it, run on every
@@ -102,8 +103,9 @@ def experts_reference(
     return _ordered_sum(slots)
 
 
-def _expert_slots(x, w13, w13_scale, w2, w2_scale, topk_weights, topk_ids) -> torch.Tensor:
-    """``experts_reference``'s bf16 slots ``[M, 6, 5120]`` of the f32 input rows ``x``."""
+def _expert_slots(x, w13, w13_scale, w2, w2_scale, topk_weights, topk_ids, a4g2=False) -> torch.Tensor:
+    """``experts_reference``'s bf16 slots ``[M, 6, 5120]`` of the f32 input rows ``x`` (``a4g2``: the activations as
+    MXFP4)."""
     m = x.shape[0]
     slots = torch.zeros((m, topk_ids.shape[1], w2.shape[1]), dtype=torch.bfloat16, device=x.device)
     for e in topk_ids.unique().tolist():
@@ -111,7 +113,8 @@ def _expert_slots(x, w13, w13_scale, w2, w2_scale, topk_weights, topk_ids) -> to
             continue
         t, s = torch.nonzero(topk_ids == e, as_tuple=True)
         gu = x[t] @ dequant_mxfp4(w13[e], w13_scale[e]).t()
-        q = dequant_mxfp8(*quantize_mxfp8(clamp_silu_mul(gu[:, :I], gu[:, I:])))
+        act = clamp_silu_mul(gu[:, :I], gu[:, I:])
+        q = dequant_mxfp4(*quantize_mxfp4(act)) if a4g2 else dequant_mxfp8(*quantize_mxfp8(act))
         y = q @ dequant_mxfp4(w2[e], w2_scale[e]).t()
         slots[t, s] = (y * topk_weights[t, s].float().unsqueeze(1)).bfloat16()
     return slots
@@ -175,13 +178,14 @@ def dequant_fp8_weight(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tenso
 
 
 def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, shared_expert=None, *,
-                 mxfp8_return=False, mxfp4_dispatch=False) -> torch.Tensor:
+                 mxfp8_return=False, mxfp4_dispatch=False, mxfp4_gemm2=False) -> torch.Tensor:
     """bf16 ``[M, 5120]`` of a source rank's ``M`` tokens: ``weights`` is one ``(w13, w13_scale, w2, w2_scale)`` tuple of
     checkpoint-layout tensors per rank (equal expert counts), ``topk_ids`` are global expert ids (an id outside [0, experts * len(weights)) is
     not routed and contributes zero). ``shared_expert``: the source rank's FP8 shared expert ``(w13, w13_scale, w2,
     w2_scale)`` (module docstring). ``mxfp8_return``: the routed slots of ``ExpertParallel(fp8_return=True)``.
     ``mxfp4_dispatch``: the routed rows of ``ExpertParallel(fp4_dispatch=True)`` (``x_scales`` None: ``x_codes`` are
-    bf16 rows)."""
+    bf16 rows). ``mxfp4_gemm2``: the routed experts' activations of ``ExpertParallel(fp4_gemm2=True)`` (``quantize_mxfp4``
+    of the clamp-SwiGLU output instead of ``quantize_mxfp8``)."""
     if x_scales is None:
         assert mxfp4_dispatch and shared_expert is None, "bf16 rows: the MXFP4 dispatch's reference only"
         x = x_codes.float()
@@ -191,7 +195,7 @@ def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, shared_expe
     slots = None
     for owner, w in enumerate(weights):
         local = topk_ids - owner * w[0].shape[0]
-        part = _expert_slots(xr, *w, topk_weights, local)
+        part = _expert_slots(xr, *w, topk_weights, local, a4g2=mxfp4_gemm2)
         slots = part if slots is None else slots + part
     if mxfp8_return:
         slots = dequant_mxfp8(*quantize_mxfp8(slots.reshape(-1, slots.shape[-1]))).reshape(slots.shape)
