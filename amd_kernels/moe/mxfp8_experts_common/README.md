@@ -1,0 +1,28 @@
+# MXFP8 x MXFP8 routed-expert entries, routed by shape
+
+## What it does
+
+The fused expert-parallel MoE of MXFP8 x MXFP8 experts (e4m3 weights with 1 x 32 e8m0 scales, SwiGLU; dispatch, both
+GEMMs and combine in one launch per rank, a collective), keyed by (ranks, hidden, intermediate, top_k):
+(8, 6144, 2048, 8) -> `fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8` (GLM-5.4). Numerics are the package's
+`reference.py`.
+
+## Entry points
+
+- `mxfp8_expert_parallel`: the fused EP object (one per process); `mxfp8_expert_parallel_blocker` (decide it the same
+  on every rank), `mxfp8_expert_parallel_shapes`, `prepare_mxfp8_expert_parallel`, `mxfp8_fused_ep_expert_weights`.
+
+Dispatch: `_FUSED_EP` in `host.py`; a shape package is imported on the first call of its key. Callers import the names
+from the category (`amd_kernels.moe`).
+
+## Performance
+
+The entry adds only the dispatch (a table lookup and the host checks of `*_blocker`) in front of the package's call;
+no new measurement. The package's README holds its kernel times.
+
+## Tests
+
+```bash
+HIP_VISIBLE_DEVICES= python3 -m pytest tests/test_entry_convention.py tests/test_op_entries.py tests/test_op_entries_prepare.py -q   # host only
+python3 -m pytest tests/moe/fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8 -q
+```
