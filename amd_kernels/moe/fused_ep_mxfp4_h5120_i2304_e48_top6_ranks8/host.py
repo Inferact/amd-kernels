@@ -63,6 +63,18 @@ def _mxfp8_return(bm: int, n_tokens: int) -> bool:
 # at 432. At 240 tokens (sized 480) the 64-row blocks alone are as fast or faster
 MIX_FROM = 511
 
+# from this many sized tokens the per-XCD queues run an expert's tiles column tile by column tile
+# (``compile_fused(tile_major=True)``): 8 ranks, epr 49, the model's decode expert popularity, MXFP4 rows + MXFP8
+# return: -0.4 / -1.3 / -2.1 us per call at 336 / 432 / 510 tokens per rank (sized 512), and with the 128-row tier's
+# late retire (``kernel.DRET_BM``) -4.1 / -6.5 / -11.4 at 612 / 720 / 1024; below (sized 128-480: 64 / 160 / 240
+# tokens) -0.2..+0.6
+TILE_MAJOR_FROM = 511
+
+
+def _tile_major(n_tokens: int) -> bool:
+    """Whether a call sized for ``n_tokens`` orders its multi-block experts' tiles column tile by column tile."""
+    return n_tokens >= TILE_MAJOR_FROM
+
 
 # with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
 # tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
@@ -300,7 +312,8 @@ class ExpertParallel:
                 a4 = self.fp4_dispatch and _fp4_call(hint)
                 s = sized_tokens(m, hint)
                 first.setdefault((config_for(s), self.shared_expert and self.runs_shared_expert(w, m, hint), a4,
-                                  _mix_call(s, a4), self.fp8_return and _mxfp8_return(config_for(s)[0], s)), (m, hint))
+                                  _mix_call(s, a4), self.fp8_return and _mxfp8_return(config_for(s)[0], s),
+                                  _tile_major(s)), (m, hint))
         for m, hint in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
@@ -344,6 +357,8 @@ class ExpertParallel:
             kwargs["shared_expert"] = True
         if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
+        if _tile_major(sized):
+            kwargs["tile_major"] = True
         if self.fp4_dispatch and _fp4_call(rows_hint):
             assert bm >= 64
             kwargs["a4"] = True

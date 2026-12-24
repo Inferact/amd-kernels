@@ -24,11 +24,13 @@ tile into the caches), scan the experts' row counts into a block table (blocks o
 pop work items: GEMM1 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles,
 its weight loads are in flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y``
 owns the run of blocks ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2
-serves an expert's weights to all of its blocks; a workgroup claims its next item of the own queue while it runs the
-current one, except the queue's last ``SYNC_TAIL`` items, which it claims when the current item ends (left unclaimed,
-they stay available to the workgroups of an XCD whose queue ran dry); a workgroup whose own queue is empty takes from
-the queue with the most items left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
-workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
+serves an expert's weights to all of its blocks, and an expert's tiles in the run go column tile by column tile (the
+blocks of a column tile back to back: ``compile_fused(tile_major=True)``, the calls from ``host.TILE_MAJOR_FROM`` sized
+tokens); a workgroup claims its next item of the own queue while it runs the current one, except the queue's last
+``SYNC_TAIL`` items, which it claims when the current item ends (left unclaimed, they stay available to the workgroups
+of an XCD whose queue ran dry); a workgroup whose own queue is empty takes from the queue with the most items left.
+Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started workgroup
+never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
 finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 8-wave
 tiers spread over every thread of the launch): the six slots in slot order, one bf16 rounding, no atomics into outputs.
@@ -1531,13 +1533,15 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False, lat
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False, retfp8=False, a4=False, mix=False, a4g2=False):
+                  shared_expert=False, retfp8=False, a4=False, mix=False, a4g2=False, tile_major=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
     expert; ``retfp8``: the routed rows return as MXFP8; ``a4``: the routed rows go out as MXFP4; ``mix`` (64-row tier,
     MXFP4 rows): experts with more than 64 rows in 128-row blocks; ``a4g2`` (MXFP4 rows): the routed GEMM1 writes
-    MXFP4 activations and the routed GEMM2 runs FP4 x FP4; module docstring)."""
+    MXFP4 activations and the routed GEMM2 runs FP4 x FP4; ``tile_major`` (64- and 128-row tiers): an expert's tiles in
+    its XCD run column tile by column tile; module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
+    assert not tile_major or bm >= 64
     assert not a4g2 or a4
     r8 = {"retfp8": True} if retfp8 else {}
     a4k = {"a4": True} if a4 else {}
@@ -1592,7 +1596,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     name = (f"moe_fused_ep{world}x{epr}_{'a4' if a4 else 'a8'}w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
             + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
-            + ("_r8" if retfp8 else "") + ("_mix128" if mix else "") + ("_g2a4" if a4g2 else ""))
+            + ("_r8" if retfp8 else "") + ("_mix128" if mix else "") + ("_g2a4" if a4g2 else "")
+            + ("_tm" if tile_major else ""))
 
     @fx.struct
     class Shared:
@@ -1904,6 +1909,22 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             js = plan_word(64 + e) - fb
             cnt = plan_word(e)
             multi = (plan_word(64 + e) - fb) > 1
+            if const_expr(xs and tile_major):
+                # the item's place in the run [lo, hi) of the expert's blocks on this XCD: column tile i2 // nbx of
+                # block lo + i2 % nbx (the queue's order of a run is otherwise block by block)
+                rm = xm & multi
+                if const_expr(shared_expert):
+                    rm = rm & (e != 0)
+                if const_expr(shx):
+                    rm = rm & ~shi
+                xlo, xhi = q_lo(qy), q_lo(qy + 1)
+                lo = (fb > xlo).select(fb, xlo)
+                hi = (fb + js < xhi).select(fb + js, xhi)
+                nbx = (hi - lo > 0).select(hi - lo, fx.Int32(1))
+                i2 = jj - lo * per
+                mb = rm.select(lo + i2 % nbx, mb)
+                nbt = rm.select(i2 // nbx, nbt)
+                j0 = mb - fb
             ub = mb * (bm // 16)
             if const_expr(shared_expert and sbm != bm):
                 # the shared blocks (sbm rows each) come first in the operand scratch, the routed blocks after them
