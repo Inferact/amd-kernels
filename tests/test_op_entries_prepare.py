@@ -180,6 +180,34 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     assert sw == ("shared", "shuffled", s)
 
 
+def test_prepare_mxfp8_expert_parallel(monkeypatch):
+    from amd_kernels.moe.mxfp8_experts_common import host as experts
+
+    ep = SimpleNamespace(host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024),
+                         ExpertParallel=lambda *a, **kw: ("ep", a, kw))
+    monkeypatch.setattr(experts._FUSED_EP, "package", lambda key: ep)
+    kw = dict(hidden=6144, inter=2048, top_k=8)
+    assert moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw)[2] == {"epr": 32}
+    assert moe.mxfp8_expert_parallel_blocker(0, 8, "g", "d", **kw, experts_per_rank=63) is None
+    assert "experts per rank" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=64)
+    assert "tokens per rank" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, max_tokens=2048)
+    assert "experts per rank" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=63,
+                                                                   shared_expert=True)
+    sx = {"epr": 62, "shared_expert": True}
+    assert moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=62, shared_expert=True)[2] == sx
+    assert "no kernel" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", hidden=5120, inter=2304, top_k=6)
+
+    class Weights(SimpleNamespace):
+        from_row_major = classmethod(lambda cls, *a: cls(form="row_major", shape=tuple(a[0].shape)))
+        with_shared_expert = lambda self, *a: ("shared", self.form, a)  # noqa: E731
+
+    ep.ExpertWeights = Weights
+    w = (meta(32, 4096, 6144, dtype=U8), meta(32, 4096, 192, dtype=U8), meta(32, 6144, 2048, dtype=U8),
+         meta(32, 6144, 64, dtype=U8))
+    assert moe.mxfp8_fused_ep_expert_weights(*w, world=8, top_k=8).form == "row_major"
+    s = (4, 5, 6, 7)
+    assert moe.mxfp8_fused_ep_expert_weights(*w, world=8, top_k=8, shared_expert=s) == ("shared", "row_major", s)
+
 def test_prepare_mxfp8_q_rope_fp8_kv_insert(monkeypatch):
     from amd_kernels.gemm.mxfp8_common import prepared
 
