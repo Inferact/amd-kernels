@@ -3,7 +3,8 @@
 import pytest
 import torch
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import mhc_post_pre_rmsnorm, pack_gate_weight, warmup_mhc_post_pre_rmsnorm
-from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.host import _config
+from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import host
+from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.host import _coalesced_config, _config
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.reference import (
     dequantize_mxfp8,
     mhc_post_pre_rmsnorm_reference,
@@ -129,13 +130,42 @@ def test_post_aux_repeat(m):
     assert _repeats(m, post=True, aux_mean=True)
 
 
-@pytest.mark.xfail(strict=True, reason="known defect: without the post-mix, the seam with a carried pre gate does not "
-                                       "repeat in the tiers with 4-5 chunks per wave (from 385 rows); mhc_common "
-                                       "serves that call at 1-288 rows, but with aux_mean at any row count")
 @pytest.mark.parametrize("aux", (False, True))
-@pytest.mark.parametrize("m", (512, 576, 720))
-def test_nopost_pre_repeat_kernel_large_m(m, aux):
+@pytest.mark.parametrize("m", (385, 512, 576, 720, 1024))
+def test_nopost_pre_repeat_large_m(m, aux):
+    """The no-post call with a carried pre gate repeats bitwise above 384 rows too (``kernel_coalesced``)."""
     assert _repeats(m, aux_mean=aux)
+
+
+@pytest.mark.parametrize("aux", (False, True))
+@pytest.mark.parametrize("quant", (False, True))
+@pytest.mark.parametrize("post", (False, True))
+@pytest.mark.parametrize("m", (289, 300, 400, 719, 1000))
+def test_coalesced_variants(m, post, quant, aux):
+    d = make(m, post=post)
+    out = run(d, quant=quant, aux_mean=aux)
+    check(d, out, quant)
+    if not post:
+        assert out[0] is d["residual"]
+    if aux:
+        assert cos(out[-1], out[0].float().mean(1)) >= 0.99999
+    assert same(out, run(d, quant=quant, aux_mean=aux))
+
+
+@pytest.mark.parametrize("m,post", ((289, True), (384, True), (400, True), (720, True), (289, False), (384, False)))
+def test_coalesced_against_split_layout(m, post, monkeypatch):
+    """Against ``kernel.py`` at the same rows (without the post-mix only up to 384 rows, where it repeats): the new
+    residual and the MXFP8 scales bitwise, the gates within 3e-6, the layer input within one bf16 ulp (its rstd sums
+    the splits' partials in another order)."""
+    d = make(m, post=post)
+    got = run(d, quant=True)
+    monkeypatch.setattr(host, "_coalesced_config", lambda m, ident_pre: None)
+    want = run(d, quant=True)
+    assert torch.equal(got[0], want[0]) and torch.equal(got[6], want[6])
+    for g, w in zip(got[1:3] + got[4:5], want[1:3] + want[4:5]):
+        assert (g - w).abs().max() <= 3e-6
+    y, yw = got[3].float(), want[3].float()
+    assert ((y - yw).abs() <= yw.abs() * 2.0 ** -7).all()
 
 
 def test_zero_rows_and_partial_block():
@@ -171,6 +201,10 @@ def test_dispatch_grid_within_cus():
         rt, ks, waves = _config(m)
         assert (m // 16 + (m % 16 > 0)) * ks <= 256 or ks == 1
         assert 160 % ks == 0 and (160 // ks) % waves == 0
+        cc = _coalesced_config(m, False)
+        if cc is not None:
+            ks, waves = cc
+            assert 8 * ks <= 128 and H % (256 * ks) == 0 and 16 % waves == 0  # a block waits on 8 * ks workgroups
 
 
 def test_warmup_covers_every_size():
