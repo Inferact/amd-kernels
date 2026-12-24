@@ -7,12 +7,29 @@ import torch
 
 from amd_kernels.routes import Prepared, Routes, Rows, check, first, prepare
 
-_ROUTES = Routes("expert_routing", {(8192, 256, 8): "amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192"},
+_ROUTES = Routes("expert_routing", {(8192, 256, 8): "amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192",
+                                    (6144, 256, 8): "amd_kernels.moe.router_sigmoid_bias_top8_e256_h6144"},
                  ("hidden", "experts", "top_k"))
 _OP = _ROUTES.op
-# measured, graph replay, MI355X (benchmarks/moe/router_sigmoid_bias_top8_e256_h8192/benchmark_router.py)
-ROWS = Rows((1, 448), (1025, 32768))
-ROWS_NO_SORT = Rows((1, 448))  # the prefill pair without the sort is not measured
+# measured, graph replay, MI355X (benchmarks/moe/<package>/benchmark_router.py), by hidden size
+ROWS = {8192: Rows((1, 448), (1025, 32768)), 6144: Rows((1, 64))}
+ROWS_NO_SORT = {8192: Rows((1, 448))}  # the prefill pair without the sort is not measured
+
+
+def _entry(key):
+    """The shape package and its routing function, which has the package's name."""
+    pkg = _ROUTES.package(key)
+    return pkg, getattr(pkg, _ROUTES.hosts[key].rpartition(".")[2])
+
+
+def _blocker(key, expert_offset: int, sort: bool) -> str | None:
+    """Why no package serves ``key`` with these options, whatever the row count."""
+    return first(
+        _ROUTES.blocker(key),
+        None if sort or key[0] in ROWS_NO_SORT else f"{_OP}: no kernel for {key} without the expert sort",
+        None if key[0] != 6144 or expert_offset == 0 else
+        f"{_OP}: the {key} kernel serves a rank that holds every expert",
+    )
 
 
 def expert_routing_shapes() -> frozenset:
@@ -21,25 +38,24 @@ def expert_routing_shapes() -> frozenset:
 
 
 def expert_routing_blocker(x, weight, bias, top_k: int, routed_scaling_factor: float = 1.0, *, sort: bool = True,
-                           **kwargs) -> str | None:
+                           expert_offset: int = 0, **kwargs) -> str | None:
     """None when a package routes ``x`` [rows, hidden] over the gate ``weight`` [experts, hidden] (the package's
     load-time layout) and the fp32 correction ``bias`` [experts] at this row count (``sort``: as the call's)."""
     if x.dim() != 2 or weight.dim() != 2 or bias.dim() != 1:
         return f"{_OP}: x must be [rows, hidden], weight [experts, hidden], bias [experts]"
     return first(
-        _ROUTES.blocker((x.shape[1], weight.shape[0], top_k)),
+        _blocker((x.shape[1], weight.shape[0], top_k), expert_offset, sort),
         None if x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 else f"{_OP}: x and weight must be bf16",
         None if bias.dtype == torch.float32 else f"{_OP}: bias must be fp32",
-        (ROWS if sort else ROWS_NO_SORT).blocker(_OP, x.shape[0]),
-    )
+    ) or (ROWS if sort else ROWS_NO_SORT)[x.shape[1]].blocker(_OP, x.shape[0])
 
 
 def expert_routing(x, weight, bias, top_k: int, routed_scaling_factor: float = 1.0, **kwargs):
     """The shape package's ``Routing`` (top-k, the rank's expert sort, MXFP8 rows); keyword arguments
     (``expert_offset``, ``out``, ``sort``: False leaves out the expert sort) as its entry."""
-    check(expert_routing_blocker(x, weight, bias, top_k, routed_scaling_factor, sort=kwargs.get("sort", True)))
-    pkg = _ROUTES.package((x.shape[1], weight.shape[0], top_k))
-    return pkg.router_sigmoid_bias_top8_e256_h8192(x, weight, bias, routed_scaling_factor, **kwargs)
+    check(expert_routing_blocker(x, weight, bias, top_k, routed_scaling_factor, sort=kwargs.get("sort", True),
+                                 expert_offset=kwargs.get("expert_offset", 0)))
+    return _entry((x.shape[1], weight.shape[0], top_k))[1](x, weight, bias, routed_scaling_factor, **kwargs)
 
 
 class ExpertRouting(Prepared):
@@ -48,17 +64,18 @@ class ExpertRouting(Prepared):
 
     op = _OP
 
-    def __init__(self, pkg, weight, bias, top_k: int, routed_scaling_factor: float, expert_offset: int,
+    def __init__(self, pkg, route, weight, bias, top_k: int, routed_scaling_factor: float, expert_offset: int,
                  sort: bool = True):
-        self.pkg, self.weight, self.bias, self.top_k = pkg, weight, bias, top_k
+        self.pkg, self.route, self.weight, self.bias, self.top_k = pkg, route, weight, bias, top_k
         self.scale, self.expert_offset, self.sort = routed_scaling_factor, expert_offset, sort
 
     def blocker(self, x, **kwargs) -> str | None:
-        return expert_routing_blocker(x, self.weight, self.bias, self.top_k, self.scale, sort=self.sort)
+        return expert_routing_blocker(x, self.weight, self.bias, self.top_k, self.scale, sort=self.sort,
+                                      expert_offset=self.expert_offset)
 
     def __call__(self, x, out=None):
-        return self.pkg.router_sigmoid_bias_top8_e256_h8192(x, self.weight, self.bias, self.scale,
-                                                            expert_offset=self.expert_offset, out=out, sort=self.sort)
+        return self.route(x, self.weight, self.bias, self.scale, expert_offset=self.expert_offset, out=out,
+                          sort=self.sort)
 
     def make_out(self, rows: int):
         """Output buffers for ``rows`` rows (to pass as ``out`` under graph capture)."""
@@ -73,11 +90,11 @@ def prepare_expert_routing(weight, bias, top_k: int, routed_scaling_factor: floa
     key = (weight.shape[1], weight.shape[0], top_k)
 
     def build():
-        pkg = _ROUTES.package(key)
+        pkg, route = _entry(key)
         w = pkg.shuffle_weight_(weight) if in_place else pkg.shuffle_weight(weight)
         if isinstance(w, torch.Tensor) and w.device.type == "cuda":  # warm-up: every row tier compiles
-            pkg.router_sigmoid_bias_top8_e256_h8192(torch.zeros(1, key[0], dtype=torch.bfloat16, device=w.device), w,
-                                                    bias, routed_scaling_factor, expert_offset=expert_offset, sort=sort)
-        return ExpertRouting(pkg, w, bias, top_k, routed_scaling_factor, expert_offset, sort)
+            route(torch.zeros(1, key[0], dtype=torch.bfloat16, device=w.device), w, bias, routed_scaling_factor,
+                  expert_offset=expert_offset, sort=sort)
+        return ExpertRouting(pkg, route, w, bias, top_k, routed_scaling_factor, expert_offset, sort)
 
-    return prepare(_ROUTES.blocker(key), build)
+    return prepare(_blocker(key, expert_offset, sort), build)

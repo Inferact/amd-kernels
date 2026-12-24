@@ -162,6 +162,7 @@ def test_limits_decline(stub):
     assert sampling.markov_chain_blocker(None, meta(262144, 256), None, None, None,
                                          meta(16, 8, dtype=torch.int64)) is None
     assert "rows" in moe.expert_routing_blocker(meta(512, 8192), meta(256, 8192), meta(256, dtype=torch.float32), 8)
+    assert "rows" in moe.expert_routing_blocker(meta(65, 6144), meta(256, 6144), meta(256, dtype=torch.float32), 8)
     assert ep(6, 48, 1024) is None
     assert ep(3, 16, 1024) is None
     assert postmix(192, 2304, routed=True) is None
@@ -215,6 +216,7 @@ def test_entries_route_to_the_shape_package(stub):
     attention.fp8kv_prefill(meta(16, 8, 128), meta(4, 1, 32, 256, dtype=F8), *range(10))
     attention.fp8kv_prefill(meta(16, 8, 128, dtype=F8), meta(4, 1, 32, 256, dtype=F8), *range(10))
     moe.expert_routing(meta(16, 8192), meta(256, 8192), meta(256, dtype=f32), 8)
+    moe.expert_routing(meta(16, 6144), meta(256, 6144), meta(256, dtype=f32), 8)
     attention.verify_fp8kv(meta(16, 8, 128), meta(4, 1, 32, 256, dtype=F8), *range(7))
     attention.swa_decode_bf16kv(meta(16, 8, 128), meta(4, 1, 32, 256), *range(7))
     called = [name for name, _, _ in stub.calls]
@@ -224,7 +226,8 @@ def test_entries_route_to_the_shape_package(stub):
         "mhc_post_collapse_rmsnorm", "mhc_gate_finish", "clamp_silu_mul_mxfp8", "markov_chain", "rejection_sample",
         "gated_post", "postmix_gemm", "postmix_gemm", "grouped_gemm_mxfp8", "bf16_gemm_n129280_k5120", "gemm",
         "qkv_norm_rope_insert", "bf16_gemm_n32768_k8192", "markov_chain", "markov_chain", "fp8kv_prefill",
-        "fp8kv_prefill", "router_sigmoid_bias_top8_e256_h8192", "verify_fp8kv", "swa_decode_bf16kv",
+        "fp8kv_prefill", "router_sigmoid_bias_top8_e256_h8192", "router_sigmoid_bias_top8_e256_h6144", "verify_fp8kv",
+        "swa_decode_bf16kv",
     ]  # fmt: skip
     # the routed add goes in the package's argument order (residual, routed, post_mix, comb_mix)
     assert stub.calls[17][1][4:8] == (3, 6, 4, 5)
