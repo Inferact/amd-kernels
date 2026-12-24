@@ -26,6 +26,23 @@ those of ``kernel.py``. What this file does differently:
 - hg = 64 is persistent: a workgroup runs its units (rows ``j + k wgs`` of its XCD's chunk) one after the other, the
   ids list is double buffered in LDS, and the next unit's first two tiles load right after the last tile's barrier
   while the epilogue runs. The next unit's indptr entries pass in ``rec`` (LDS).
+- Unit transitions (``warm_overlap``: hg = 64, MXFP8, workgroups of several units). Tile c of a unit sits in ring slot
+  (sb + c) % 4, sb passed in ``rec``. A unit of 4 tiles or more with a next unit:
+  - The QK waves stage the next unit's ids at tile nt - 3, and the PV waves load its tiles 0 / 1 in their last two
+    iterations (the DMA steps past the end of the list).
+  - The next unit then starts without B1 / B2: its QK waves run QK(0) and the first softmax at once, while the PV waves
+    finalize into the two slots after those tiles and quantize. The PV waves sync on an LDS counter, not s_barrier,
+    and take all 16 tasks (PV wave p: p and 15 - p, the RoPE tasks on SIMDs 0 and 3).
+  - The prefetch flag comes from the QK waves through ``rec``, and the PV waves' wait for the next unit's tile 1
+    precedes their epilogue stores (the vmcnt count is in order).
+- The QK and PV waves run separate unit loops (one ``unit_body`` traced per role): the compiler no longer merges one
+  role's pending loads into the other's state at the loop header (vmcnt waits for the warm tile DMAs at every unit
+  start), and it allocates registers per role (hg 64: 156 VGPRs, no SGPR spills; was 168 and 22).
+- Epilogue cost: a block without RoPE is quantized from its bf16 pairs (the |x| max as an unsigned max of the bf16
+  bit patterns, x * 2^k -> e4m3 by ``v_cvt_scalef32_pk_fp8_bf16``: the same bytes as the fp32 path at a third of the
+  VALU); at hg = 64 the two RoPE tasks run on different SIMDs; the sink is first used after the key loop's last DMA
+  wait, so its load does not make the PV waves wait (in order) for the previous unit's stores and the next unit's
+  tile DMAs at the unit start.
 """
 
 from types import SimpleNamespace
@@ -53,14 +70,31 @@ OSTAGE = 2 * TILE_B  # the bf16 rows O / sum of the epilogue sit in the ring's s
 SLACK = 3.0  # log2 headroom of the first reference: later tiles rarely exceed it
 
 
+def _pk_max_u16(a, b):
+    return fx.Int32(_llvm.inline_asm(T.i32, [fx.as_ir_value(fx.Int32(a)), fx.as_ir_value(fx.Int32(b))],
+                                     "v_pk_max_u16 $0, $1, $2", "=v,v,v", has_side_effects=False))
+
+
+def _opaque_f32(x):
+    """A copy the compiler cannot move or see through: the first use of a load (and its vmcnt wait) stays here."""
+    return fx.Float32(_llvm.inline_asm(T.f32, [fx.as_ir_value(fx.Float32(x))], "v_mov_b32 $0, $1", "=v,v",
+                                       has_side_effects=True))
+
+
+def _opaque_i32(x):
+    return fx.Int32(_llvm.inline_asm(T.i32, [fx.as_ir_value(fx.Int32(x))], "v_mov_b32 $0, $1", "=v,v",
+                                     has_side_effects=True))
+
+
 def _dma16(src, dst):
     _rocdl_ods.global_load_async_lds(src, dst, 16, 0, aux=_ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0))
 
 
 def compile_sparse_mla_decode_hg(
-    hg: int = 16, p_terms: int = 2, mxfp8: bool = True, has_extra: bool = True
+    hg: int = 16, p_terms: int = 2, mxfp8: bool = True, has_extra: bool = True, warm_overlap: bool = False
 ):
-    """``hg``: heads per workgroup. ``p_terms``: 2 = P as hi + residual e4m3, 1 = one e4m3 P."""
+    """``hg``: heads per workgroup. ``p_terms``: 2 = P as hi + residual e4m3, 1 = one e4m3 P. ``warm_overlap``: hg = 64,
+    MXFP8, workgroups of several units: the transition overlap of the module docstring."""
     assert hg in HEAD_GROUPS and p_terms in (1, 2)
     NS = STAGES
     HG = hg
@@ -74,15 +108,23 @@ def compile_sparse_mla_decode_hg(
     NWV = NQW + NPW
     NTASK = 8 * max(1, HG // 32)  # epilogue tasks: 2 blocks of 32 dims of 32 heads
     COLTERM = HG == 16 and p_terms == 2
+    # epilogue tasks of wave w (round i: TASKS[w][i]); at 12 waves the RoPE tasks 7 and 15 would both run on SIMD 3
+    # (waves 7 and 3): wave 2 takes task 15 (and wave 3 task 14)
+    TASKS = [[w + NWV * i for i in range(-(-NTASK // NWV)) if w + NWV * i < NTASK] for w in range(NWV)]
+    if NWV == 12 and NTASK == 16:
+        TASKS[2][1], TASKS[3][1] = TASKS[3][1], TASKS[2][1]
+    ROPE_WS = [w for w in range(NWV) if any(t % 8 == 7 for t in TASKS[w])]
     PV_TERMS = 1 if COLTERM else p_terms
     P_ROWS = p_terms * HG if HG >= 32 else 32
     P_BUF = P_ROWS * PPITCH
     ROWS_W = 64 // NPW  # key rows of a tile one PV wave loads
     DMA_PER_WAVE = ROWS_W // 2  # 1 KB DMA instructions per PV wave and tile
+    WX = PERSIST and mxfp8 and warm_overlap
     name = (
         f"sparse_mla_decode_hg{HG}_p{p_terms}"
         + ("_mxfp8" if mxfp8 else "_bf16")
         + ("_x" if has_extra else "")
+        + ("_wx" if WX else "")
     )
 
     @fx.struct
@@ -94,6 +136,7 @@ def compile_sparse_mla_decode_hg(
         fin: fx.Array[fx.Float32, 3 * H]
         ids: fx.Array[fx.Int32, 2 * MAXK]
         rec: fx.Array[fx.Int32, 8]
+        ep: fx.Array[fx.Int32, 1]  # PV waves whose O rows are staged (all units so far)
 
     @flyc.kernel(name=name, known_block_size=[64 * NWV, 1, 1])
     def kernel(
@@ -145,6 +188,27 @@ def compile_sparse_mla_decode_hg(
         lds_fin = fx.Int32(fx.ptrtoint(smem.fin.ptr))
         lds_ids = fx.Int32(fx.ptrtoint(smem.ids.ptr))
         lds_rec = fx.Int32(fx.ptrtoint(smem.rec.ptr))
+        lds_ep = fx.Int32(fx.ptrtoint(smem.ep.ptr))
+        if const_expr(WX):
+            if tx == 0:
+                _llvm.store(_raw(fx.Int32(0)), _lds_ptr(lds_ep), alignment=4)
+
+        def ep_inc():
+            _llvm.inline_asm(None, [], "s_waitcnt lgkmcnt(0)", "~{memory}", has_side_effects=True)
+            if (tx % 64) == 0:
+                _llvm.AtomicRMWOp(_llvm.AtomicBinOp.add, _lds_ptr(lds_ep), fx.Int32(1).ir_value(),
+                                  _llvm.AtomicOrdering.monotonic, syncscope="workgroup", alignment=4)
+
+        def ep_wait(unit_i):
+            """Until all PV waves' O rows of this unit are staged (no s_barrier: the QK waves are in the next unit)."""
+            res_ty = _ir.Type.parse("!llvm.struct<(i32, i32)>")
+            _llvm.inline_asm(
+                res_ty, [fx.as_ir_value(lds_ep), fx.as_ir_value((fx.Int32(unit_i) + 1) * NPW)],
+                "epw_a${:uid}:\n\tds_read_b32 $0, $2\n\ts_waitcnt lgkmcnt(0)\n\tv_readfirstlane_b32 $1, $0\n\t"
+                "s_cmp_lt_i32 $1, $3\n\ts_cbranch_scc0 epw_b${:uid}\n\ts_sleep 1\n\ts_branch epw_a${:uid}\n"
+                "epw_b${:uid}:",
+                "=&v,=&s,v,s,~{scc},~{memory}", has_side_effects=True,
+            )
 
         def uni(v):
             return fx.Int32(_rocdl.readfirstlane(T.i32, v))
@@ -154,7 +218,7 @@ def compile_sparse_mla_decode_hg(
         c_sc = f32_sm * qs * ks
         nu = (i32_units_x - jx + i32_wgs_x - 1) // i32_wgs_x
         nu = (jx < i32_units_x).select(nu, fx.Int32(0))
-        for unit_i in range(fx.Index(0), fx.Index(nu), fx.Index(1)):  # type: ignore[call-overload]
+        def unit_body(unit_i, ROLE_Q):  # one unit; the QK and PV waves run separate unit loops (no merged role CFG)
             # lane-derived values are recomputed per unit: the compiler would hoist them out of this loop and keep them
             # live through the key loops
             z = fx.Int32(_llvm.inline_asm(T.i32, [], "s_mov_b32 $0, 0", "=s", has_side_effects=True))
@@ -248,18 +312,35 @@ def compile_sparse_mla_decode_hg(
 
             geom = unit_geom(unit_i)
             warm = fx.Int32(0) > fx.Int32(1)
+            pf = fx.Int32(0) > fx.Int32(1)  # WX: tiles 0 / 1 were loaded by the previous unit
+            sb = fx.Int32(0)  # ring slot of tile 0
             ptrs = [fx.Int32(0) for _ in range_constexpr(4)]
             if const_expr(PERSIST):
                 if fx.Int32(unit_i) > 0:
                     warm = uni(_llvm.load(T.i32, _lds_ptr(lds_rec), alignment=4)) != 0
                 if warm:
                     ptrs = [uni(_llvm.load(T.i32, _lds_ptr(lds_rec + 4 * (i_ + 1)), alignment=4)) for i_ in range_constexpr(4)]
+                    if const_expr(WX):
+                        pf = uni(_llvm.load(T.i32, _lds_ptr(lds_rec + 20), alignment=4)) != 0
+                        sb = uni(_llvm.load(T.i32, _lds_ptr(lds_rec + 24), alignment=4))
                 else:
                     ptrs = unit_ptrs(geom)
             else:
                 ptrs = unit_ptrs(geom)
             info = unit_info(geom, ptrs)
             live, rowc, head_base, nt, n_unit = info.live, info.rowc, info.head_base, info.nt, info.n_unit
+
+            def slot(x):
+                """Ring slot of a non-negative tile position."""
+                return (x & (NS - 1)) if WX else (x % NS)
+
+            sbn = slot(sb + nt) if WX else fx.Int32(0)  # ring slot of the next unit's tile 0
+
+            def ost(hi):
+                """WX: LDS base of the staged O rows of heads 32 hi .. + 31, the two ring slots after the next unit's
+                tiles 0 / 1."""
+                return lds_kv + slot(sbn + 2 + hi) * TILE_B
+
             ids_cur = lds_ids + ((fx.Int32(unit_i) % 2) * (MAXK * 4) if PERSIST else fx.Int32(0))
             ids_nxt = lds_ids + ((fx.Int32(unit_i) + 1) % 2) * (MAXK * 4)
             kps_all = [tx + 64 * NWV * k for k in range_constexpr((MAXK + 64 * NWV - 1) // (64 * NWV))]
@@ -521,7 +602,7 @@ def compile_sparse_mla_decode_hg(
 
             def finalize(acc_f, m_f, l_f):
                 """O / (sum + sink) of this PV wave's dims, as bf16 rows (global, bf16 mode) or staged in LDS."""
-                rv = ks / (l_f + _exp2(sink2 - m_f + PQ))
+                rv = ks / (l_f + _exp2(sink2 * LOG2E - m_f + PQ))
                 if const_expr(COLTERM):
                     comb = []
                     for d in range_constexpr(4):
@@ -548,9 +629,13 @@ def compile_sparse_mla_decode_hg(
                             else:
                                 buffer_ops.buffer_store(Vec.from_elements([lo, hi], fx.Int32), orr, off)
                 else:
-                    # rows of 1 KB at the ring's slots 2 and 3, the 16-byte chunk index XORed with the row (bank-conflict free)
+                    # rows of 1 KB at two ring slots (WX: the two after the next unit's tiles 0 / 1), the 16-byte chunk
+                    # index XORed with the row (bank-conflict free)
                     r8 = Pc.head & 7
-                    orow = lds_kv + OSTAGE + Pc.head * 1024 + 256 * dg + 8 * hh
+                    if const_expr(WX):
+                        orow = ost(ht0) + l32 * 1024 + 256 * dg + 8 * hh
+                    else:
+                        orow = lds_kv + OSTAGE + Pc.head * 1024 + 256 * dg + 8 * hh
                     xr = [16 * (c0 ^ r8) for c0 in range_constexpr(8)]
                     for d in range_constexpr(4):
                         x = acc_f[d]
@@ -582,7 +667,7 @@ def compile_sparse_mla_decode_hg(
                         vv += [fx.Float32(c4[k]) for k in range_constexpr(4)]
                 return vv
 
-            def quantize_rows():
+            def quantize_rows(wxp=False):
                 """All waves: the bf16 rows in LDS -> inverse RoPE -> MXFP8 codes and E8M0 scales. A task is the block
                 pair 2 (t % 8), + 1 of the heads 32 (t // 8) .. + 31 (wave w: the tasks w, w + NWV)."""
                 ocr = buffer_ops.create_buffer_resource_from_addr(
@@ -592,38 +677,8 @@ def compile_sparse_mla_decode_hg(
                     arg_osc, num_records_bytes=fx.Int64(i32_T) * fx.Int64(H * D // 32)
                 )
 
-                def task(t):
-                    blk = 2 * (t % 8) + lane % 2
-                    head = lane // 2 + 32 * (t // 8)
-                    base = lds_kv + OSTAGE + head * 1024 + 128 * (t % 8)
-                    t8 = (4 * (lane % 2)) ^ (head & 7)
-                    dws = []
-                    for j in range_constexpr(4):
-                        v4 = _ld128(base + 16 * (t8 ^ j))
-                        dws += [v4[0], v4[1], v4[2], v4[3]]
-                    vals = []
-                    for j in range_constexpr(16):
-                        vals += [_as_f32(fx.Int32(dws[j]) << 16), _as_f32(fx.Int32(dws[j]) & fx.Int32(-65536))]
-                    if t % 8 == 7:
-                        rot = []
-                        for i in range_constexpr(16):
-                            ev, od = vals[2 * i], vals[2 * i + 1]
-                            rot += [
-                                fx.math.fma(ev, cs_vals[i], od * cs_vals[16 + i]),
-                                fx.math.fma(od, cs_vals[i], -(ev * cs_vals[16 + i])),
-                            ]
-                        vals = rot
-                    amax = fx.Float32(TINY_F32)
-                    for i in range_constexpr(32):
-                        amax = _maxf_nn(amax, _as_f32(_bits(vals[i]) & fx.Int32(0x7FFFFFFF)))
-                    sbf = fx.math.ceil(fx.math.log2(amax / fx.Float32(448.0))) + fx.Float32(127.0)
-                    sbf = fx.arith.minimumf(fx.arith.maximumf(sbf, fx.Float32(0.0)), fx.Float32(254.0))
-                    rs = fx.Float32(fx.math.exp2(fx.Float32(127.0) - sbf))
+                def store(dw8, sbf, blk, head):
                     ok = head < HG
-                    dw8 = [
-                        _pack4_fp8(vals[4 * a] * rs, vals[4 * a + 1] * rs, vals[4 * a + 2] * rs, vals[4 * a + 3] * rs)
-                        for a in range_constexpr(8)
-                    ]
                     off = ((rowc * H + head_base + head) * D + blk * 32) // 4
                     buffer_ops.buffer_store(Vec.from_elements(dw8[0:4], fx.Int32), ocr, off, mask=ok)
                     buffer_ops.buffer_store(Vec.from_elements(dw8[4:8], fx.Int32), ocr, off + 4, mask=ok)
@@ -634,31 +689,103 @@ def compile_sparse_mla_decode_hg(
                         mask=ok,
                     )
 
-                for i_ in range_constexpr(-(-NTASK // NWV)):
-                    if w8 + NWV * i_ < NTASK:
-                        task(w8 + NWV * i_)
+                def task_bf16(dws, blk, head):
+                    """A block without RoPE (its values are the bf16 rows): |x| max as an unsigned max of the bf16 bit
+                    patterns, e4m3 codes by the scaled convert of the bf16 pairs (division by 2^(sbf - 127): the bytes of
+                    the fp32 path ``x * 2^(127 - sbf)``)."""
+                    m = [fx.Int32(dws[j]) & fx.Int32(0x7FFF7FFF) for j in range_constexpr(16)]
+                    for _ in range_constexpr(4):
+                        m = [_pk_max_u16(m[2 * i], m[2 * i + 1]) for i in range_constexpr(len(m) // 2)]
+                    hi16 = m[0] >> 16
+                    lo16 = m[0] & fx.Int32(0xFFFF)
+                    amax = _maxf_nn(fx.Float32(TINY_F32), _as_f32((hi16 > lo16).select(hi16, lo16) << 16))
+                    sbf = fx.math.ceil(fx.math.log2(amax / fx.Float32(448.0))) + fx.Float32(127.0)
+                    sbf = fx.arith.minimumf(fx.arith.maximumf(sbf, fx.Float32(0.0)), fx.Float32(254.0))
+                    sc = fx.Float32(fx.math.exp2(sbf - fx.Float32(127.0)))
+                    dw8 = []
+                    for a in range_constexpr(8):
+                        p_ = _llvm.mlir_undef(Vec.make_type(2, fx.Int16))
+                        for k in range_constexpr(2):
+                            src = Vec.from_elements([fx.Int32(dws[2 * a + k])], fx.Int32).bitcast(fx.BFloat16)
+                            p_ = _rocdl_ods.cvt_scalef32_pk_fp8_bf16(
+                                Vec.make_type(2, fx.Int16), p_, fx.as_ir_value(src), fx.as_ir_value(sc), k == 1
+                            )
+                        dw8.append(fx.Int32(Vec(p_).bitcast(fx.Int32)[0]))
+                    store(dw8, sbf, blk, head)
 
-            rope_wave = (w8 == 7) | ((w8 == 3) & (NTASK > NWV))  # the waves whose tasks quantize dims 448..511
-            sink2 = fx.Float32(0.0)
+                def task(t):
+                    blk = 2 * (t % 8) + lane % 2
+                    head = lane // 2 + 32 * (t // 8)
+                    if const_expr(WX):
+                        base = ost(t // 8) + (lane // 2) * 1024 + 128 * (t % 8)
+                    else:
+                        base = lds_kv + OSTAGE + head * 1024 + 128 * (t % 8)
+                    t8 = (4 * (lane % 2)) ^ (head & 7)
+                    dws = []
+                    for j in range_constexpr(4):
+                        v4 = _ld128(base + 16 * (t8 ^ j))
+                        dws += [v4[0], v4[1], v4[2], v4[3]]
+                    if t % 8 != 7:
+                        task_bf16(dws, blk, head)
+                    else:
+                        task_rope(dws, blk, head)
+
+                def task_rope(dws, blk, head):
+                    """Blocks 14 / 15: the inverse RoPE in fp32, then the fp32 quantization."""
+                    vals = []
+                    for j in range_constexpr(16):
+                        vals += [_as_f32(fx.Int32(dws[j]) << 16), _as_f32(fx.Int32(dws[j]) & fx.Int32(-65536))]
+                    rot = []
+                    for i in range_constexpr(16):
+                        ev, od = vals[2 * i], vals[2 * i + 1]
+                        rot += [
+                            fx.math.fma(ev, cs_vals[i], od * cs_vals[16 + i]),
+                            fx.math.fma(od, cs_vals[i], -(ev * cs_vals[16 + i])),
+                        ]
+                    vals = rot
+                    amax = fx.Float32(TINY_F32)
+                    for i in range_constexpr(32):
+                        amax = _maxf_nn(amax, _as_f32(_bits(vals[i]) & fx.Int32(0x7FFFFFFF)))
+                    sbf = fx.math.ceil(fx.math.log2(amax / fx.Float32(448.0))) + fx.Float32(127.0)
+                    sbf = fx.arith.minimumf(fx.arith.maximumf(sbf, fx.Float32(0.0)), fx.Float32(254.0))
+                    rs = fx.Float32(fx.math.exp2(fx.Float32(127.0) - sbf))
+                    dw8 = [
+                        _pack4_fp8(vals[4 * a] * rs, vals[4 * a + 1] * rs, vals[4 * a + 2] * rs, vals[4 * a + 3] * rs)
+                        for a in range_constexpr(8)
+                    ]
+                    store(dw8, sbf, blk, head)
+
+                if const_expr(wxp):  # WX epilogue: PV wave p takes tasks p and 15 - p (RoPE: p = 0 / 7, SIMDs 0 / 3)
+                    for i_ in range_constexpr(2):
+                        task((w8 - NQW) if i_ == 0 else (15 - (w8 - NQW)))
+                for i_ in range_constexpr(0 if wxp else -(-NTASK // NWV)):
+                    if w8 + NWV * i_ < NTASK:
+                        t_ = w8 + NWV * i_
+                        for w_ in range_constexpr(NWV):
+                            if const_expr(i_ < len(TASKS[w_]) and TASKS[w_][i_] != w_ + NWV * i_):
+                                t_ = (w8 == w_).select(fx.Int32(TASKS[w_][i_]), t_)
+                        task(t_)
+
+            rope_wave = w8 == ROPE_WS[0]  # the waves whose tasks quantize dims 448..511
+            for w_ in ROPE_WS[1:]:
+                rope_wave = rope_wave | (w8 == w_)
+            pfx = fx.Int32(0)  # WX: this unit ends with the WX epilogue (a next unit of >= 4 tiles prefetched)
+
+            def rope_w(pfv):
+                if const_expr(WX):
+                    return ((pfv != 0) & ((w8 == NQW) | (w8 == NQW + 7))) | ((pfv == 0) & rope_wave)
+                return rope_wave
             cs_vals = [fx.Float32(0.0) for _ in range_constexpr(32)]
-            if not isq:
-                sink2 = (
-                    fx.Float32(
-                        _llvm.load(
-                            T.f32,
-                            _g_ptr(
-                                arg_sink + fx.Int64(head_base + ((l32 % 16) if HG == 16 else (32 * ht0 + l32))) * 4
-                            ),
-                            alignment=4,
-                        )
-                    )
-                    * LOG2E
-                )
+            # every wave loads a sink (the QK waves' is unused) outside any branch: its first use is after the key loop's
+            # last DMA wait (``_opaque_f32`` below), so the in-order vmcnt wait for it costs nothing
+            wps_ = (w8 - NQW + NWV) % NWV % NPW
+            sink_head = (l32 % 16) if HG == 16 else (32 * ((wps_ // 4) if NPW == 8 else 0) + l32)
+            sink2 = fx.Float32(_llvm.load(T.f32, _g_ptr(arg_sink + fx.Int64(head_base + sink_head) * 4), alignment=4))
             init_acc = [zero16 for _ in range_constexpr(4)]
             m_f = neg_inf
             l_f = fx.Float32(0.0)
             acc_f = init_acc
-            if isq:
+            if const_expr(ROLE_Q):
                 setup_qk()
                 kps_q = [tx + 64 * NQW * k for k in range_constexpr(MAXK // (64 * NQW))]
                 nxt = [fx.Int32(0) for _ in range_constexpr(2 * (MAXK // (64 * NQW)))]
@@ -680,14 +807,19 @@ def compile_sparse_mla_decode_hg(
                                 hi = buffer_ops.buffer_load(qr, q_dw + 32 * s_ + 4, vec_width=4, dtype=fx.Int32)
                                 fr.append(_cat8(Vec(lo), Vec(hi)))
                             qfrag.append(fr)
-                        _barrier()
-                        _barrier()
-                        S0 = qk(fx.Int32(0), qfrag)
+                        if not pf:  # B1 (ids staged), B2 (tile 0 landed); a pf unit's tile 0 landed before B final
+                            _barrier()
+                            _barrier()
+                        S0 = qk(sb, qfrag)
                         st0 = softmax_first(S0)
                         _barrier()
                         if const_expr(PERSIST):
                             info_nq = unit_info(geom_nq, unit_ptrs_fin(raw_nq))
                             has_nq = info_nq.live & (info_nq.nt > 0)
+                            if const_expr(WX):
+                                pfx = (has_nq & (nt >= 4)).select(fx.Int32(1), fx.Int32(0))
+                                if tx == 0:  # for the PV waves: no VMEM wait of theirs in the key loop
+                                    _llvm.store(_raw(pfx), _lds_ptr(lds_rec + 28), alignment=4)
                             if has_nq:
                                 nxt = stage_load(info_nq, kps_q)
                         results = [fx.as_ir_value(x) for x in st0]
@@ -695,8 +827,13 @@ def compile_sparse_mla_decode_hg(
                             fx.Index(1), fx.Index(nt), fx.Index(1), init=[fx.as_ir_value(x) for x in st0]
                         ):
                             c = fx.Int32(it)
-                            S = qk(c % NS, qfrag)
+                            S = qk(slot(sb + c), qfrag)
                             nst = softmax_next(S, c, c % 2, tuple(fx.Float32(st_[i]) for i in range(3 * HBW)))
+                            if const_expr(WX):
+                                # the next unit's ids before its tiles 0 / 1 load in this unit's last two PV iterations;
+                                # opaque copies keep the conversion here instead of at the loop entry (a vmcnt wait)
+                                if has_nq & (c == nt - 3):
+                                    stage_store([_opaque_i32(v) for v in nxt], kps_q, ids_nxt)
                             _barrier()
                             results = yield [fx.as_ir_value(x) for x in nst]
                         pb = (nt - 1) % 2
@@ -709,7 +846,7 @@ def compile_sparse_mla_decode_hg(
                             _st_f32(lds_fin + (Q.kg * H + Q.head[hb]) * 4, _xlane4(L_ * _exp2(F_ - Rl), _aadd))
                             _st_f32(lds_fin + (2 * H + Q.head[hb]) * 4, Rl)
                         if const_expr(PERSIST):
-                            if has_nq:
+                            if has_nq & ((nt < 4) if WX else (nt > 0)):
                                 stage_store(nxt, kps_q, ids_nxt)
                     else:
                         _barrier()
@@ -726,16 +863,18 @@ def compile_sparse_mla_decode_hg(
                             _barrier()
                 _barrier()
                 if const_expr(mxfp8):
-                    if rope_wave:
+                    if rope_w(pfx):
                         cs_vals = load_cs()
             else:
                 setup_pv()
-                _barrier()
+                if not pf:
+                    _barrier()  # B1
                 if nt > 0:
                     if const_expr(PERSIST):
                         if warm:
-                            for jj in range_constexpr(DMA_PER_WAVE):
-                                dma_step(fx.Int32(NS - 2), jj, fx.Int32(NS - 2))
+                            if not pf:
+                                for jj in range_constexpr(DMA_PER_WAVE):
+                                    dma_step(fx.Int32(NS - 2), jj, slot(sb + NS - 2))
                         else:
                             for c0_ in range_constexpr(NS - 1):
                                 for jj in range_constexpr(DMA_PER_WAVE):
@@ -749,11 +888,16 @@ def compile_sparse_mla_decode_hg(
                 if const_expr(PERSIST):
                     geom_n = unit_geom(fx.Int32(unit_i) + 1)
                     raw_n = unit_ptrs_raw(geom_n)
+                pf_i = fx.Int32(0)  # WX: this unit loads the next unit's tiles 0 / 1 in its last two iterations
                 if nt > 0:
-                    wait_dma(NS - 2)
-                    _barrier()
-                    wait_dma(NS - 3)
-                    _barrier()
+                    if not pf:
+                        wait_dma(NS - 2)
+                        _barrier()  # B2
+                        wait_dma(NS - 3)
+                    _barrier()  # B3
+                    if pf:  # tile 2's slot held the previous unit's staged O rows
+                        for jj in range_constexpr(DMA_PER_WAVE):
+                            dma_step(fx.Int32(NS - 2), jj, slot(sb + NS - 2))
                     acc_f = init_acc
                     if nt > 1:
                         cnt = [0]
@@ -762,41 +906,51 @@ def compile_sparse_mla_decode_hg(
                             k = cnt[0]
                             cnt[0] += 1
                             if k >= 2 and k - 2 < DMA_PER_WAVE:
-                                dma_step(fx.Int32(NS - 1), k - 2, fx.Int32((NS - 1) % NS))
+                                dma_step(fx.Int32(NS - 1), k - 2, slot(sb + NS - 1))
                             _rocdl.sched_barrier(0)
 
-                        acc_1 = pv_first(fx.Int32(0), fx.Int32(0), fill1)
+                        acc_1 = pv_first(sb, fx.Int32(0), fill1)
                         for _ in range_constexpr(DMA_PER_WAVE + 2 - cnt[0]):
                             fill1()
                         wait_dma(NS - 3)
                         _barrier()
+                        if const_expr(WX):
+                            pf_i = uni(_llvm.load(T.i32, _lds_ptr(lds_rec + 28), alignment=4))
                         results = [fx.as_ir_value(x) for x in acc_1]
                         for it, st_ in range(  # type: ignore[call-overload]
                             fx.Index(2), fx.Index(nt), fx.Index(1), init=[fx.as_ir_value(x) for x in acc_1]
                         ):
                             acc_t = [Vec(st_[i]) for i in range_constexpr(4)]
                             c = fx.Int32(it)
-                            dslot = (c + (NS - 2)) % NS
+                            dslot = slot(sb + c + (NS - 2))
                             cnt = [0]
+                            # past the end of the list: the next unit's tiles 0 / 1 (pf), else padding rows
+                            nx = (pf_i != 0) & (c + (NS - 2) >= nt)
+                            tix = nx.select(c + (NS - 2) - nt, c + (NS - 2))
+                            idb = nx.select(ids_nxt, ids_cur)
 
                             def fill():
                                 k = cnt[0]
                                 cnt[0] += 1
                                 if k >= 2 and k - 2 < DMA_PER_WAVE:
-                                    dma_step(c + (NS - 2), k - 2, dslot)
+                                    dma_step(tix, k - 2, dslot, idb)
                                 _rocdl.sched_barrier(0)
 
-                            acc_n = pv_next((c - 1) % NS, (c - 1) % 2, acc_t, fill)
+                            acc_n = pv_next(slot(sb + c - 1), (c - 1) % 2, acc_t, fill)
                             for _ in range_constexpr(DMA_PER_WAVE + 2 - cnt[0]):
                                 fill()
                             wait_dma(NS - 3)
                             _barrier()
                             results = yield [fx.as_ir_value(x) for x in acc_n]
                         acc_l = [Vec(results[i]) for i in range_constexpr(4)]
-                        acc_f = pv_next((nt - 1) % NS, (nt - 1) % 2, acc_l)
+                        acc_f = pv_next(slot(sb + nt - 1), (nt - 1) % 2, acc_l)
                     else:
-                        acc_f = pv_first(fx.Int32(0), fx.Int32(0))
-                    wait_dma(0)
+                        acc_f = pv_first(sb, fx.Int32(0))
+                    if pf_i != 0:
+                        wait_dma(1)  # the next unit's tile 0 (its QK(0) starts at B final); tile 1 before the epilogue
+                    else:
+                        wait_dma(0)
+                sink2 = _opaque_f32(sink2)
                 if const_expr(PERSIST):
                     ptrs_n = unit_ptrs_fin(raw_n)
                     info_n = unit_info(geom_n, ptrs_n)
@@ -805,24 +959,51 @@ def compile_sparse_mla_decode_hg(
                         _llvm.store(_raw(has_next.select(fx.Int32(1), fx.Int32(0))), _lds_ptr(lds_rec), alignment=4)
                         for i_ in range_constexpr(4):
                             _llvm.store(_raw(ptrs_n[i_]), _lds_ptr(lds_rec + 4 * (i_ + 1)), alignment=4)
+                        if const_expr(WX):
+                            _llvm.store(_raw(pf_i), _lds_ptr(lds_rec + 20), alignment=4)
+                            _llvm.store(_raw(sbn), _lds_ptr(lds_rec + 24), alignment=4)
                 _barrier()
                 if const_expr(PERSIST):
-                    if has_next:
+                    if has_next & (pf_i == 0):
                         for t_ in range_constexpr(NS - 2):
                             for jj in range_constexpr(DMA_PER_WAVE):
-                                dma_step(fx.Int32(t_), jj, fx.Int32(t_), ids_nxt)
+                                dma_step(fx.Int32(t_), jj, slot(sbn + t_), ids_nxt)
                 if nt > 0:
                     m_f = _ld_f32(lds_fin + (2 * H + Pc.head) * 4)
                     l_f = _ld_f32(lds_fin + (0 * H + Pc.head) * 4) + _ld_f32(lds_fin + (1 * H + Pc.head) * 4)
+                if pf_i != 0:
+                    wait_dma(0)  # the next unit's tile 1 (QK(1) reads it after B3)
                 if const_expr(mxfp8):
-                    if rope_wave:
+                    if rope_w(pf_i):
                         cs_vals = load_cs()
                 if live:
                     finalize(acc_f, m_f, l_f)
-            if const_expr(mxfp8):
+                pfx = pf_i
+            if const_expr(WX):
+                if const_expr(not ROLE_Q):
+                    ep_inc()
+                if pfx != 0:  # the QK waves are already in the next unit (its QK(0) + softmax)
+                    if const_expr(not ROLE_Q):
+                        ep_wait(unit_i)
+                        if live:
+                            quantize_rows(True)
+                else:
+                    _barrier()
+                    if live:
+                        quantize_rows(False)
+            elif const_expr(mxfp8):
                 _barrier()
                 if live:
                     quantize_rows()
+
+        # the roles iterate their own loop: the compiler does not merge the QK branch's pending loads into the PV
+        # waves' state at the loop header (spurious vmcnt waits for the warm tile DMAs at every unit start)
+        if isq:
+            for unit_i in range(fx.Index(0), fx.Index(nu), fx.Index(1)):  # type: ignore[call-overload]
+                unit_body(unit_i, True)
+        else:
+            for unit_i in range(fx.Index(0), fx.Index(nu), fx.Index(1)):  # type: ignore[call-overload]
+                unit_body(unit_i, False)
 
     @flyc.jit
     def launch(
