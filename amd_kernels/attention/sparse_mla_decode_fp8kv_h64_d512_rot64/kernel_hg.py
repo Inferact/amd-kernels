@@ -26,6 +26,9 @@ those of ``kernel.py``. What this file does differently:
 - hg = 64 is persistent: a workgroup runs its units (rows ``j + k wgs`` of its XCD's chunk) one after the other, the
   ids list is double buffered in LDS, and the next unit's first two tiles load right after the last tile's barrier
   while the epilogue runs. The next unit's indptr entries pass in ``rec`` (LDS).
+- The QK and PV waves run separate unit loops (one ``unit_body`` traced per role): the compiler no longer merges one
+  role's pending loads into the other's state at the loop header (vmcnt waits for the warm tile DMAs at every unit
+  start), and it allocates registers per role (hg 64: 156 VGPRs, no SGPR spills; was 168 and 22).
 - Epilogue cost: a block without RoPE is quantized from its bf16 pairs (the |x| max as an unsigned max of the bf16
   bit patterns, x * 2^k -> e4m3 by ``v_cvt_scalef32_pk_fp8_bf16``: the same bytes as the fp32 path at a third of the
   VALU); at hg = 64 the two RoPE tasks run on different SIMDs; the sink is first used after the key loop's last DMA
@@ -176,7 +179,7 @@ def compile_sparse_mla_decode_hg(
         c_sc = f32_sm * qs * ks
         nu = (i32_units_x - jx + i32_wgs_x - 1) // i32_wgs_x
         nu = (jx < i32_units_x).select(nu, fx.Int32(0))
-        for unit_i in range(fx.Index(0), fx.Index(nu), fx.Index(1)):  # type: ignore[call-overload]
+        def unit_body(unit_i, ROLE_Q):  # one unit; the QK and PV waves run separate unit loops (no merged role CFG)
             # lane-derived values are recomputed per unit: the compiler would hoist them out of this loop and keep them
             # live through the key loops
             z = fx.Int32(_llvm.inline_asm(T.i32, [], "s_mov_b32 $0, 0", "=s", has_side_effects=True))
@@ -710,7 +713,7 @@ def compile_sparse_mla_decode_hg(
             m_f = neg_inf
             l_f = fx.Float32(0.0)
             acc_f = init_acc
-            if isq:
+            if const_expr(ROLE_Q):
                 setup_qk()
                 kps_q = [tx + 64 * NQW * k for k in range_constexpr(MAXK // (64 * NQW))]
                 nxt = [fx.Int32(0) for _ in range_constexpr(2 * (MAXK // (64 * NQW)))]
@@ -876,6 +879,15 @@ def compile_sparse_mla_decode_hg(
                 _barrier()
                 if live:
                     quantize_rows()
+
+        # the roles iterate their own loop: the compiler does not merge the QK branch's pending loads into the PV
+        # waves' state at the loop header (spurious vmcnt waits for the warm tile DMAs at every unit start)
+        if isq:
+            for unit_i in range(fx.Index(0), fx.Index(nu), fx.Index(1)):  # type: ignore[call-overload]
+                unit_body(unit_i, True)
+        else:
+            for unit_i in range(fx.Index(0), fx.Index(nu), fx.Index(1)):  # type: ignore[call-overload]
+                unit_body(unit_i, False)
 
     @flyc.jit
     def launch(
