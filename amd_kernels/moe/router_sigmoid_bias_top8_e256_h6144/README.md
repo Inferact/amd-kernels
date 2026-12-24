@@ -9,6 +9,10 @@ Everything the routed MXFP8 experts of a tensor-parallel rank (GLM-5.4) take, in
 - the rows in MXFP8 (e4m3 codes, e8m0 per 32 columns), row-major and with the scales in the sorted rows' 32-row tiles;
 - the zeroed bf16 buffer the experts accumulate into (optional).
 
+`sort=False` returns only the top-8 and the row-major MXFP8 rows, for an expert-parallel launch that dispatches the rows
+by the ids itself (GLM-5.4 DP8 x EP8 with `fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8`). Same ids, weights, codes and
+scales as with the sort.
+
 Contract: `reference.py` (ids equal outside choices within 1e-5, weights to 2e-6 relative; sort and MXFP8 bit for bit).
 Deterministic, no atomics into outputs, CUDA-graph safe, one call at a time per device (the workspace).
 
@@ -33,5 +37,5 @@ server runs in its place (gate GEMM, top-8, expert sort, quant with the scale so
 ## Tests
 ```bash
 python3 -m pytest tests/moe/router_sigmoid_bias_top8_e256_h6144 -q
-python3 benchmarks/moe/router_sigmoid_bias_top8_e256_h6144/benchmark_router.py [n ...]
+python3 benchmarks/moe/router_sigmoid_bias_top8_e256_h6144/benchmark_router.py [--no-sort] [n ...]
 ```

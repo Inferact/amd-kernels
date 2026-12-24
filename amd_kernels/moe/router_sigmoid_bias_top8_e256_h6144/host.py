@@ -14,6 +14,7 @@ from .reference import E, H, NS, TOPK, shuffle_weight, sorted_rows, unshuffle_we
 
 MAX_TOKENS = kernel.MAX_M
 BLOCKS = (16, 32)
+NO_SORT_BLOCK_M = 32  # the launch without the sort ignores the row block: one compile key
 
 
 def supports(w: torch.Tensor, bias: torch.Tensor | None = None) -> bool:
@@ -31,26 +32,31 @@ class Routing:
     """One call's outputs (``reference.py``): the top-8 (``topk_weights`` fp32, ``topk_ids`` int32, [n, 8]), the expert
     sort in ``block_m``-row blocks (``ids``, ``weights``, ``block_experts``, ``num_valid`` [2]), the MXFP8 rows
     (``codes`` [n, 6144], ``scales`` [n, 192], uint8), the scales at the sorted rows (``sorted_scales`` [rows, 192]) and
-    the zeroed accumulation buffer (``accumulator`` bf16 [n, 6144] or None)."""
+    the zeroed accumulation buffer (``accumulator`` bf16 [n, 6144] or None). Without the sort, the sort's fields, the
+    sorted scales and the accumulator are None."""
 
     topk_weights: torch.Tensor
     topk_ids: torch.Tensor
-    ids: torch.Tensor
-    weights: torch.Tensor
-    block_experts: torch.Tensor
-    num_valid: torch.Tensor
+    ids: torch.Tensor | None
+    weights: torch.Tensor | None
+    block_experts: torch.Tensor | None
+    num_valid: torch.Tensor | None
     codes: torch.Tensor
     scales: torch.Tensor
-    sorted_scales: torch.Tensor
+    sorted_scales: torch.Tensor | None
     accumulator: torch.Tensor | None
     block_m: int
 
 
 def make_routing(n: int, device, block_m: int = 32, accumulator: torch.Tensor | bool = True,
                  sort: bool = True) -> Routing:
-    """Output buffers of one call of ``n`` rows (``accumulator``: the buffer to zero, True: a new one, False: none)."""
-    assert sort, "this package always sorts"
+    """Output buffers of one call of ``n`` rows (``accumulator``: the buffer to zero, True: a new one, False: none;
+    ``sort=False``: no sort and no accumulator)."""
     i32, u8, f32 = torch.int32, torch.uint8, torch.float32
+    if not sort:
+        return Routing(torch.empty(n, TOPK, dtype=f32, device=device), torch.empty(n, TOPK, dtype=i32, device=device),
+                       None, None, None, None, torch.empty(n, H, dtype=u8, device=device),
+                       torch.empty(n, NS, dtype=u8, device=device), None, None, NO_SORT_BLOCK_M)
     rows = sorted_rows(n, block_m)
     if accumulator is True:
         accumulator = torch.empty(n, H, dtype=torch.bfloat16, device=device)
@@ -66,11 +72,11 @@ def make_routing(n: int, device, block_m: int = 32, accumulator: torch.Tensor | 
 _WORK: dict = {}
 
 
-def _workspace(device, mt: int):
-    """The hand-off words of one (device, row tier) and the epoch words (zero, never reset: each call advances each by
-    one). A call writes every word another workgroup polls. Per device, not per stream: graph capture runs on its own
-    stream."""
-    key = (device.index, mt)
+def _workspace(device, mt: int, sort: bool):
+    """The hand-off words of one (device, row tier, mode) and the epoch words (zero, never reset: each call advances
+    each by one). A call writes every word another workgroup polls; only a call with the sort publishes routes and
+    rows, so each mode has its own. Per device, not per stream: graph capture runs on its own stream."""
+    key = (device.index, mt, sort)
     ws = _WORK.get(key)
     if ws is None:
         if torch.cuda.is_current_stream_capturing():
@@ -85,28 +91,32 @@ def _route(x, w, bias, routed_scaling_factor=1.0, *, expert_offset: int = 0, blo
            out: Routing | None = None, sort: bool = True):
     """The routing of ``x`` bf16 [n, 6144] (n <= 64) over 256 experts the rank holds: gate ``w`` in
     ``shuffle_weight``'s layout, fp32 correction ``bias`` [256]; ``Routing`` (``out`` when given, made by
-    ``make_routing``). One launch, deterministic, no atomics into outputs, CUDA-graph safe; one call at a time per
-    device (the workspace). ``expert_offset`` and ``sort`` are the family's arguments: 0 and True here."""
+    ``make_routing(n, .., sort=sort)``). ``sort=False`` leaves out the expert sort, for experts that take the top-8 and
+    the row-major MXFP8 rows themselves (expert-parallel dispatch). One launch, deterministic, no atomics into outputs,
+    CUDA-graph safe; one call at a time per device (the workspace). ``expert_offset`` is the family's argument: 0
+    here."""
     n = x.shape[0]
-    assert expert_offset == 0 and sort, "every expert is local and the sort is part of the launch"
+    assert expert_offset == 0, "every expert is local"
     assert x.ndim == 2 and x.shape[1] == H and x.dtype == torch.bfloat16 and x.is_contiguous()
     assert supports(w, bias) and x.device == w.device and 1 <= n <= MAX_TOKENS
     if out is None:
-        out = make_routing(n, x.device, block_m)
+        out = make_routing(n, x.device, block_m, sort=sort)
+    assert (out.ids is not None) == sort and out.topk_ids.shape == (n, TOPK) and out.codes.shape == (n, H)
     bm = out.block_m
-    rows = out.ids.numel()
-    assert bm in BLOCKS and rows == sorted_rows(n, bm) and out.topk_ids.shape == (n, TOPK) and out.codes.shape == (n, H)
+    rows = out.ids.numel() if sort else 0
+    assert not sort or (bm in BLOCKS and rows == sorted_rows(n, bm))
     acc = out.accumulator
     assert acc is None or (acc.shape == (n, H) and acc.dtype == torch.bfloat16 and acc.is_contiguous())
     mt = (n + 15) // 16
-    part, flags = _workspace(x.device, mt)
+    part, flags = _workspace(x.device, mt, sort)
     scale = struct.unpack("<i", struct.pack("<f", routed_scaling_factor))[0]
-    fn = kernel.compile_route(mt, bm, acc is not None)
-    _run_compiled(fn, x.data_ptr(), w.data_ptr(), bias.data_ptr(),
-                  part.data_ptr(), flags.data_ptr(), out.codes.data_ptr(), out.scales.data_ptr(),
-                  out.sorted_scales.data_ptr(), (out.codes if acc is None else acc).data_ptr(),
-                  out.topk_weights.data_ptr(), out.topk_ids.data_ptr(), out.ids.data_ptr(), out.weights.data_ptr(),
-                  out.block_experts.data_ptr(), out.num_valid.data_ptr(), n, scale, rows, torch.cuda.current_stream())
+    fn = kernel.compile_route(mt, bm, acc is not None, sort)
+    sorted_out = ((out.sorted_scales, out.ids, out.weights, out.block_experts, out.num_valid) if sort else
+                  (out.scales,) * 5)  # not written without the sort
+    _run_compiled(fn, x.data_ptr(), w.data_ptr(), bias.data_ptr(), part.data_ptr(), flags.data_ptr(),
+                  out.codes.data_ptr(), out.scales.data_ptr(), sorted_out[0].data_ptr(),
+                  (out.codes if acc is None else acc).data_ptr(), out.topk_weights.data_ptr(), out.topk_ids.data_ptr(),
+                  *(t.data_ptr() for t in sorted_out[1:]), n, scale, rows, torch.cuda.current_stream())
     return out
 
 
@@ -114,13 +124,15 @@ WARM_UP_TOKENS = (16, 32, 48, 64)
 
 
 def _mode(x, w, bias, routed_scaling_factor=1.0, *, expert_offset=0, block_m=32, out=None, sort=True):
-    return (out.block_m if out is not None else block_m, out is None or out.accumulator is not None)
+    if not sort:
+        return (NO_SORT_BLOCK_M, False, False)
+    return (out.block_m if out is not None else block_m, out is None or out.accumulator is not None, True)
 
 
 def _inputs(mode, n, x, w, bias, routed_scaling_factor=1.0, **_):
-    bm, zero = mode
+    bm, zero, sort = mode
     return (torch.zeros(n, H, dtype=torch.bfloat16, device=x.device), w, bias, routed_scaling_factor), {
-        "out": make_routing(n, x.device, bm, zero)}
+        "out": make_routing(n, x.device, bm, zero, sort=sort), "sort": sort}
 
 
 router_sigmoid_bias_top8_e256_h6144 = entry(

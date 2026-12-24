@@ -31,9 +31,10 @@ def test_blocker_of_the_all_experts_package():
     x, w, b = meta(64, 6144), meta(256, 6144), meta(256, dtype=torch.float32)
     assert moe.expert_routing_blocker(x, w, b, 8) is None
     assert "faster" in moe.expert_routing_blocker(meta(65, 6144), w, b, 8)
-    assert "sort" in moe.expert_routing_blocker(x, w, b, 8, sort=False)
+    assert moe.expert_routing_blocker(x, w, b, 8, sort=False) is None
+    assert "faster" in moe.expert_routing_blocker(meta(65, 6144), w, b, 8, sort=False)
     assert "every expert" in moe.expert_routing_blocker(x, w, b, 8, expert_offset=32)
-    assert "sort" in moe.prepare_expert_routing(w, b, 8, sort=False)
+    assert "every expert" in moe.expert_routing_blocker(x, w, b, 8, expert_offset=32, sort=False)
     assert "every expert" in moe.prepare_expert_routing(w, b, 8, expert_offset=32)
 
 

@@ -139,7 +139,7 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   routing of one EP rank: gate GEMM, sigmoid + bias top-8, the local experts' sort and the MXFP8 rows they take.
 - [`moe/router_sigmoid_bias_top8_e256_h6144`](moe/router_sigmoid_bias_top8_e256_h6144/README.md): the decode MoE
   routing of a rank that holds all 256 experts (H 6144): gate GEMM, sigmoid + bias top-8, the expert sort, the MXFP8
-  rows and their sorted scales in one launch.
+  rows and their sorted scales in one launch; or, without the sort, the top-8 and the MXFP8 rows.
 - [`moe/router_sigmoid_bias_top16_e896_h7168`](moe/router_sigmoid_bias_top16_e896_h7168/README.md): the MoE router,
   bf16 gate GEMM + sigmoid + correction bias + top-16 + renormalisation, two launches.
 - [`moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8`](moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8/README.md):

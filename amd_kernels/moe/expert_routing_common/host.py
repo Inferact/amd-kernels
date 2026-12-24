@@ -13,7 +13,7 @@ _ROUTES = Routes("expert_routing", {(8192, 256, 8): "amd_kernels.moe.router_sigm
 _OP = _ROUTES.op
 # measured, graph replay, MI355X (benchmarks/moe/<package>/benchmark_router.py), by hidden size
 ROWS = {8192: Rows((1, 448), (1025, 32768)), 6144: Rows((1, 64))}
-ROWS_NO_SORT = {8192: Rows((1, 448))}  # the prefill pair without the sort is not measured
+ROWS_NO_SORT = {8192: Rows((1, 448)), 6144: Rows((1, 64))}  # the prefill pair without the sort is not measured
 
 
 def _entry(key):

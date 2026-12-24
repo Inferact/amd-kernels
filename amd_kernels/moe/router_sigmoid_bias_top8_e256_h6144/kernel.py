@@ -155,9 +155,11 @@ def _umax(a, b):
 
 @functools.cache
 @launcher
-def compile_route(mt: int, block_m: int, zero: bool = True):
+def compile_route(mt: int, block_m: int, zero: bool = True, sort: bool = True):
     """The routing of ``16 (mt - 1) < M <= 16 mt`` rows with the sort in ``block_m``-row blocks; ``zero``: also zero the
-    experts' bf16 accumulation buffer."""
+    experts' bf16 accumulation buffer; ``sort=False``: only the top-8 and the row-major MXFP8 rows (nothing published,
+    no sort, no sorted scales, ``block_m`` ignored)."""
+    assert sort or not zero
     KS, MS, NBK = config(mt)
     SR = MS * 16
     G = 4 * KS * MS
@@ -176,7 +178,8 @@ def compile_route(mt: int, block_m: int, zero: bool = True):
         first: fx.Array[fx.Int32, E, 16]
         misc: fx.Array[fx.Int32, 4, 16]
 
-    name = f"moe_route_e{E}_h{H}_top{TOPK}_mt{mt}_bm{block_m}_ks{KS}" + ("_z" if zero else "")
+    name = (f"moe_route_e{E}_h{H}_top{TOPK}_mt{mt}_bm{block_m}_ks{KS}" if sort else
+            f"moe_route_e{E}_h{H}_top{TOPK}_mt{mt}_ks{KS}_nosort") + ("_z" if zero else "")
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
     def kernel(arg_x: fx.Int64, arg_w: fx.Int64, arg_bias: fx.Int64, arg_part: fx.Int64, arg_flags: fx.Int64,
@@ -284,136 +287,138 @@ def compile_route(mt: int, block_m: int, zero: bool = True):
                 buffer_ops.buffer_store((es[0] | (es[1] << 8)).to(fx.Int16), xsr, qrow * NS + blk * 2,
                                         offset_is_bytes=True, mask=qok & bok & (g == 0))
                 exps.append((bok, blk, es))
-            if bid == SORT_WG:
-                # every route of the call (polled until each carries the parity), in route order, padded to block_m
-                routes = i32_m * TOPK
-                sid = buffer_ops.create_buffer_resource_from_addr(arg_sid, num_records_bytes=i32_rows * 4)
-                swt = buffer_ops.create_buffer_resource_from_addr(arg_swt, num_records_bytes=i32_rows * 4)
-                rk = [fx.Int32(0)] * CPW
-                rw = [fx.Int32(0)] * CPW
+            if const_expr(sort):
+                if bid == SORT_WG:
+                    # every route of the call (polled until each carries the parity), in route order, padded to block_m
+                    routes = i32_m * TOPK
+                    sid = buffer_ops.create_buffer_resource_from_addr(arg_sid, num_records_bytes=i32_rows * 4)
+                    swt = buffer_ops.create_buffer_resource_from_addr(arg_swt, num_records_bytes=i32_rows * 4)
+                    rk = [fx.Int32(0)] * CPW
+                    rw = [fx.Int32(0)] * CPW
+                    stale = fx.Int32(1)
+                    while stale != 0:
+                        bad = fx.Int32(0)
+                        nk, nw = [], []
+                        for c in range_constexpr(CPW):
+                            rt = (wave * CPW + c) * 64 + lane
+                            inside = rt < routes
+                            rv = Vec(buffer_ops.buffer_load(pub, rt * 2, vec_width=2, dtype=fx.Int32, mask=inside,
+                                                            cache_modifier=SC1 | 1))
+                            idw = fx.Int32(rv[0])
+                            bad = bad | inside.select(((idw >> 31) & 1) ^ par, fx.Int32(0))
+                            nk.append(idw & 0x7FFFFFFF)
+                            nw.append(fx.Int32(rv[1]))
+                        rk = nk
+                        rw = nw
+                        stale = _popc(_ballot(bad != 0))
+                        fx.rocdl.s_sleep(1)
+                    # per (wave, chunk, expert) route counts, an exclusive scan over (wave, chunk) per expert, then each
+                    # route's row = expert start + routes of the expert in earlier chunks + earlier lanes of its chunk
+                    tab = smem.tab.ptr
+                    for j in range_constexpr(-(-TAB // 256)):
+                        if tx + 256 * j < TAB:
+                            tab[tx + 256 * j] = 0
+                    fx.rocdl.s_waitcnt(lgkmcnt=0)
+                    _barrier()
+                    sm = []
+                    for c in range_constexpr(CPW):
+                        r = (wave * CPW + c) * 64 + lane
+                        k = rk[c]
+                        loc = r < routes
+                        same = _ballot(loc)
+                        for bit in range(KEY_BITS):
+                            on = ((k >> bit) & 1) != 0
+                            bb = _ballot(on)
+                            same = same & on.select(bb, ~bb)
+                        n = _popc(same)
+                        sm.append((r, k, loc, same))
+                        last = n - 1 == _below(same, fx.Int32(0))
+                        tab[(wave * CPW + c) * TS + (loc & last).select(k, fx.Int32(E))] = n
+                    fx.rocdl.s_waitcnt(lgkmcnt=0)
+                    _barrier()
+                    # lane tx owns expert tx
+                    run = fx.Int32(0)
+                    for j in range_constexpr(4 * CPW):
+                        t = fx.Int32(tab[j * TS + tx])
+                        tab[j * TS + tx] = run
+                        run = run + t
+                    padded = (run + (block_m - 1)) & ~(block_m - 1)
+                    end = _wave_incl_scan(padded)
+                    if lane == 63:
+                        smem.misc.ptr[wave] = end
+                    fx.rocdl.s_waitcnt(lgkmcnt=0)
+                    _barrier()
+                    nv = fx.Int32(0)
+                    base = fx.Int32(0)
+                    for j in range_constexpr(4):
+                        t = fx.Int32(smem.misc.ptr[j])
+                        base = base + (wave > j).select(t, fx.Int32(0))
+                        nv = nv + t
+                    end = end + base
+                    start = end - padded
+                    smem.first.ptr[tx] = start
+                    fx.rocdl.s_waitcnt(lgkmcnt=0)
+                    _barrier()
+                    for c in range_constexpr(CPW):
+                        r, k, loc, same = sm[c]
+                        ks_ = loc.select(k, fx.Int32(0))
+                        row = _below(same, fx.Int32(smem.first.ptr[ks_]) + fx.Int32(tab[(wave * CPW + c) * TS + ks_]))
+                        tok = r // TOPK
+                        buffer_ops.buffer_store((row & 0x7FFFFFFF) | (par << 31), rows, r, mask=r < SLOTS,
+                                                cache_modifier=SC1)
+                        buffer_ops.buffer_store(tok | ((r - tok * TOPK) << 24), sid, row, mask=loc)
+                        buffer_ops.buffer_store(rw[c], swt, row, mask=loc)
+                    # the expert's padding rows: up to 3 single rows to a multiple of 4, then 4 rows a store
+                    lo = start + run
+                    al = (lo + 3) & ~3
+                    padw = i32_m | PAD_SLOT
+                    pad4 = Vec.from_elements([padw] * 4, fx.Int32)
+                    zero4 = Vec.filled(4, 0, fx.Int32)
+                    for s in range_constexpr(3):
+                        buffer_ops.buffer_store(padw, sid, lo + s, mask=lo + s < al)
+                        buffer_ops.buffer_store(fx.Int32(0), swt, lo + s, mask=lo + s < al)
+                    for s in range_constexpr(block_m // 4):
+                        pp = al + 4 * s
+                        buffer_ops.buffer_store(pad4, sid, pp * 4, offset_is_bytes=True, mask=pp < end)
+                        buffer_ops.buffer_store(zero4, swt, pp * 4, offset_is_bytes=True, mask=pp < end)
+                    er = buffer_ops.create_buffer_resource_from_addr(arg_eid, num_records_bytes=(i32_rows >> shift) * 4)
+                    for s in range_constexpr(-(-mt * 16 // block_m)):  # a token takes an expert at most once
+                        bb = (start >> shift) + s
+                        buffer_ops.buffer_store(fx.Int32(tx), er, bb, mask=bb < (end >> shift))
+                    nr = buffer_ops.create_buffer_resource_from_addr(arg_nv, num_records_bytes=8)
+                    buffer_ops.buffer_store(Vec.from_elements([nv, i32_m], fx.Int32), nr, 0, mask=tx == 0)
+
+            if const_expr(sort):
+                # lane (g, l16) stores the scale bytes of routes (row0 + l16, g) and (row0 + l16, g + 4)
+                ss_bytes = ((i32_rows + 31) & ~31) * NS  # whole 32-row tiles
+                ssr = buffer_ops.create_buffer_resource_from_addr(arg_ss, num_records_bytes=ss_bytes)
+                token = row0 + l16
+                tok_ok = token < i32_m
+                dst = [fx.Int32(0)] * 2
                 stale = fx.Int32(1)
                 while stale != 0:
                     bad = fx.Int32(0)
-                    nk, nw = [], []
-                    for c in range_constexpr(CPW):
-                        rt = (wave * CPW + c) * 64 + lane
-                        inside = rt < routes
-                        rv = Vec(buffer_ops.buffer_load(pub, rt * 2, vec_width=2, dtype=fx.Int32, mask=inside,
-                                                        cache_modifier=SC1 | 1))
-                        idw = fx.Int32(rv[0])
-                        bad = bad | inside.select(((idw >> 31) & 1) ^ par, fx.Int32(0))
-                        nk.append(idw & 0x7FFFFFFF)
-                        nw.append(fx.Int32(rv[1]))
-                    rk = nk
-                    rw = nw
+                    nd = []
+                    for s in range_constexpr(2):
+                        rwd = fx.Int32(buffer_ops.buffer_load(rows, token * TOPK + g + 4 * s, vec_width=1,
+                                                              dtype=fx.Int32, mask=tok_ok, cache_modifier=SC1 | 1))
+                        bad = bad | tok_ok.select(((rwd >> 31) & 1) ^ par, fx.Int32(0))
+                        nd.append(rwd & 0x7FFFFFFF)
+                    dst = nd
                     stale = _popc(_ballot(bad != 0))
                     fx.rocdl.s_sleep(1)
-                # per (wave, chunk, expert) route counts, an exclusive scan over (wave, chunk) per expert, then each
-                # route's row = expert start + routes of the expert in earlier chunks + earlier lanes of its chunk
-                tab = smem.tab.ptr
-                for j in range_constexpr(-(-TAB // 256)):
-                    if tx + 256 * j < TAB:
-                        tab[tx + 256 * j] = 0
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                _barrier()
-                sm = []
-                for c in range_constexpr(CPW):
-                    r = (wave * CPW + c) * 64 + lane
-                    k = rk[c]
-                    loc = r < routes
-                    same = _ballot(loc)
-                    for bit in range(KEY_BITS):
-                        on = ((k >> bit) & 1) != 0
-                        bb = _ballot(on)
-                        same = same & on.select(bb, ~bb)
-                    n = _popc(same)
-                    sm.append((r, k, loc, same))
-                    last = n - 1 == _below(same, fx.Int32(0))
-                    tab[(wave * CPW + c) * TS + (loc & last).select(k, fx.Int32(E))] = n
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                _barrier()
-                # lane tx owns expert tx
-                run = fx.Int32(0)
-                for j in range_constexpr(4 * CPW):
-                    t = fx.Int32(tab[j * TS + tx])
-                    tab[j * TS + tx] = run
-                    run = run + t
-                padded = (run + (block_m - 1)) & ~(block_m - 1)
-                end = _wave_incl_scan(padded)
-                if lane == 63:
-                    smem.misc.ptr[wave] = end
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                _barrier()
-                nv = fx.Int32(0)
-                base = fx.Int32(0)
-                for j in range_constexpr(4):
-                    t = fx.Int32(smem.misc.ptr[j])
-                    base = base + (wave > j).select(t, fx.Int32(0))
-                    nv = nv + t
-                end = end + base
-                start = end - padded
-                smem.first.ptr[tx] = start
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                _barrier()
-                for c in range_constexpr(CPW):
-                    r, k, loc, same = sm[c]
-                    ks_ = loc.select(k, fx.Int32(0))
-                    row = _below(same, fx.Int32(smem.first.ptr[ks_]) + fx.Int32(tab[(wave * CPW + c) * TS + ks_]))
-                    tok = r // TOPK
-                    buffer_ops.buffer_store((row & 0x7FFFFFFF) | (par << 31), rows, r, mask=r < SLOTS,
-                                            cache_modifier=SC1)
-                    buffer_ops.buffer_store(tok | ((r - tok * TOPK) << 24), sid, row, mask=loc)
-                    buffer_ops.buffer_store(rw[c], swt, row, mask=loc)
-                # the expert's padding rows: up to 3 single rows to a multiple of 4, then 4 rows a store
-                lo = start + run
-                al = (lo + 3) & ~3
-                padw = i32_m | PAD_SLOT
-                pad4 = Vec.from_elements([padw] * 4, fx.Int32)
-                zero4 = Vec.filled(4, 0, fx.Int32)
-                for s in range_constexpr(3):
-                    buffer_ops.buffer_store(padw, sid, lo + s, mask=lo + s < al)
-                    buffer_ops.buffer_store(fx.Int32(0), swt, lo + s, mask=lo + s < al)
-                for s in range_constexpr(block_m // 4):
-                    pp = al + 4 * s
-                    buffer_ops.buffer_store(pad4, sid, pp * 4, offset_is_bytes=True, mask=pp < end)
-                    buffer_ops.buffer_store(zero4, swt, pp * 4, offset_is_bytes=True, mask=pp < end)
-                er = buffer_ops.create_buffer_resource_from_addr(arg_eid, num_records_bytes=(i32_rows >> shift) * 4)
-                for s in range_constexpr(-(-mt * 16 // block_m)):  # a token takes an expert at most once
-                    bb = (start >> shift) + s
-                    buffer_ops.buffer_store(fx.Int32(tx), er, bb, mask=bb < (end >> shift))
-                nr = buffer_ops.create_buffer_resource_from_addr(arg_nv, num_records_bytes=8)
-                buffer_ops.buffer_store(Vec.from_elements([nv, i32_m], fx.Int32), nr, 0, mask=tx == 0)
-
-            # lane (g, l16) stores the scale bytes of routes (row0 + l16, g) and (row0 + l16, g + 4)
-            ss_bytes = ((i32_rows + 31) & ~31) * NS  # whole 32-row tiles
-            ssr = buffer_ops.create_buffer_resource_from_addr(arg_ss, num_records_bytes=ss_bytes)
-            token = row0 + l16
-            tok_ok = token < i32_m
-            dst = [fx.Int32(0)] * 2
-            stale = fx.Int32(1)
-            while stale != 0:
-                bad = fx.Int32(0)
-                nd = []
-                for s in range_constexpr(2):
-                    rwd = fx.Int32(buffer_ops.buffer_load(rows, token * TOPK + g + 4 * s, vec_width=1,
-                                                          dtype=fx.Int32, mask=tok_ok, cache_modifier=SC1 | 1))
-                    bad = bad | tok_ok.select(((rwd >> 31) & 1) ^ par, fx.Int32(0))
-                    nd.append(rwd & 0x7FFFFFFF)
-                dst = nd
-                stale = _popc(_ballot(bad != 0))
-                fx.rocdl.s_sleep(1)
-            for bok, blk, es in exps:
-                for kk in range_constexpr(2):
-                    y = blk * 2 + kk
-                    yo = (y // 8) * 256 + (y % 4) * 64 + (y % 8) // 4 * 2
-                    for s in range_constexpr(2):
-                        x = dst[s]
-                        xo = (x // 32) * (NS * 32) + (x % 16) * 4 + (x % 32) // 16
-                        buffer_ops.buffer_store(es[kk].to(fx.Int8), ssr, xo + yo, offset_is_bytes=True,
-                                                mask=tok_ok & bok)
+                for bok, blk, es in exps:
+                    for kk in range_constexpr(2):
+                        y = blk * 2 + kk
+                        yo = (y // 8) * 256 + (y % 4) * 64 + (y % 8) // 4 * 2
+                        for s in range_constexpr(2):
+                            x = dst[s]
+                            xo = (x // 32) * (NS * 32) + (x % 16) * 4 + (x % 32) // 16
+                            buffer_ops.buffer_store(es[kk].to(fx.Int8), ssr, xo + yo, offset_is_bytes=True,
+                                                    mask=tok_ok & bok)
         else:
-            # every token slot of the tier publishes (so a call rewrites every word the sort may poll); only the first M
-            # write the outputs
+            # with the sort, every token slot of the tier publishes (so a call rewrites every word the sort may poll);
+            # only the first M write the outputs
             c = (bid // 4) * 3 + tile
             if c < 4 * mt:
                 tok = c * 4 + wave
@@ -478,9 +483,10 @@ def compile_route(mt: int, block_m: int, zero: bool = True):
                 keep = live & (lane < TOPK)
                 buffer_ops.buffer_store(ow, twr, tok * TOPK + lane, mask=keep)
                 buffer_ops.buffer_store(oi, tir, tok * TOPK + lane, mask=keep)
-                buffer_ops.buffer_store(Vec.from_elements([oi | (par << 31), ow.bitcast(fx.Int32)], fx.Int32),
-                                        pub, (tok * TOPK + lane) * 8, offset_is_bytes=True, mask=lane < TOPK,
-                                        cache_modifier=SC1)
+                if const_expr(sort):
+                    buffer_ops.buffer_store(Vec.from_elements([oi | (par << 31), ow.bitcast(fx.Int32)], fx.Int32),
+                                            pub, (tok * TOPK + lane) * 8, offset_is_bytes=True, mask=lane < TOPK,
+                                            cache_modifier=SC1)
 
     @flyc.jit
     def launch(arg_x: fx.Int64, arg_w: fx.Int64, arg_bias: fx.Int64, arg_part: fx.Int64, arg_flags: fx.Int64,

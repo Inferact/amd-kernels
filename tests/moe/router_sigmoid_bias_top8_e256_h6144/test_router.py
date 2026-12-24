@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The all-experts routing launch against ``reference.py``: every row count of its tiers, both row blocks, rows that
-grow and shrink in a tier, repeated calls and CUDA-graph replay on refreshed rows, and the family's prepared handle."""
+grow and shrink in a tier, repeated calls and CUDA-graph replay on refreshed rows, the launch without the sort (alone
+and between calls with it) and the family's prepared handle."""
 import pytest
 import torch
 
@@ -43,11 +44,13 @@ def fill(out):
     """Garbage in every output, so a word the launch fails to write cannot pass."""
     for f in ("topk_weights", "topk_ids", "ids", "weights", "block_experts", "num_valid", "codes", "scales",
               "sorted_scales", "accumulator"):
-        getattr(out, f).view(torch.uint8).fill_(0xA5)
+        if getattr(out, f) is not None:
+            getattr(out, f).view(torch.uint8).fill_(0xA5)
     return out
 
 
-def check(r, x, w, bias):
+def check_top8(r, x, w, bias):
+    """The top-8 and the row-major MXFP8 rows; returns the reference scales."""
     lg = logits_reference(x, w)
     rw, ri = top8_reference(lg, bias, SCALE)
     choice = sigmoid_reference(lg) + bias
@@ -61,6 +64,11 @@ def check(r, x, w, bias):
     assert rel.numel() == 0 or rel.max().item() < 2e-6
     codes, scales = quantize_mxfp8(x)
     assert torch.equal(r.codes, codes) and torch.equal(r.scales, scales)
+    return scales
+
+
+def check(r, x, w, bias):
+    scales = check_top8(r, x, w, bias)
     ids, wts, eids, nv, route_row = sort_reference(r.topk_ids, r.topk_weights, r.block_m)
     v = int(nv[0])
     assert torch.equal(r.num_valid, nv)
@@ -143,6 +151,66 @@ def test_prepared_entry(gate):
         v = int(b.num_valid[0])
         assert torch.equal(a.num_valid, b.num_valid) and torch.equal(a.ids[:v], b.ids[:v])
         assert torch.equal(a.topk_ids, b.topk_ids) and torch.equal(a.codes, b.codes)
+
+
+@pytest.mark.parametrize("n", ROWS)
+def test_no_sort_matches_reference(gate, n):
+    w, ws, bias, norm = gate
+    for seed in range(4):
+        x = make_x(n, seed, norm)
+        out = fill(make_routing(n, x.device, sort=False))
+        r = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=out, sort=False)
+        assert r.ids is None and r.sorted_scales is None and r.accumulator is None
+        check_top8(r, x, w, bias)
+
+
+def test_modes_interleave(gate):
+    """Calls with and without the sort in one row tier: each mode's parity hand-off holds."""
+    w, ws, bias, norm = gate
+    for i, n in enumerate((4, 8, 16, 1, 12, 33, 64, 49, 3) * 3):
+        x = make_x(n, 300 + i, norm)
+        sort = (i * 7) % 3 != 0
+        r = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=fill(make_routing(n, x.device, sort=sort)),
+                                                sort=sort)
+        (check if sort else check_top8)(r, x, w, bias)
+
+
+@pytest.mark.parametrize("n", (1, 8, 16, 32, 64))
+def test_no_sort_graph_replay(gate, n):
+    w, ws, bias, norm = gate
+    calls = 4
+    xs = [make_x(n, 200 + i, norm) for i in range(calls)]
+    outs = [make_routing(n, xs[0].device, sort=False) for _ in range(calls)]
+    router_sigmoid_bias_top8_e256_h6144(xs[0], ws, bias, SCALE, out=outs[0], sort=False)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        for x, o in zip(xs, outs):
+            router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=o, sort=False)
+    for rnd in range(4):
+        for i, x in enumerate(xs):
+            x.copy_(make_x(n, 2000 * rnd + i, norm))
+            fill(outs[i])
+        g.replay()
+        torch.cuda.synchronize()
+        for x, o in zip(xs, outs):
+            check_top8(o, x, w, bias)
+            e = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, sort=False)
+            for f in ("topk_weights", "topk_ids", "codes", "scales"):
+                assert torch.equal(getattr(e, f).view(torch.uint8), getattr(o, f).view(torch.uint8)), f
+
+
+def test_prepared_entry_no_sort(gate):
+    import amd_kernels.moe as moe
+
+    w, ws, bias, norm = gate
+    h = moe.prepare_expert_routing(w, bias, 8, SCALE, sort=False)
+    assert not isinstance(h, str), h
+    for n in (1, 8, 64):
+        x = make_x(n, n, norm)
+        a, b = h(x, out=h.make_out(n)), router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, sort=False)
+        assert torch.equal(a.topk_ids, b.topk_ids) and torch.equal(a.topk_weights, b.topk_weights)
+        assert torch.equal(a.codes, b.codes) and torch.equal(a.scales, b.scales)
 
 
 def test_shuffle_is_a_permutation():
