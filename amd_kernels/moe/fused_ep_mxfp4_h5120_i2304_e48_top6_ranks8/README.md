@@ -22,6 +22,9 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
   disagree traps). Validate the model's accuracy before use.
+- `fp4_gemm2` (experimental, with `fp4_dispatch`): those calls also write the routed experts' activations (GEMM1's
+  output) as MXFP4 and run their GEMM2 as FP4 x FP4 (`reference.ep_reference(mxfp4_gemm2=True)`); the shared expert
+  keeps MXFP8. Rank-local. Validate the model's accuracy before use.
 
 ## Entry points
 

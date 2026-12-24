@@ -67,6 +67,8 @@ MIX_FROM = 511
 # with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
 # tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
 FP4_DISPATCH_HINT = DISPATCH[3][0]
+# fp4_gemm2: the 128-row tier's GEMM2 ring stages, in the LDS of 3 MXFP8 ones (8 ranks, epr 49: -1 us at 612-720 tokens)
+A4G2_NB2_128 = 6
 
 
 def _fp4_call(rows_hint) -> bool:
@@ -349,6 +351,8 @@ class ExpertParallel:
                 kwargs["mix"] = True
             if self.fp4_gemm2:
                 kwargs["a4g2"] = True
+                if bm == 128:
+                    nb2 = A4G2_NB2_128
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w13.view(-1),

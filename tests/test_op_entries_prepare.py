@@ -165,6 +165,13 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     ep.host.FP8_RETURN_BM = 128
     fx = {"epr": 48, "shared_expert": True, "fp8_return": True}
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_expert=True, fp8_return=True)[2] == fx
+    ep.host.FP4_DISPATCH_HINT = 160
+    assert "no FP4 x FP4 GEMM2" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, fp4_dispatch=True,
+                                                                fp4_gemm2=True)
+    ep.host.A4G2_NB2_128 = 6
+    assert "without fp4_dispatch" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, fp4_gemm2=True)
+    gx = {"epr": 48, "fp4_dispatch": True, "fp4_gemm2": True}
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, fp4_dispatch=True, fp4_gemm2=True)[2] == gx
 
     class Weights(SimpleNamespace):
         from_row_major = classmethod(lambda cls, *a: cls(form="row_major"))
