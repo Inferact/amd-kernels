@@ -5,11 +5,19 @@
 A stage-1 value that fp32 sums move across a bf16 or e4m3 rounding boundary changes by a whole e4m3 step, and one such
 value can dominate a row's output error; a bound on that error alone is either too tight or says little. So:
 
-The error of the sums is the matrix instruction's. ``mfma_scale_f32_16x16x128`` on e4m3 operands, alone, on random
-operands against fp64 (131072 results each), in units of 2^-24 sum |a b|: rms 139 and max 1838 for one 128-term step,
-rms 102 and max 1100 for 2 chained steps, rms 31 and max 197 for 24; a serial fp32 sum has rms 0.1. The rms falls as
-1 / sqrt(steps): the steps' errors are independent. The bound takes 2048 2^-24 sum |a b| for each step and adds the
-steps in quadrature: above every measured maximum (2048, 1448 and 418 at 1, 2 and 24 steps). So:
+The error of the sums is the matrix instruction's. A 128-term step of ``mfma_scale_f32_16x16x128`` errs in proportion to
+its largest |a b|, as if the products were aligned to it, not to sum |a b|: alone, on random operands against fp64, at
+most 1.27 x 2^-11 max |a b| for operands of both signs (products of normals, block scales, sums that one product
+dominates). In units of 2^-24 sum |a b| the same results reach 1225 for products of normals but 8296 where
+one product dominates, so no bound in sum |a b| fits both. The bound:
+
+    2^-10 sqrt(sum over the steps of (max |a b|)^2)  +  32 2^-24 sum |a b|
+
+The first term is 1.6 times the largest error on operands of both signs, such as the tests': there the steps' errors have
+mean 0 and their rms adds in quadrature up to 24 steps. It is no worst case: products of one sign err toward zero, so
+their mean adds linearly, and with one large product a step they reach 1.85 of the 2 allowed. The second term is the
+fp32 additions between and after the steps: at most 25 for stage 1 and 20 for a token's picks, each off by at most
+2^-24 of a partial sum. So:
 
 1. the kernel's own stage-1 codes and scales (its INTER / ISC mailboxes) must be what some value within that error of the
    fp64 one quantizes to;
@@ -21,13 +29,18 @@ from amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8 import kernel as K
 from amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8.reference import (H, RI, TOPK, dequant, logits_reference,
                                                                       quantize_mxfp8, top8_margin, top8_reference)
 
-STEP = 2048 * 2.0**-24
+STEP, ADDS = 2.0**-10, 32 * 2.0**-24
 
 
-def step_squares(a, b):
-    """sum over the 128-term steps of (sum |a b| of the step)^2, for a [M, K] @ b [K, N]."""
-    m = a.abs().view(len(a), -1, 128).transpose(0, 1) @ b.abs().view(-1, 128, b.shape[1])
-    return m.square().sum(0)
+def step_errors(a, b):
+    """(sum over the 128-term steps of (max |a b| of the step)^2, sum |a b|), for a [M, K] @ b [K, N]."""
+    a, bt = a.abs(), b.abs().t()
+    sq = [(v[:, None] * bt).view(len(v), len(bt), -1, 128).amax(3).square().sum(2) for v in a.split(4)]
+    return torch.cat(sq), a @ bt.t()
+
+
+def tolerance(sq, mag):
+    return sq.sqrt() * STEP + mag * ADDS
 
 
 def mailbox(st, s, name):
@@ -44,7 +57,7 @@ def _quant_at(v, code):
 
 def _stage1(q, w13, w13s):
     W = dequant(w13, w13s)
-    gu, mag = q @ W.t(), step_squares(q, W.t()).sqrt() * STEP
+    gu, mag = q @ W.t(), tolerance(*step_errors(q, W.t()))
     g, u, dg, du = gu[:, :RI], gu[:, RI:], mag[:, :RI], mag[:, RI:]
     a = [torch.sigmoid(g + i * dg) * (g + i * dg) * (u + j * du) for i in (-1, 0, 1) for j in (-1, 0, 1)]
     a = torch.stack(a)
@@ -71,7 +84,7 @@ def analyse(out, x, raw, gate, bias, scale, st, sraw=None):
     codes = mailbox(st, s, "inter")[: n * s * (RI // 4)].view(torch.uint8).view(n, s, RI)
     exps = mailbox(st, s, "isc")[: n * s * (RI // 32)].view(n, s, RI // 32)
     q = dequant(*quantize_mxfp8(x))
-    y64, yk, sq = (torch.zeros(s, H, dtype=torch.float64, device=x.device) for _ in range(3))
+    y64, yk, sq, mag = (torch.zeros(s, H, dtype=torch.float64, device=x.device) for _ in range(4))
     changed, outside = (torch.zeros(s, dtype=torch.long, device=x.device) for _ in range(2))
     jobs = [(e, *torch.nonzero(kids == e, as_tuple=True)) for e in kids.unique().tolist()]
     if sraw is not None:
@@ -91,17 +104,18 @@ def analyse(out, x, raw, gate, bias, scale, st, sraw=None):
         D = dequant(w2, w2s).t()
         y64.index_add_(0, r, d64 @ D * w)
         yk.index_add_(0, r, dk @ D * w)
-        sq.index_add_(0, r, step_squares(dk, D) * w.square())
-    o, unit = out.double(), sq.sqrt() * 2.0**-24
-    tol = sq.sqrt() * STEP
+        big, total = step_errors(dk, D)
+        sq.index_add_(0, r, big * w.square())
+        mag.index_add_(0, r, total * w)
+    o, tol = out.double(), tolerance(sq, mag)
     if outside.any():
         bad.append(f"stage-1 codes outside the interval of the sums' error, by row: {outside.tolist()}")
     # bf16 rounding is monotone: the output lies between the rounded ends
     low, high = ((yk + d).float().bfloat16().double() for d in (-tol, tol))
     over = (o < low) | (o > high)
-    # what is left of the error once the closest bf16 rounding is granted, in the bound's units (it allows 2048)
+    # what is left of the error once the closest bf16 rounding is granted, as a part of the bound
     half = torch.maximum(yk.abs(), o.abs()) * 2.0**-8
-    excess = (((o - yk).abs() - half).clamp_min(0) / unit).amax(1)
+    excess = (((o - yk).abs() - half).clamp_min(0) / tol).amax(1)
     if over.any() or not torch.isfinite(o).all():
         bad.append(f"output outside the rounding interval of its own stage-1 codes, by row: {over.sum(1).tolist()}")
     rel = lambda a, b: (a - b).norm(dim=1) / b.norm(dim=1)

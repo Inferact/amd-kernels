@@ -85,7 +85,7 @@ def check(out, x, m, st, shared=False):
         pytest.exit("WAIT EXPIRED: " + "; ".join(st.failures()[:4]), returncode=3)
     r, bad = analyse(out, x, m["raw"], *m["w"][:2], SCALE, st, m["sraw"] if shared else None)
     line = f"S={len(x)} max rel L2 vs fp64 {r['vs_fp64'].max():.2e}, vs its own stage-1 codes {r['vs_own_codes'].max():.2e}, "
-    line += f"changed stage-1 values {r['changed'].tolist()}, sum error beyond bf16 {r['excess'].max():.1f} of 2048 allowed"
+    line += f"changed stage-1 values {r['changed'].tolist()}, sum error beyond bf16 {r['excess'].max():.2f} of the bound"
     print(line)
     assert not bad, (bad, line)
 
