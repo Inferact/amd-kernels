@@ -4,7 +4,8 @@
 
 The gate GEMM, sigmoid + correction bias top-k and everything one expert-parallel rank's routed experts take (their
 sort, the MXFP8 rows), keyed by (hidden, experts, top_k): (8192, 256, 8) -> `router_sigmoid_bias_top8_e256_h8192`
-(Amazon Ergo; its experts: `relu2_norm_experts`). Numerics are the package's `reference.py`.
+(Amazon Ergo; its experts: `relu2_norm_experts`); (6144, 256, 8) -> `router_sigmoid_bias_top8_e256_h6144` (a rank that
+holds every expert, up to 64 rows; always with the sort). Numerics are the package's `reference.py`.
 
 ## Entry points
 
