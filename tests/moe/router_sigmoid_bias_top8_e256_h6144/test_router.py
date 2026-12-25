@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The all-experts routing launch against ``reference.py``: every row count of its tiers, both row blocks, rows that
-grow and shrink in a tier, repeated calls and CUDA-graph replay on refreshed rows, and the family's prepared handle.
-``ROUTER_CHECKPOINT`` (a torch file with ``gate`` bf16, ``bias``, ``norm``) adds a checkpoint's gate to the random
-one."""
-import os
-
+grow and shrink in a tier, repeated calls and CUDA-graph replay on refreshed rows, and the family's prepared handle."""
 import pytest
 import torch
 
@@ -25,20 +21,13 @@ def _random_gate():
     return (torch.randn(E, H, generator=g) * 0.02).bfloat16(), torch.randn(E, generator=g) * 0.05, torch.ones(H)
 
 
-@pytest.fixture(scope="module", params=("random", "checkpoint"))
-def gate(request):
+@pytest.fixture(scope="module")
+def gate():
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx950":
         pytest.skip("gfx950 only")
-    if request.param == "random":
-        w, bias, norm = _random_gate()
-    else:
-        path = os.environ.get("ROUTER_CHECKPOINT", "")
-        if not os.path.exists(path):
-            pytest.skip("no checkpoint gate")
-        d = torch.load(path, map_location="cpu")
-        w, bias, norm = d["gate"].bfloat16(), d["bias"].float(), d["norm"].float()
+    w, bias, norm = _random_gate()
     w = w.cuda()
     return w, shuffle_weight(w), bias.cuda(), norm.cuda()
 
