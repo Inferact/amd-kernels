@@ -10,8 +10,7 @@
   ffn+norm   the launch and an RMSNorm of its output: the outputs of ``separate``
 
 One graph an arm of 24 calls on 24 inputs over 2 weight copies (1.2 GB of experts each); the arms alternate and the ranks
-meet before each timing. us a call: the slowest rank's median. ``FFN_RANK_CHECKPOINT``: a rank's checkpoint weights, a
-path with ``{rank}`` (tests/moe/ffn_mxfp8_h6144_i256_e256_top8/test_ffn_ranks8.py); random weights without it.
+meet before each timing. us a call: the slowest rank's median.
 Run: python3 benchmarks/moe/ffn_mxfp8_h6144_i256_e256_top8/benchmark_ffn.py [rows ...]
 """
 import os

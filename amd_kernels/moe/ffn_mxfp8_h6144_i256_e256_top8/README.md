@@ -44,4 +44,3 @@ It ends with the next layer's RMSNorm; `+ norm` is this kernel and a separate RM
 python3 -m pytest tests/moe/ffn_mxfp8_h6144_i256_e256_top8 -q   # test_ffn_ranks8: 8 GPUs
 python3 benchmarks/moe/ffn_mxfp8_h6144_i256_e256_top8/benchmark_ffn.py   # 8 GPUs
 ```
-`FFN_CHECKPOINT` / `FFN_RANK_CHECKPOINT`: checkpoint weights in place of random ones (the tests' docstrings).

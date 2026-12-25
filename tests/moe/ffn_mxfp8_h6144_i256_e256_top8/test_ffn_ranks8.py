@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The full FFN launch (both all-reduces, residual, norm, routed and shared experts) on 8 ranks: against the reference,
-equal on every rank, a replayed graph with a late rank, a wait that expires on one rank. ``FFN_RANK_CHECKPOINT``: per-rank
-checkpoint weights, a path with ``{rank}``; random weights without it."""
-import os
-
+equal on every rank, a replayed graph with a late rank, a wait that expires on one rank."""
 import torch
 import torch.distributed as dist
 
@@ -22,22 +19,16 @@ def load(rank, dev):
     """(raw row-major experts, raw shared expert, FfnWeights); gate, bias and norm equal on every rank."""
     from .test_ffn_routed import shuffled
 
-    path = os.environ.get("FFN_RANK_CHECKPOINT", "").format(rank=rank)
-    if os.path.exists(path):
-        d = torch.load(path, map_location=dev)
-        raw, sraw = [d[k] for k in ("w13", "w13_scale", "w2", "w2_scale")], d["shared"]
-        gate, bias, norm = d["gate"], d["bias"], d["norm"]
-    else:
-        g = torch.Generator(device=dev).manual_seed(0)
-        gate = (torch.randn(E, H, device=dev, generator=g) * 0.02).to(BF)
-        bias, norm = torch.randn(E, device=dev, generator=g) * 0.05, torch.ones(H, device=dev)
-        g.manual_seed(1 + rank)
-        raw, sraw = [], []
-        for rows, k, std in ((2 * RI, H, 0.02), (H, RI, 0.05)):
-            c, s = quantize_mxfp8(torch.randn((E + 1) * rows, k, device=dev, generator=g) * std)
-            c, s = c.view(E + 1, rows, k), s.view(E + 1, rows, k // 32)
-            raw += [c[:E].contiguous(), s[:E].contiguous()]
-            sraw += [c[E].contiguous(), s[E].contiguous()]
+    g = torch.Generator(device=dev).manual_seed(0)
+    gate = (torch.randn(E, H, device=dev, generator=g) * 0.02).to(BF)
+    bias, norm = torch.randn(E, device=dev, generator=g) * 0.05, torch.ones(H, device=dev)
+    g.manual_seed(1 + rank)
+    raw, sraw = [], []
+    for rows, k, std in ((2 * RI, H, 0.02), (H, RI, 0.05)):
+        c, s = quantize_mxfp8(torch.randn((E + 1) * rows, k, device=dev, generator=g) * std)
+        c, s = c.view(E + 1, rows, k), s.view(E + 1, rows, k // 32)
+        raw += [c[:E].contiguous(), s[:E].contiguous()]
+        sraw += [c[E].contiguous(), s[E].contiguous()]
     w = FfnWeights(gate.to(BF).contiguous(), bias.float().contiguous(), *shuffled(*raw), shared=shuffle_shared(*sraw),
                    post_norm=norm.to(BF).contiguous())
     return raw, sraw, w

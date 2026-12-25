@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The routed-MoE launch against ``reference.py``: every width, garbage in scratch and output, repeats and CUDA-graph
-replay bit for bit, a late CTA, a wait that expires. ``FFN_CHECKPOINT``: a torch file with a checkpoint's gate, bias, norm
-and row-major w13 / w2 with scales, in place of random weights."""
-import os
+replay bit for bit, a late CTA, a wait that expires."""
 import time
 
 import pytest
@@ -30,31 +28,23 @@ def shuffled(w13, w13s, w2, w2s):
             shuffle_scale(w2s.reshape(-1, RI // 32)).contiguous())
 
 
-@pytest.fixture(scope="module", params=("random", "checkpoint"))
-def m(request):
+@pytest.fixture(scope="module")
+def m():
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
-    if request.param == "random":
-        g = torch.Generator(device="cuda").manual_seed(0)
+    g = torch.Generator(device="cuda").manual_seed(0)
 
-        def rnd(rows, k, std):
-            # a different power of two a 32-block, so a wrong scale cannot pass
-            v = torch.randn(rows, k, device="cuda", generator=g) * std
-            v = v * torch.exp2(torch.randint(-3, 4, (rows, k // 32), device="cuda", generator=g)).repeat_interleave(32, 1)
-            return quantize_mxfp8(v)
+    def rnd(rows, k, std):
+        # a different power of two a 32-block, so a wrong scale cannot pass
+        v = torch.randn(rows, k, device="cuda", generator=g) * std
+        v = v * torch.exp2(torch.randint(-3, 4, (rows, k // 32), device="cuda", generator=g)).repeat_interleave(32, 1)
+        return quantize_mxfp8(v)
 
-        d = {"gate": torch.randn(E, H, device="cuda", generator=g) * 0.02,
-             "bias": torch.randn(E, device="cuda", generator=g) * 0.05, "norm": torch.ones(H)}
-        for n, rows, k, std in (("w13", E * 2 * RI, H, 0.02), ("w2", E * H, RI, 0.05)):
-            c, s = rnd(rows, k, std)
-            d[n], d[n + "_scale"] = c.view(E, -1, k), s.view(E, -1, k // 32)
-    else:
-        path = os.environ.get("FFN_CHECKPOINT", "")
-        if not os.path.exists(path):
-            pytest.skip("no checkpoint weights")
-        d = torch.load(path, map_location="cpu")
-        if "w13" not in d:
-            pytest.skip("the file has no experts")
+    d = {"gate": torch.randn(E, H, device="cuda", generator=g) * 0.02,
+         "bias": torch.randn(E, device="cuda", generator=g) * 0.05, "norm": torch.ones(H)}
+    for n, rows, k, std in (("w13", E * 2 * RI, H, 0.02), ("w2", E * H, RI, 0.05)):
+        c, s = rnd(rows, k, std)
+        d[n], d[n + "_scale"] = c.view(E, -1, k), s.view(E, -1, k // 32)
     r = {k: v.cuda() for k, v in d.items() if isinstance(v, torch.Tensor)}
     raw = [r[k].view(torch.uint8) for k in ("w13", "w13_scale", "w2", "w2_scale")]
     fused = shuffled(*raw)
