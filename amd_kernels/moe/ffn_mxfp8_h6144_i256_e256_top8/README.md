@@ -26,18 +26,19 @@ Callers use `amd_kernels.moe.ffn_launch` (`ffn_launch_common`). This package hol
 - `unsupported_reason`: why a device or a layer's weights do not fit.
 
 ## Performance
-8 x MI355X, FlyDSL 0.5.5, GLM-5.4 layer 40, graph replay of 24 calls over 2 weight copies (1.2 GB each), slowest rank's
-median us a call. `separate`: the launches vLLM runs in its place, without the shared expert, which this kernel includes.
-It ends with the next layer's RMSNorm; `+ norm` is this kernel and a separate RMSNorm launch, so the same outputs.
+8 x MI355X, FlyDSL 0.5.5, random weights in GLM-5.4's shapes, graph replay of 24 calls over 2 weight copies (1.2 GB
+each), slowest rank's median us a call. `separate`: the launches vLLM runs in its place, without the shared expert,
+which this kernel includes. It ends with the next layer's RMSNorm; `+ norm` is this kernel and a separate RMSNorm
+launch, so the same outputs.
 
 | rows | separate us | this kernel us | speedup | + norm us | speedup |
 |---|---|---|---|---|---|
-| 1 | 60.8 | 33.7 | 1.80x | 35.8 | 1.70x |
-| 2 | 67.7 | 38.2 | 1.77x | 40.4 | 1.68x |
-| 4 | 75.9 | 47.2 | 1.61x | 49.3 | 1.54x |
-| 8 | 90.1 | 68.5 | 1.32x | 71.0 | 1.27x |
-| 12 | 117.8 | 90.4 | 1.30x | 92.6 | 1.27x |
-| 16 | 127.4 | 104.2 | 1.22x | 106.7 | 1.19x |
+| 1 | 60.0 | 33.8 | 1.77x | 35.9 | 1.67x |
+| 2 | 66.5 | 37.6 | 1.77x | 39.8 | 1.67x |
+| 4 | 75.7 | 46.2 | 1.64x | 48.6 | 1.56x |
+| 8 | 89.4 | 67.7 | 1.32x | 70.2 | 1.27x |
+| 12 | 113.9 | 88.0 | 1.29x | 90.5 | 1.26x |
+| 16 | 124.1 | 100.4 | 1.24x | 102.7 | 1.21x |
 
 ## Tests
 ```bash
