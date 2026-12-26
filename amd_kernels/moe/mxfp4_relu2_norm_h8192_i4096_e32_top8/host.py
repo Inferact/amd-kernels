@@ -39,7 +39,10 @@ DISPATCH = (
     (MAX_TOKENS, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 4)),
 )
 SORT_TIERS = (16, 32, 64, 128, 192, 256, 384, 448, 512, 768, MAX_TOKENS)
-WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH} | {2 * MAX_TOKENS}))
+# token counts whose ring plan balances expert costs in the row layout (72: the smallest with a served gain)
+RING_COST_TOKENS = (72, 256)
+WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH}
+                              | {RING_COST_TOKENS[0] - 1, 2 * MAX_TOKENS}))
 
 
 # w2 in the row layout (``ExpertWeights.w2_rows``): up to 256 tokens, 256-column GEMM2 tiles (whole 128-byte lines of
@@ -201,10 +204,11 @@ def _check_ring(ring_tables, ring_layer, expert_offset, ne):
 
 
 def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, expert_offset=0, ring_tables=None,
-             ring_layer=0, slots=None):
+             ring_layer=0, slots=None, by_cost=False):
     """Rows sorted by expert in blocks of ``block_m``: (ids, weights, block experts, [padded row count]); local expert
     ``topk_ids - expert_offset``, or with ``ring_tables`` the ring placement's (``kernel.compile_sort``), written to
-    ``slots`` (int32 like ``topk_ids``). With bf16 ``x`` the launch also quantizes its rows into ``xq`` / ``xs``."""
+    ``slots`` (int32 like ``topk_ids``). With bf16 ``x`` the launch also quantizes its rows into ``xq`` / ``xs``.
+    ``by_cost``: the ring plan balances expert costs (``kernel._ring_plan_cost``)."""
     n = topk_ids.shape[0]
     tier = next(t for t in SORT_TIERS if n <= t)
     ms = max_blocks(tier, block_m, ne) * block_m
@@ -220,7 +224,7 @@ def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, ex
         _check_ring(ring_tables, ring_layer, expert_offset, ne)
         assert (slots is not None and slots.shape == topk_ids.shape and slots.dtype == torch.int32
                 and slots.is_contiguous())
-    _run_compiled(compile_sort(block_m=block_m, max_tokens=tier, quant=quant, ne=ne, ring=ring), flat,
+    _run_compiled(compile_sort(block_m=block_m, max_tokens=tier, quant=quant, ne=ne, ring=ring, by_cost=by_cost), flat,
                   topk_weights.contiguous().float().view(-1), ids, wts, eids, nv, x.view(-1) if quant else flat,
                   xq.view(-1) if quant else flat, xs.view(-1) if quant else flat,
                   ring_tables.view(-1) if ring else flat, slots.view(-1) if ring else flat, n, expert_offset,
@@ -323,10 +327,12 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     cfg = config_for(n, w.w2_rows)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
-    slots = None if ring_tables is None else torch.empty_like(topk_ids, dtype=torch.int32)
+    ring = ring_tables is not None
+    slots = torch.empty_like(topk_ids, dtype=torch.int32) if ring else None
+    by_cost = ring and w.w2_rows and RING_COST_TOKENS[0] <= n <= RING_COST_TOKENS[1]
     ids, wts, eids, nv = moe_sort(topk_ids, topk_weights, bm, *((x, xq, xs) if quant else ()), ne=ne,
                                   expert_offset=expert_offset, ring_tables=ring_tables, ring_layer=ring_layer,
-                                  slots=slots)
+                                  slots=slots, by_cost=by_cost)
     if slots is not None:
         topk_ids, expert_offset = slots, 0
     if return_slots:
@@ -346,9 +352,10 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     if out is None:
         out = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
     assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
+    # few of a token's slots run on one rank of the ring; without it a token may have all 8 here
     exe = compile_experts(bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, hot=bool(hot & 1),
                           nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2), split=split,
-                          w2r=int(w.w2_rows), nbw=W2R_STAGES, skip=skip)
+                          w2r=int(w.w2_rows), nbw=W2R_STAGES, skip=skip, routed=ring and cw == 1 and not split)
     _run_compiled(exe, xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), slots, out.view(-1), topk_ids.contiguous().int().view(-1),
                   topk_weights.contiguous().float().view(-1), norm_scale.view(-1), ids, wts, eids, nv,

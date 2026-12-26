@@ -145,18 +145,42 @@ def ring_plan(loads: list[int], copied: list[int]) -> list[int]:
     return [0] * nb
 
 
+def ring_cost_movers(costs: list[int], masks: list[int], block: int = E) -> set[int]:
+    """The cost plan's movers (global expert ids run on the next rank): block b's load is the sum of its ``costs``
+    (0: not picked), its flow the smallest that meets the min-max bound on the ring, and of its first 8 picked experts
+    with a copy (``masks[b]``) the subset whose cost is nearest to that flow moves (ties: the smallest subset code,
+    bit j the j-th candidate)."""
+    nb = len(masks)
+    loads = [sum(costs[b * block : (b + 1) * block]) for b in range(nb)]
+    arcs = [[sum(loads[(end - i) % nb] for i in range(n)) for n in range(1, nb + 1)] for end in range(nb)]
+    t = max(-(-arc // min(n + 1, nb)) for row in arcs for n, arc in enumerate(row, 1))
+    movers = set()
+    for b, row in enumerate(arcs):
+        flow = max(0, *(arc - n * t for n, arc in enumerate(row, 1)))
+        hot = [e for e in range(b * block, (b + 1) * block) if costs[e] and masks[b] >> e % block & 1][:8]
+        cost = [sum(costs[e] for j, e in enumerate(hot) if code >> j & 1) for code in range(1 << len(hot))]
+        best = min(range(len(cost)), key=lambda code: (abs(cost[code] - flow), code))
+        movers |= {e for j, e in enumerate(hot) if best >> j & 1}
+    return movers
+
+
 def ring_slots(topk_ids: torch.Tensor, masks: list[int], copy_slots: list[int], rank: int,
-               block: int = E, ranks: int = 8) -> torch.Tensor:  # fmt: skip
+               block: int = E, ranks: int = 8, by_cost: bool = False) -> torch.Tensor:  # fmt: skip
     """Local slot of every pair (global ids ``topk_ids``) on ``rank`` under the ring placement: ``masks[b]``: block
     b's experts with a copy on rank b + 1; ``copy_slots[i]``: the copy slot of block ``rank - 1``'s expert i. Of a
-    block's picked experts with a copy, the ``ring_plan`` count, highest-indexed first, run on the next rank; own
-    expert i -> slot i, a copy -> ``block + copy_slots[i]``, elsewhere -1."""
+    block's picked experts with a copy, the ``ring_plan`` count, highest-indexed first, run on the next rank, or with
+    ``by_cost`` the ``ring_cost_movers`` of the costs ``16 + 10 (blocks of 16 picks - 1) + picks // 2``;
+    own expert i -> slot i, a copy -> ``block + copy_slots[i]``, elsewhere -1."""
     ids = topk_ids.flatten().tolist()
     picked = sorted({e for e in ids if e >= 0})
     by_block = [[e % block for e in picked if e // block == b] for b in range(ranks)]
     hot = [[i for i in p if masks[b] >> i & 1] for b, p in enumerate(by_block)]
     moved = ring_plan([len(p) for p in by_block], [len(h) for h in hot])
     movers = {b * block + i for b in range(ranks) for i in sorted(hot[b], reverse=True)[: moved[b]]}
+    if by_cost:
+        picks = [ids.count(e) for e in range(ranks * block)]
+        costs = [n and 16 + 10 * (-(-n // 16) - 1) + n // 2 for n in picks]
+        movers = ring_cost_movers(costs, masks, block)
     prev = (rank - 1) % ranks
 
     def slot(e):

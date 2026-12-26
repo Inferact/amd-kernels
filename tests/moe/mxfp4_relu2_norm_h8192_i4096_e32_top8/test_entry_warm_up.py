@@ -14,7 +14,7 @@ import torch
 def scenario():
     from flydsl.compiler.jit_function import MlirCompiler
     from amd_kernels import warm_up
-    from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import ExpertWeights, mxfp4_experts
+    from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import ExpertWeights, kernel as K, mxfp4_experts
     from tests.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import workload as wl
 
     warm_up.set_auto(True)
@@ -51,6 +51,16 @@ def scenario():
             bad.append(10000 + n)
         if not torch.equal(out, mxfp4_experts(x, None, wr, tw, ids, ns, wl.EPS)):
             mismatch.append(10000 + n)
+    # the ring placement is a mode of its own: both plans of the sort launch's 128-token tier, then the sorted tier
+    wr = ExpertWeights.from_row_major(*wl.make_experts(seed=2, e=41), w2_rows=True)
+    ring = {"ring_tables": torch.zeros(K.T_WORDS, dtype=torch.int32, device="cuda"), "ring_layer": 0}
+    for n in (37, 71, 72, 257):
+        x = torch.randn((n, 8192), device="cuda").bfloat16()
+        ids, tw = wl.make_routes(n, seed=n + 70)
+        before = len(late)
+        mxfp4_experts(x, None, wr, tw, ids, wl.make_norm_scale(e=41), wl.EPS, **ring)
+        if len(late) > before:
+            bad.append(20000 + n)
     # return_slots=True warms up only decode tiers (<= MAX_TOKENS) and never hits the prefill assert
     for n in (37, 448):
         x = torch.randn((n, 8192), device="cuda").bfloat16()
@@ -73,7 +83,7 @@ def test_first_call_with_out_warms_up(tmp_path):
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     result = json.loads(proc.stdout.strip().splitlines()[-1])
     assert result["late"] == [] and result["mismatch"] == [] and result["reported"] == 0, result
-    assert result["warmed"] == 3, result  # bf16 rows, return_slots, w2 in the row layout
+    assert result["warmed"] == 4, result  # bf16 rows, return_slots, w2 in the row layout, the ring placement
 
 
 if __name__ == "__main__":

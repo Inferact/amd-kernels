@@ -27,18 +27,22 @@ the swap keeps those reads free of bank conflicts. In the fused launch up to 256
 that ReLU² zeroes: a GEMM1 tile writes its block's live mask (a bit per intermediate column with a nonzero code in some
 row of the block) write-through before its ready count, and a GEMM2 tile turns the weight DMA of each dead K row into
 an out-of-range load with the same instructions. That LDS slot keeps stale finite codes, which multiply exact zeros.
+With the skip, a GEMM2 workgroup also reads each activation row once: its waves DMA two K steps at a time into a second,
+``A_STAGES``-stage LDS ring under the weight ring's marks and barriers, where each wave would otherwise load all of it.
 
 ``compile_experts`` runs the three in one launch: workgroups [0, N1) are GEMM1 tiles, then GEMM2 tiles, then
 ``COMBINE_WGS`` combine workgroups of ``cw`` tokens, so a GEMM2 tile starts on the CUs GEMM1 leaves while its last
 tiles run. A GEMM1 workgroup stores its rows write-through and counts itself in its block's ready counter; a GEMM2
 tile waits for its block's counter before it loads the rows, the weights are in flight meanwhile; a combine workgroup
-waits for every GEMM2 tile. Up to ``COMBINE_SPLIT_TOKENS`` tokens, a GEMM2 tile also stores each of its
-rows' sum of squares over its columns (write-through, after the slot rows), and ``COMBINE_SPLIT`` combine workgroups
-per token each normalize a share of the columns with the rstd those sums give, so no workgroup streams a whole
-token's slots twice. The counters (``READY``) only order work, every output element has one writer, and the
-last consumer of a counter resets it for the next call. Deadlock-free: a workgroup only waits for workgroups of lower
-ids, and each XCD dispatches its workgroups in id order. An expert with several blocks loads its weights cached
-(``hot``), so that blocks running at the same time share them in L2; a lone block streams them non-temporally.
+waits for every GEMM2 tile. Up to ``COMBINE_SPLIT_TOKENS`` tokens, a GEMM2 tile also stores each of its rows' sum of
+squares over its columns (write-through, after the slot rows), and ``COMBINE_SPLIT`` combine workgroups per token each
+normalize a share of the columns with the rstd those sums give, so no workgroup streams a whole token's slots twice.
+With ``routed`` a token's one combine workgroup reads only its routed slots and holds their rows between the square sums
+and the normalize pass (``_combine_routed_tile``). The counters (``READY``) only order work, every output element has
+one writer, and the last consumer of a counter resets it for the next call. Deadlock-free: a workgroup only waits for
+workgroups of lower ids, and each XCD dispatches its workgroups in id order. An expert with several blocks loads its
+weights cached (``hot``), so that blocks running at the same time share them in L2; a lone block streams them
+non-temporally.
 """
 import functools
 
@@ -57,11 +61,13 @@ from amd_kernels.warm_up import launcher
 H, I, E, TOPK = 8192, 4096, 32, 8  # E: the tuned default of the local expert count (EPLB: up to NE_MAX)
 NE_MAX = 64  # the sort's wave scan holds 64 experts (one per lane); routes elsewhere count in slot NE_MAX
 KT1, KT2 = H // 128, I // 128  # 128-K MFMA steps of GEMM1 / GEMM2
+A_STAGES = 3  # GEMM2's activation ring beside the weight ring (``a_ring``), two K steps a stage
 THREADS = 256
 SC1 = 16  # cache policy bit: device-scope (write-through) stores
 READY_STRIDE = 256  # bytes between two blocks' counters (ready count, then consumer count)
 COMBINE_WGS = 256  # combine workgroups of the fused launch: one per CU, each with ``cw`` tokens (cw * 256 >= tokens)
 COMBINE_SPLIT = 4  # combine workgroups per token up to COMBINE_SPLIT_TOKENS tokens
+COMBINE_HELD = 4  # slot rows ``_combine_routed_tile`` keeps in registers
 COMBINE_SPLIT_TOKENS = 40
 SSQ_COLS = 128  # columns per square sum of a slot row (``row_ssq``), whatever GEMM2's tile width
 W2R_SLICE, W2R_SWAP_BIT = 1024, 5  # w2's row layout (module docstring)
@@ -577,6 +583,9 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
     assert w2r in (0, 1) and (not w2r or (tn in (256, 512) and nbw >= 2 and (nbuf == 0 or apipe)))
     # skip: the dead K rows of GEMM1's live mask (after the rows of ``A``) load out of range (module docstring)
     assert not skip or (w2r and nbuf == 0 and bm == 16 and signal and tn == 256)
+    # the activation ring shares the weight ring's marks, so it needs the launch without ``A``'s own ring
+    a_ring = bool(skip and nbuf == 0)
+    assert not a_ring or (bm == 16 and nbw <= 5)  # nbw: A_STAGES' reach
     if w2r and nbuf:
         nbw = nbuf  # the weight stages share the activation ring's stages, marks and barriers
     w_off = nbuf * pitch + (sc_bytes if nbuf else 0)  # LDS offset of the weight ring (w2r)
@@ -587,7 +596,8 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
         n_wdma = 2 * cpr // nwv  # DMAs per wave and stage (64 lanes x 16 bytes each)
         rows_j = 64 * nwv // cpr  # K rows one DMA round covers
         assert ni % 2 == 0 and n_wdma * nwv * 1024 == wv_bytes and rows_j * cpr * 16 == 1024 * nwv
-        lds = max(lds, w_off + nbw * wv_bytes)
+        a_off = w_off + nbw * wv_bytes  # LDS offset of the activation ring (a_ring): 16 rows x 256 K bytes a stage
+        lds = max(lds, a_off + A_STAGES * 4096 if a_ring else a_off)
 
     @flyc.jit
     def tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows, nmb, ready, done):
@@ -685,6 +695,16 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                         _dma(wr, st + (wi + nwv * j) * 1024, src,
                              t * (128 * (W2R_SLICE // 2)) + j * rows_j * (W2R_SLICE // 2), aux=wcm)
 
+                def issue_a(t):
+                    # the four waves bring the activation codes of K steps t and t + 1, 1 KB each
+                    if const_expr(t % 2 == 0):
+                        _dma(ar, base + a_off + (t // 2 % A_STAGES) * 4096 + wave * 1024,
+                             mb * (KT2 * 2048) + wave * 1024 + lane * 16, t * 2048)
+
+                def lds_a(k):
+                    st = base + a_off + (k // 2 % A_STAGES) * 4096 + (k % 2) * 2048
+                    return _lds_load8(st, lane * 16, 1024 + lane * 16)
+
                 def lds_w(k):
                     st = stage_base(k)
                     out = []
@@ -713,7 +733,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
             def load_a(k):
                 if const_expr(nbuf):
                     return None, None
-                aa = [_load8(ar, ad[mi], k * 2048, 1024) for mi in range_constexpr(mr)]
+                aa = None if const_expr(a_ring) else [_load8(ar, ad[mi], k * 2048, 1024) for mi in range_constexpr(mr)]
                 sa = [_load_u8(sr, sd[mi] * 4 + q16, k * 64) for mi in range_constexpr(mr)]
                 return aa, sa
 
@@ -745,8 +765,14 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                     _raw(_tensor_addr(A) + fx.Int64(rows) * I + fx.Int64(mb) * ((I // 32) * 4)),
                     num_records_bytes=(I // 32) * 4)
                 mv[0] = Vec(buffer_ops.buffer_load(mskr, lane * 2, vec_width=2, dtype=fx.Int32))
+                if const_expr(a_ring):
+                    for t in range_constexpr(npre):
+                        issue_a(t)
+                    fx.rocdl.asyncmark()
                 for t in range_constexpr(npre, min(nbw - 1, KT2)):
                     issue_w(t, masked=True)
+                    if const_expr(a_ring):
+                        issue_a(t)
                     fx.rocdl.asyncmark()
             if const_expr(nbuf):
                 for t in range_constexpr(nbuf - 1):
@@ -757,7 +783,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 st = base + (k % nbuf) * pitch
                 return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
 
-            wnext = [None]
+            wnext, anext = [None], [None]
             if const_expr(apipe):
                 fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1))
                 fx.gpu.barrier()
@@ -769,8 +795,12 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 fx.rocdl.wait_asyncmark(min(nbw - 2, KT2 - 1))
                 fx.gpu.barrier()
                 wnext[0] = lds_w(0)
+                if const_expr(a_ring):
+                    anext[0] = lds_a(0)
                 if const_expr(nbw - 1 < KT2):
                     issue_w(nbw - 1, masked=skip)
+                    if const_expr(a_ring):
+                        issue_a(nbw - 1)
                     fx.rocdl.asyncmark()
             for k in range_constexpr(KT2):
                 if const_expr(nbuf and not apipe):
@@ -783,7 +813,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                         wring.append(load_w(k + pf))
                     aring.append(load_a(k + pf))
                 if const_expr(w2r):
-                    bb, sb = wnext[0], sring.pop(0)
+                    bb, sb, acur = wnext[0], sring.pop(0), anext[0]
                     if const_expr(not apipe and k + 1 < KT2):
                         # step k + 1's stage has landed in every wave, and every wave has read step k's slot (its
                         # fragments are in registers) before the slot is refilled with step k + nbw
@@ -791,12 +821,18 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                         fx.rocdl.s_waitcnt(lgkmcnt=0)
                         fx.gpu.barrier()
                         wnext[0] = lds_w(k + 1)
+                        if const_expr(a_ring):
+                            anext[0] = lds_a(k + 1)
                         if const_expr(k + nbw < KT2):
                             issue_w(k + nbw, masked=skip)
+                            if const_expr(a_ring):
+                                issue_a(k + nbw)
                             fx.rocdl.asyncmark()
                 else:
                     bb, sb = wring.pop(0)
                 aa, sa = aring.pop(0)
+                if const_expr(a_ring):
+                    aa = [acur]
                 if const_expr(nbuf):
                     sa = lds_sa(k)
                 if const_expr(apipe):
@@ -1060,6 +1096,127 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
 
 
 @functools.cache
+def _combine_routed_tile(*, ne=E):
+    """``_combine_tile`` for one token a workgroup, 256 threads and ``signal``, over the token's routed slots only: the
+    same bits. The routed slots are packed in slot order. The rows of the first ``COMBINE_HELD`` stay in registers from
+    the square sums to the normalize pass, a slot the token does not have is branched over, and the first two passes of
+    their scale rows are loaded before the wait. Later slots (rare on the ring placement) take their square sums first
+    and are read again in each normalize pass."""
+    cols, threads, held = 8, THREADS, COMBINE_HELD
+    passes, waves = H // cols // threads, threads // 64
+    none = 0x1FFF0000  # dword offset of a slot the token does not have: past every buffer here, its loads give 0
+
+    def unpack(raw):
+        out = []
+        for j in range_constexpr(cols // 2):
+            dw = fx.Int32(raw[j])
+            out += [(dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)]
+        return out
+
+    def pin(row):
+        """The held row behind a register-to-register tie: without it the normalize pass reuses the square sums'
+        unpacked values, twice the registers."""
+        return Vec(llvm.inline_asm(T.vec(4, T.i32), [_raw(row)], "", "=v,0", has_side_effects=True))
+
+    @flyc.jit
+    def tile(base, tok0, TID, TW, SCALE, SLOTS, OUT, m, eps, done, need, n_wg, e_off):
+        tx = fx.thread_idx.x
+        lane, wave = tx % 64, tx // 64
+        if tok0 < m:
+            got = _poll(done)
+            sr = buffer_ops.create_buffer_resource(SLOTS, max_size=False, num_records_bytes=m * TOPK * H * 2)
+            outr = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=m * H * 2)
+            scr = buffer_ops.create_buffer_resource(SCALE, max_size=False, num_records_bytes=ne * H * 4)
+            # the routed slots packed in slot order (uniform): 4 bits of slot and 8 of expert each, and their count
+            slot_f, exp_f, nr = fx.Int32(0), fx.Int64(0), fx.Int32(0)
+            sgn = fx.Int32(-(1 << 31))  # an unrouted slot adds 0 * weight: +0 unless every such weight is negative
+            for s in range_constexpr(TOPK):
+                e_s = fx.Int32(TID[tok0 * TOPK + s]) - e_off
+                on = ((e_s >= 0) & (e_s < ne)).select(fx.Int32(-1), fx.Int32(0))
+                slot_f = slot_f | ((on & s) << (nr * 4))
+                exp_f = exp_f | (fx.Int64(fx.Uint32(on & e_s)) << fx.Int64(nr * 8))
+                sgn = sgn & (on | fx.Float32(TW[tok0 * TOPK + s]).bitcast(fx.Int32))
+                nr = nr - on
+            zero = sgn.bitcast(fx.Float32)
+            wt_j = [fx.Float32(TW[tok0 * TOPK + ((slot_f >> (j * 4)) & 15)]) for j in range_constexpr(TOPK)]
+
+            def row_of(j):
+                return (nr > j).select((tok0 * TOPK + ((slot_f >> (j * 4)) & 15)) * (H // 2), fx.Int32(none))
+
+            def scale_of(j):
+                return (nr > j).select((fx.Int32(exp_f >> fx.Int64(j * 8)) & 255) * H, fx.Int32(none))
+
+            def load_row(j, p):
+                return Vec(buffer_ops.buffer_load(sr, row_of(j) + (tx + p * threads) * (cols // 2), vec_width=4,
+                                                  dtype=fx.Int32))
+
+            def load_scale(j, p):
+                return [Vec(buffer_ops.buffer_load(scr, scale_of(j) + (tx + p * threads) * cols + h * 4, vec_width=4,
+                                                   dtype=fx.Float32)) for h in range_constexpr(2)]
+
+            def square_sum(rows):
+                q = fx.Float32(0.0)
+                for p in range_constexpr(passes):
+                    for x in unpack(rows[p]):
+                        q = fx.math.fma(x, x, q)
+                for sh in range_constexpr(6):
+                    q = q + q.shuffle_xor(1 << sh, 64)
+                return q
+
+            def put(j, q):
+                if lane == 0:
+                    llvm.StoreOp(_raw(q), _lds_ptr(base, (wave * TOPK + j) * 4), alignment=4)
+
+            def add_slot(acc, row, r, sc, weight):
+                v = unpack(row)
+                y = [v[i] * r * fx.Float32(sc[i // 4][i % 4]) for i in range_constexpr(cols)]
+                nb = unpack([Vec.from_elements([y[2 * i], y[2 * i + 1]], fx.Float32).to(fx.BFloat16)
+                             .bitcast(fx.Int32)[0] for i in range_constexpr(cols // 2)])
+                return [acc[i] + nb[i] * weight for i in range_constexpr(cols)]
+
+            sc = [[load_scale(j, p) for j in range_constexpr(held)] for p in range_constexpr(2)]
+            _await(done, need, got, 20)
+            if nr > held:
+                far = [[load_row(j, p) for p in range_constexpr(passes)] for j in range_constexpr(held, TOPK)]
+                for j in range_constexpr(held, TOPK):
+                    put(j, square_sum(far[j - held]))
+            raw = [[load_row(j, p) for p in range_constexpr(passes)] for j in range_constexpr(held)]
+            for j in range_constexpr(held):
+                if nr > j:
+                    put(j, square_sum(raw[j]))
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.gpu.barrier()
+            rstd = []
+            for j in range_constexpr(TOPK):
+                tot = fx.Float32(llvm.load(T.f32, _lds_ptr(base, j * 4), alignment=4))
+                for w in range_constexpr(1, waves):
+                    tot = tot + fx.Float32(llvm.load(T.f32, _lds_ptr(base, (w * TOPK + j) * 4), alignment=4))
+                rstd.append(fx.Float32(fx.rocdl.rsq(T.f32, _raw(tot / fx.Float32(float(H)) + eps))))
+            for p in range_constexpr(passes):
+                acc = [zero for _ in range_constexpr(cols)]
+                nxt = []
+                for j in range_constexpr(held):
+                    if nr > j:
+                        acc = add_slot(acc, pin(raw[j][p]), rstd[j], sc[p][j], wt_j[j])
+                    if const_expr(p + 2 < passes):  # into the registers this slot's scales leave
+                        nxt.append(load_scale(j, p + 2))
+                sc.append(nxt)
+                if nr > held:
+                    fr = [load_row(j, p) for j in range_constexpr(held, TOPK)]
+                    fs = [load_scale(j, p) for j in range_constexpr(held, TOPK)]
+                    for j in range_constexpr(held, TOPK):
+                        if nr > j:
+                            acc = add_slot(acc, fr[j - held], rstd[j], fs[j - held], wt_j[j])
+                packed = [Vec.from_elements([acc[2 * i], acc[2 * i + 1]], fx.Float32).to(fx.BFloat16)
+                          .bitcast(fx.Int32)[0] for i in range_constexpr(cols // 2)]
+                buffer_ops.buffer_store(Vec.from_elements(packed, fx.Int32), outr,
+                                        (tok0 * H + (tx + p * threads) * cols) // 2)
+            _retire(done, n_wg)
+
+    return tile, waves * TOPK * 4
+
+
+@functools.cache
 @launcher
 def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks=1, wpe=0, afull=False):
     tile, tn, lds = _gemm1_tile(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot, ks=ks, afull=afull)
@@ -1147,7 +1304,7 @@ def compile_combine(*, ne=E, threads=THREADS):
 @functools.cache
 @launcher
 def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw=1, rows_out=False, ne=E,
-                    hot1=False, split=False, w2r=0, nbw=3, skip=False):
+                    hot1=False, split=False, w2r=0, nbw=3, skip=False, routed=False):
     """GEMM1, GEMM2 and the combine in one launch (module docstring); ``rows_out``: no combine, ``OUT`` holds the
     unweighted rows in input row order; ``split``: ``COMBINE_SPLIT`` combine workgroups per token (at most
     ``COMBINE_WGS // COMBINE_SPLIT`` tokens; ``SLOTS`` holds the square sums after the slot rows)."""
@@ -1160,6 +1317,9 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
     if split:
         assert cw == 1 and threads == THREADS and tn2 % SSQ_COLS == 0 and not rows_out
         cm, ldsc = _combine_split_tile(ne=ne)
+    elif routed:
+        assert cw == 1 and threads == THREADS and not rows_out
+        cm, ldsc = _combine_routed_tile(ne=ne)
     else:
         cm, ldsc = _combine_tile(signal=True, threads=threads, step=COMBINE_WGS, per_wg=cw, ne=ne)
     lds = max(lds1, lds2, ldsc)
@@ -1168,7 +1328,7 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
             + ("_hot" if hot else "") + ("_hot1" if hot1 else "") + (f"_w{nwv}" if nwv != 4 else "")
             + (f"_c{cw}" if cw != 1 else "")
             + ("_rows" if rows_out else "") + ("_split" if split else "")
-            + (f"_w2r{w2r}s{nbw}" if w2r else "") + ("_skip" if skip else ""))
+            + (f"_w2r{w2r}s{nbw}" if w2r else "") + ("_skip" if skip else "") + ("_routed" if routed else ""))
 
     @fx.struct
     class Shared:
@@ -1358,17 +1518,116 @@ def _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave):
     fx.gpu.barrier()
 
 
+@flyc.jit
+def _ring_plan_cost(smem, RING, tids, n_pairs, e_off, layer, tx, wave):
+    """``_ring_plan`` with the experts weighted by their cost: a picked expert with n picks weighs
+    ``16 + 10 (ceil(n / 16) - 1) + n // 2``, integers, so that every rank derives the same plan. ``flow[b]``, what
+    block b hands to rank b + 1, is ``_ring_plan``'s minimal flow of the block weights at the bound T itself (no search
+    over T); each block then moves the subset of its copied picked experts (at most 8, in index order) whose weight is
+    nearest to ``flow[b]`` (ties: the smallest subset code). ``smem.ids`` is scratch here: words [0, 256) the weights,
+    [256, 264) the block weights."""
+    nb, blk_e = RING_NB, RING_BLOCK
+    cnt, pv, sc = smem.flag.ptr, smem.pv.ptr, smem.ids.ptr
+    lane = tx % 64
+    blk = lane % nb
+    i = tx % blk_e
+    mw = [fx.Int32(RING[T_MASK + (q * RING_LAYERS + layer) * nb + blk]) for q in range_constexpr(2)]
+    sw = [fx.Int32(RING[T_SLOT + (q * RING_LAYERS + layer) * blk_e + i]) for q in range_constexpr(2)]
+    half = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.as_ir_value(fx.Int32(RING[T_PHASE]))))
+    cnt[tx] = 0
+    fx.gpu.barrier()
+    for k, e in enumerate(tids):
+        if (tx + k * THREADS < n_pairs) & (e >= 0) & (e < RING_E):  # padding rows carry -1
+            _lds_atomic_add_i32(cnt + e, 1)
+    fx.gpu.barrier()
+    rank = e_off // blk_e
+    prev = (rank + (nb - 1)) % nb
+    h1 = half == 1
+    n_e = fx.Int32(cnt[tx])
+    w_e = (n_e > 0).select(6 + 10 * ((n_e + 15) >> 4) + (n_e >> 1), fx.Int32(0))
+    sc[tx] = w_e
+    tot = w_e
+    for sh in range_constexpr(5):
+        tot = tot + tot.shuffle_xor(1 << sh, 64)
+    if i == 0:
+        sc[RING_E + tx // blk_e] = tot
+    fx.gpu.barrier()
+    if wave == 0:
+        pinc = _wave_incl_scan((lane < 2 * nb).select(fx.Int32(sc[RING_E + blk]), fx.Int32(0)))
+        n = lane // nb + 1
+        arc = _bpermute(blk + nb, pinc) - _bpermute(blk + nb - n, pinc)
+        rcp = fx.Int32(_RCP16[nb])
+        for d in range_constexpr(2, nb):
+            rcp = (n + 1 == d).select(fx.Int32(_RCP16[d]), rcp)
+        reach = fx.min(n + 1, fx.Int32(nb))
+        tm = ((arc + reach - 1) * rcp) >> 16
+        for off in range_constexpr(6):
+            tm = fx.max(tm, _bpermute(lane ^ (1 << off), tm))
+        flow = arc - n * tm
+        for off in range_constexpr(3, 6):
+            flow = fx.max(flow, _bpermute(lane ^ (1 << off), flow))
+        flow = fx.max(flow, fx.Int32(0))
+        hw = h1.select(mw[1], mw[0])
+        # lanes [0, 32): this rank's block, [32, 64): block rank - 1's
+        j = lane % blk_e
+        w_l = fx.Int32(sc[(lane < blk_e).select(rank, prev) * blk_e + j])
+        for side in range_constexpr(2):
+            b = prev if side else rank
+            hm = fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(hw), fx.as_ir_value(b)))
+            f_b = fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(flow), fx.as_ir_value(b)))
+            left = _ballot((lane // blk_e == side) & (w_l > 0) & (((hm >> j) & 1) != fx.Int32(0)))
+            pos, wj = [], []
+            for _ in range_constexpr(8):
+                p = _ctpop64((left & (fx.Int64(0) - left)) - fx.Int64(1)) & 63  # the lowest candidate's lane
+                some = left != fx.Int64(0)
+                v = fx.Int32(fx.rocdl.readlane(T.i32, fx.as_ir_value(w_l), fx.as_ir_value(p)))
+                wj.append(some.select(v, fx.Int32(0)))
+                pos.append(some.select(fx.Int64(1) << fx.Int64(p % blk_e), fx.Int64(0)))
+                left = left & (left - fx.Int64(1))
+            # the 256 subsets, 4 a lane: bits 0-5 the lane, bits 6-7 the round
+            part = fx.Int32(0)
+            for q in range_constexpr(6):
+                part = part + (((lane >> q) & 1) != fx.Int32(0)).select(wj[q], fx.Int32(0))
+            best = fx.Int32(0x7FFFFFFF)
+            for r in range_constexpr(4):
+                d = part - f_b
+                if const_expr(r & 1):
+                    d = d + wj[6]
+                if const_expr(r & 2):
+                    d = d + wj[7]
+                best = fx.min(best, (fx.max(d, fx.Int32(0) - d) << 8) | (r << 6) | lane)
+            for sh in range_constexpr(6):
+                best = fx.min(best, best.shuffle_xor(1 << sh, 64))
+            mv = fx.Int64(0)
+            for q in range_constexpr(8):
+                mv = mv | (((best >> q) & 1) != fx.Int32(0)).select(pos[q], fx.Int64(0))
+            if lane == 0:
+                pv[side] = fx.Int32(mv)
+    fx.gpu.barrier()
+    # one thread an expert (THREADS == RING_E)
+    b = tx // blk_e
+    mv_own = ((fx.Int32(pv[0]) >> i) & 1) != fx.Int32(0)
+    mv_prev = ((fx.Int32(pv[1]) >> i) & 1) != fx.Int32(0)
+    slot = h1.select(sw[1], sw[0])
+    m1 = (b == prev).select(mv_prev.select(blk_e + slot, fx.Int32(-1)), fx.Int32(-1))
+    mine = (b == rank).select(mv_own.select(fx.Int32(-1), i), m1)
+    smem.emap.ptr[tx] = mine
+    if (n_e != 0) & (mine >= 0):
+        _atomic_agent(llvm.AtomicBinOp.add, _tensor_addr(RING) + fx.Int64(T_COUNT + layer * RING_E + tx) * 4, 1)
+    fx.gpu.barrier()
+
+
 @functools.cache
 @launcher
-def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False):
+def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False, by_cost=False):
     """Workgroup 0: histogram, padded-count scan and placement of at most ``max_tokens * 8`` pairs into blocks of
     ``block_m`` rows. Outputs: ``ids[row] = token | slot << 24`` (padding rows: token ``n_tokens``), ``w[row]``
     (padding 0), ``eids[block]``, ``nv[0]`` = padded row count. Rows of an expert come out in LDS-atomic arrival
     order; a pair owns its GEMM2 output row, so the order cannot change any bit. ``quant``: workgroups 1..n_tokens
     quantize the bf16 activation rows ``X`` into ``XQ`` / ``XS`` (``_quant_tile``) in the same launch. ``ring``: ids
     are global; workgroup 0 first plans the step's ring placement from the table ``RING`` of MoE layer ``layer``
-    (``_ring_plan``; rank ``e_off // RING_BLOCK``), writes every pair's local slot (-1: another rank runs it) to ``RID``
-    and adds the picked experts it runs to the layer's counts."""
+    (``_ring_plan``, ``by_cost``: ``_ring_plan_cost``; rank ``e_off // RING_BLOCK``), writes every pair's local slot
+    (-1: another rank runs it) to ``RID`` and adds the picked experts it runs to the layer's counts."""
     assert block_m in (16, 32, 64, 128)
     pairs = max_tokens * TOPK
     ppt = (pairs + THREADS - 1) // THREADS
@@ -1377,6 +1636,9 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False):
     ms = nb * block_m
     shift = block_m.bit_length() - 1
     name = f"moe_sort_e{ne}_top8_bm{block_m}_ppt{ppt}" + ("_quant" if quant else "") + ("_ring" if ring else "")
+    if by_cost:
+        assert ring and block_m == 16 and max_tokens <= 256  # the total weight stays below 2^13 (``_RCP16``)
+        name += "_cost"
 
     @fx.struct
     class Shared:
@@ -1411,7 +1673,10 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E, ring=False):
                 for k in range_constexpr(ppt):
                     p = tx + k * THREADS
                     tids.append(fx.Int32(TID[(p < n_pairs).select(p, n_pairs - 1)]))
-                _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave)
+                if const_expr(by_cost):
+                    _ring_plan_cost(smem, RING, tids, n_pairs, e_off, layer, tx, wave)
+                else:
+                    _ring_plan(smem, RING, tids, n_pairs, e_off, layer, tx, wave)
             for k in range_constexpr(ppt):
                 p = tx + k * THREADS
                 pc = (p < n_pairs).select(p, n_pairs - 1)
