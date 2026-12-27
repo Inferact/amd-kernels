@@ -16,7 +16,7 @@ from .kernel_scores import compile_block_scores
 from .kernel_select import compile_select
 from .kernel_tokens import compile_tokens_select
 
-MAX_ROWS = 2048  # rows of a step the ragged lists cover
+MAX_ROWS = 4096  # rows of a step the ragged lists cover
 MAX_ENTRIES = 1 << 20  # entries per row the entries support
 BLOCK_CTX_MAX = 262144  # entries per row of the one-workgroup block select; above, the long path (kernel_blocks)
 MAX_CTX = MAX_ENTRIES

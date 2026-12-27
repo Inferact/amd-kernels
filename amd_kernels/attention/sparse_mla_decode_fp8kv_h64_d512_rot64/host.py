@@ -14,7 +14,7 @@ from . import kernel_hg as _kernel_hg
 
 LOG2E = 1.4426950408889634
 # Query-row counts a served step reaches (6 rows per request at 1-128 requests, and the 1..6-row mixes)
-MAX_ROWS = 1024
+MAX_ROWS = 4096
 
 
 def _run_compiled(exe, *args):

@@ -8,7 +8,7 @@ from amd_kernels.routes import Routes, Rows, check, first
 _ROUTES = Routes("sparse_mla_decode", {(64, 512): "amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64"},
                  ("heads", "dim"))
 # decode rows at which the kernel beat AITER's sparse MLA + MXFP8 quant on MI355X (vLLM DeepSeek-V4.1 DEP8 routes)
-_ROWS = Rows((1, 768))
+_ROWS = Rows((1, 4096))
 
 
 def sparse_mla_decode_shapes() -> frozenset:

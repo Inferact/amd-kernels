@@ -21,7 +21,7 @@ _ROUTES = Routes(
 )
 _SPLIT = Routes("bf16_gemm_f32_bf16", {(5120, 32): "amd_kernels.gemm.bf16_k5120_n1056_f32_n32"}, ("k", "bf16_columns"))
 # rows at which the kernel beat vLLM's lm_head GEMM dispatch on MI355X (9-13% at 113-128, 3-4% at 496-512 rows)
-_ROWS = {(129280, 5120): Rows((113, 128), (496, 512))}
+_ROWS = {(129280, 5120): Rows((1, 2048))}
 _OP = _ROUTES.op
 
 

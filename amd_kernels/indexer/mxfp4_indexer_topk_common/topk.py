@@ -9,7 +9,7 @@ _ROUTES = Routes("mxfp4_indexer_topk", {(32, 128): "amd_kernels.indexer.indexer_
                  ("heads", "head_dim"))
 MXFP4_INDEXER_MAX_ENTRIES = 1 << 20  # the entries' bound on a row's context (the long path's)
 # decode rows at which the kernel beat AITER's indexer on MI355X (vLLM DeepSeek-V4.1 DEP8 routes)
-_ROWS = Rows((1, 768))
+_ROWS = Rows((1, 4096))
 
 
 def mxfp4_indexer_shapes() -> frozenset:
