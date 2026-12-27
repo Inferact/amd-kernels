@@ -79,6 +79,8 @@ def _tile_major(n_tokens: int) -> bool:
 # with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
 # tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
 FP4_DISPATCH_HINT = DISPATCH[3][0]
+REG_EPILOGUE = True  # ExpertParallel(reg_epilogue=True): the register MXFP8 return epilogue
+RECORD_DECODE = True  # ExpertParallel(record_decode=True): the one-record item decode
 # fp4_gemm2: the 128-row tier's GEMM2 ring stages, in the LDS of 3 MXFP8 ones (8 ranks, epr 49: -1 us at 612-720 tokens)
 A4G2_NB2_128 = 6
 
@@ -261,11 +263,14 @@ class ExpertParallel:
     format, so such a call traps on the device. ``fp4_gemm2`` (experimental, with ``fp4_dispatch``): those calls also
     quantize the routed experts' activations (GEMM1's output) to MXFP4 and run GEMM2 as FP4 x FP4
     (``reference.ep_reference(mxfp4_gemm2=True)``); the shared expert keeps MXFP8. A rank-local choice (the
-    activations never leave the rank)."""
+    activations never leave the rank). ``reg_epilogue`` (with ``fp8_return``): the calls that return MXFP8 rows
+    quantize them from the GEMM2 accumulators and store whole rows (``compile_fused(reg_epi=True)``; the same bytes).
+    ``record_decode`` (the 64- and 128-row tiers): the work loop decodes an item from one LDS record per expert
+    (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
                  shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
-                 fp4_gemm2: bool = False):
+                 fp4_gemm2: bool = False, reg_epilogue: bool = False, record_decode: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         assert fp4_dispatch or not fp4_gemm2, "fp4_gemm2 runs in the calls with MXFP4 rows (fp4_dispatch)"
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
@@ -273,6 +278,8 @@ class ExpertParallel:
         self.fp8_return = fp8_return
         self.fp4_dispatch = fp4_dispatch
         self.fp4_gemm2 = fp4_gemm2
+        self.reg_epilogue = reg_epilogue
+        self.record_decode = record_decode
         self.nslot = TOPK + int(shared_expert)
         self.layout = pool_layout(world, epr, self.nslot)
         ptr, handle = _alloc_pool(self.layout["total" if fp8_return else "slots8"], device)
@@ -357,6 +364,10 @@ class ExpertParallel:
             kwargs["shared_expert"] = True
         if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
+            if self.reg_epilogue:
+                kwargs["reg_epi"] = True
+        if self.record_decode and bm >= 64:  # measured in these tiers; the 32-row body grows (+8 VGPRs)
+            kwargs["dec_rec"] = True
         if _tile_major(sized):
             kwargs["tile_major"] = True
         if self.fp4_dispatch and _fp4_call(rows_hint):

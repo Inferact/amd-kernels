@@ -25,6 +25,9 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 - `fp4_gemm2` (experimental, with `fp4_dispatch`): those calls also write the routed experts' activations (GEMM1's
   output) as MXFP4 and run their GEMM2 as FP4 x FP4 (`reference.ep_reference(mxfp4_gemm2=True)`); the shared expert
   keeps MXFP8. Rank-local. Validate the model's accuracy before use.
+- `reg_epilogue` (with `fp8_return`): the MXFP8 return is quantized from the GEMM2 accumulators and stored as whole
+  rows. `record_decode` (64- and 128-row tiers): a work item's expert comes from one LDS record. Both rank-local,
+  bitwise equal to the default.
 
 ## Entry points
 

@@ -40,6 +40,10 @@ only after every rank's GEMM2 finished, so no rank starts the next call's dispat
 call needs no fences (every cross-rank store is a system-scope write-through store whose completion is waited for before
 its flag).
 
+Record decode (``compile_fused(dec_rec=True)``, the 64- and 128-row tiers of ``ExpertParallel(record_decode=True)``):
+the scan also stores one 16-byte record per expert (rows, first block, end block, first unit) after the plan words; an
+item reads its expert's record in one LDS load and finds its block by a division by a constant (the same items).
+
 Shared expert (``compile_fused(shared_expert=True)``, MXFP8 input, every tier): the weights hold the layer's FP8 e4m3
 shared expert after the local experts (``host.fp8_shared_layout``: two expert slots of weights, one of 1x32 e8m0
 scales), which the launch runs on the rank's ``m`` own rows with weight 1. The plan counts it as its first expert, with
@@ -63,7 +67,11 @@ quantizes its route-weighted bf16 rows to MXFP8 (e4m3 with one e8m0 per 32 colum
 of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch stores its epoch + 1 into ``CTL_RF8`` of
 every rank, and every workgroup reads all ranks' words after the arrival wait: the rows go back as MXFP8 only when
 every rank's call returns MXFP8 (one decision for the whole call, the same on every rank), else as bf16, so the ranks
-may run different tiers.
+may run different tiers. With ``compile_fused(reg_epi=True)`` (``ExpertParallel(reg_epilogue=True)``) the routed
+GEMM2 tiles quantize from their accumulators instead (a lane holds 4 consecutive columns of a row per 16-column tile,
+a row's amax over its 4 lanes takes two permlane swaps) and stage the codes (the bf16 rows when the call returns bf16)
+and a row's 8 e8m0 bytes in an LDS tile above the ring and the activation scales; the returns are then 16-byte stores
+of whole 256-byte rows and one 8-byte store of the e8m0 bytes, the same bytes as the default.
 
 MXFP4 dispatch (``compile_fused(a4=True)``, the calls of ``ExpertParallel(fp4_dispatch=True)`` with a rows hint above
 ``host.FP4_DISPATCH_HINT``, so the 64- or 128-row tier on every rank): the dispatch quantizes each routed row to MXFP4
@@ -506,6 +514,13 @@ def _dpp(v, ctrl):
     return fx.Int32(rocdl.update_dpp(T.i32, llvm.mlir_undef(T.i32), fx.as_ir_value(fx.Int32(v)), ctrl, 0xF, 0xF, True))
 
 
+def _swap(op, a, b):
+    """``rocdl.permlane16_swap`` / ``permlane32_swap`` of the i32 ``a`` (first operand) and ``b``: both results."""
+    st = llvm.StructType.get_literal([T.i32, T.i32])
+    r = op(st, fx.as_ir_value(fx.Int32(a)), fx.as_ir_value(fx.Int32(b)), False, False)
+    return fx.Int32(llvm.ExtractValueOp(T.i32, r, [0]).res), fx.Int32(llvm.ExtractValueOp(T.i32, r, [1]).res)
+
+
 @functools.cache
 def _send_mxfp8_for(world, epr, tn, nslot):
     """``send(d0, d1, d2, d3, src, tok, slot, do, f8, pools, nb, col, tx)``: the 8 bf16 columns ``nb * tn + col``
@@ -894,7 +909,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
 
 @functools.cache
 def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK, retfp8=False,
-                tid_lim=None, a4=False, dret=False):
+                tid_lim=None, a4=False, dret=False, reg_epi=False):
     """The GEMM2 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, Q, QS, W, WS, pools, rows,
     ready, done, nblk, ctls, me, plan)`` of block ``mb`` (as in ``_gemm1_tile``) and column tile ``nb``, and its LDS
     bytes. ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its weight loads are in
@@ -909,10 +924,14 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
     MXFP8 (the flag at ``RET_LDS`` of the plan region ``plan``). ``a4``: the activation rows are MXFP4 (GEMM1's
     ``a4out``): FP4 x FP4 MFMAs, a ring stage holds 64 bytes per row and K step, one 1 KB slot per 16-row tile.
     ``dret`` (``DRET_BM``, with ``retfp8``): the tile does not wait for its stores; it leaves itself pending in the
-    words at ``plan + PLAN_BYTES`` (``_retire_pending_for``), and first retires the pending tile after its K loop."""
+    words at ``plan + PLAN_BYTES`` (``_retire_pending_for``), and first retires the pending tile after its K loop.
+    ``reg_epi`` (with ``retfp8``): the rows are quantized from the accumulators (a lane holds 4 consecutive columns of
+    a row per 16-column tile, a wave the 32 columns of one e8m0 group) and leave through a code tile (module
+    docstring)."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert not retfp8 or (not fp8 and tn == 256 and nwv == 8)
     assert not dret or retfp8
+    assert not reg_epi or retfp8
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     assert not a4 or nbuf > 0 and bm >= 64 and not fp8
     ni, mr = tn // (16 * nwv), bm // 16
@@ -923,6 +942,10 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
     row_b = tn * 2 + 16  # bytes per row of the bf16 output tile: the pad rotates the 16 rows of a store over the banks
     lds = max(nbuf * pitch + (sc_bytes if nbuf else 0), bm * row_b, 16)
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
+    sc_off = nbuf * pitch + (sc_bytes if nbuf else 0)
+    cqs = tn + 16  # bytes per row of the code tile
+    if reg_epi:  # the code (or bf16) tile and the e8m0 bytes above the ring and the activation scales
+        lds = max(lds, sc_off + max(bm * row_b, bm * cqs + bm * 8))
     arena = world * TM
     slots_off = pool_layout(world, epr)["slots"]
     wst = 2048 if fp8 else 1024  # weight bytes per 16 columns and K step
@@ -1036,8 +1059,9 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                                                        dtype=fx.Int32, mask=j < cnt, cache_modifier=SYS))
 
             epi_w = [meta_word(mi * 16 + l16, 1).bitcast(fx.Float32) for mi in range_constexpr(mr)]
+            epi_q = [meta_word(p * 32 + tx // 16, 0) for p in range_constexpr(bm // 32)] if const_expr(reg_epi) else []
             epi_dst = []
-            for rr in range_constexpr(bm // rpp):
+            for rr in range_constexpr(0 if reg_epi else bm // rpp):
                 row = rr * rpp + tx // tpr
                 ok = (j0 + row * js) < cnt
                 w0 = meta_word(row, 0)
@@ -1124,34 +1148,102 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
             if const_expr(dret):
                 if pnp > 0:
                     retire(ready + fx.Int64(pmb) * READY_STRIDE, H // tn, done, nblk, ctls, me)
-            for mi in range_constexpr(mr):
-                weight = epi_w[mi]
-                for j in range_constexpr(ni):
-                    v = Vec(flat[mi * ni + j])
-                    lo = Vec.from_elements([v[0] * weight, v[1] * weight], fx.Float32).to(fx.BFloat16)
-                    hi = Vec.from_elements([v[2] * weight, v[3] * weight], fx.Float32).to(fx.BFloat16)
-                    col = wave * (16 * ni) + j * 16 + q16 * 4
-                    llvm.StoreOp(_raw(Vec.from_elements([lo.bitcast(fx.Int32)[0], hi.bitcast(fx.Int32)[0]], fx.Int32)),
-                                 _lds_ptr(base, (mi * 16 + l16) * row_b + col * 2), alignment=8)
-            fx.rocdl.s_waitcnt(lgkmcnt=0)
-            fx.gpu.barrier()
-            if const_expr(retfp8):
+            if const_expr(reg_epi):
+                s8 = pool_layout(world, epr, nslot)["slots8"]
                 all8 = _plan_u(plan, RET_LDS) == 1
-            for rr in range_constexpr(bm // rpp):
-                row = rr * rpp + tx // tpr
-                col = tx % tpr * 8
-                if const_expr(retfp8):
-                    ok, w0 = epi_dst[rr]
+                cq, e8 = base + sc_off, base + sc_off + bm * cqs
+                dws = []
+                for mi in range_constexpr(mr):
+                    weight = epi_w[mi]
+                    d = []
+                    for j in range_constexpr(2):
+                        v = Vec(flat[mi * ni + j])
+                        lo = Vec.from_elements([v[0] * weight, v[1] * weight], fx.Float32).to(fx.BFloat16)
+                        hi = Vec.from_elements([v[2] * weight, v[3] * weight], fx.Float32).to(fx.BFloat16)
+                        d += [lo.bitcast(fx.Int32)[0], hi.bitcast(fx.Int32)[0]]
+                    dws.append(d)
+                for mi in range_constexpr(mr):
+                    row = mi * 16 + l16
+                    if all8:
+                        f = []
+                        for dw in dws[mi]:
+                            f += [(dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)]
+                        amax = fx.math.absf(f[0])
+                        for q in range_constexpr(1, 8):
+                            z = fx.math.absf(f[q])
+                            amax = (amax > z).select(amax, z)
+                        for op in (rocdl.permlane16_swap, rocdl.permlane32_swap):  # lanes l ^ 16, then l ^ 32
+                            a, b = _swap(op, amax.bitcast(fx.Int32), amax.bitcast(fx.Int32))
+                            a, b = a.bitcast(fx.Float32), b.bitcast(fx.Float32)
+                            amax = (a > b).select(a, b)
+                        e = _e8m0(amax)
+                        scale = (e << 23).bitcast(fx.Float32)
+                        d0 = _fp8(_fp8(fx.Int32(0), f[0], f[1], scale, False), f[2], f[3], scale, True)
+                        d1 = _fp8(_fp8(fx.Int32(0), f[4], f[5], scale, False), f[6], f[7], scale, True)
+                        # lane group q then holds columns (q % 2) * 16 + (q // 2) * 8 .. + 8 of the wave's 32
+                        c0, c1 = _swap(rocdl.permlane16_swap, d0, d1)
+                        llvm.StoreOp(_raw(Vec.from_elements([c0, c1], fx.Int32)),
+                                     _lds_ptr(cq, row * cqs + wave * 32 + (q16 % 2) * 16 + (q16 // 2) * 8), alignment=8)
+                        # every lane of the row holds e: the 4 lanes write the same byte
+                        llvm.StoreOp(arith.TruncIOp(ir.IntegerType.get_signless(8), _raw(e)).result,
+                                     _lds_ptr(e8, row * 8 + wave), alignment=1)
+                    else:  # some rank returns bf16: the bf16 tile
+                        for j in range_constexpr(2):
+                            llvm.StoreOp(_raw(Vec.from_elements([dws[mi][2 * j], dws[mi][2 * j + 1]], fx.Int32)),
+                                         _lds_ptr(cq, row * row_b + (wave * 32 + j * 16 + q16 * 4) * 2), alignment=8)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+                c16 = tx % 16
+                for p in range_constexpr(bm // 32):
+                    row = p * 32 + tx // 16
+                    w0 = epi_q[p]
+                    ok = (j0 + row * js) < cnt
                     tr = w0 & 0xFFFFFF
-                    src = ok.select(tr // TM, fx.Int32(0))
-                    v = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16))
-                    send(fx.Int32(v[0]), fx.Int32(v[1]), fx.Int32(v[2]), fx.Int32(v[3]), src, tr % TM,
-                         w0.shrui(fx.Int32(24)), ok, all8, pools, nb, col, tx)
-                else:
-                    ok, dst = epi_dst[rr]
-                    v = llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16)
-                    if ok:
-                        _store128_sys(dst + (nb * tn + col) * 2, v)
+                    pool = _sel(pools, ok.select(tr // TM, fx.Int32(0)))
+                    slot = fx.Int64(w0.shrui(fx.Int32(24)))
+                    if all8:
+                        r8 = fx.Int64(tr % TM) * TOPK + slot
+                        v = llvm.load(T.vec(4, T.i32), _lds_ptr(cq, row * cqs + c16 * 16), alignment=16)
+                        if ok:
+                            _store128_sys(pool + s8 + r8 * H + nb * tn + c16 * 16, v)
+                        if ok & (c16 == 0):  # the row's 8 e8m0 bytes in one store
+                            ev = llvm.load(T.i64, _lds_ptr(e8, row * 8), alignment=8)
+                            _store64_sys(pool + s8 + TM * TOPK * H + r8 * (H // 32) + nb * (tn // 32), fx.Int64(ev))
+                    else:
+                        rb = pool + slots_off + ((fx.Int64(tr % TM) * nslot + slot) * H + nb * tn + c16 * 16) * 2
+                        for h in range_constexpr(2):
+                            v = llvm.load(T.vec(4, T.i32), _lds_ptr(cq, row * row_b + c16 * 32 + h * 16), alignment=16)
+                            if ok:
+                                _store128_sys(rb + h * 16, v)
+            else:
+                for mi in range_constexpr(mr):
+                    weight = epi_w[mi]
+                    for j in range_constexpr(ni):
+                        v = Vec(flat[mi * ni + j])
+                        lo = Vec.from_elements([v[0] * weight, v[1] * weight], fx.Float32).to(fx.BFloat16)
+                        hi = Vec.from_elements([v[2] * weight, v[3] * weight], fx.Float32).to(fx.BFloat16)
+                        col = wave * (16 * ni) + j * 16 + q16 * 4
+                        llvm.StoreOp(_raw(Vec.from_elements([lo.bitcast(fx.Int32)[0], hi.bitcast(fx.Int32)[0]], fx.Int32)),
+                                     _lds_ptr(base, (mi * 16 + l16) * row_b + col * 2), alignment=8)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+                if const_expr(retfp8):
+                    all8 = _plan_u(plan, RET_LDS) == 1
+                for rr in range_constexpr(bm // rpp):
+                    row = rr * rpp + tx // tpr
+                    col = tx % tpr * 8
+                    if const_expr(retfp8):
+                        ok, w0 = epi_dst[rr]
+                        tr = w0 & 0xFFFFFF
+                        src = ok.select(tr // TM, fx.Int32(0))
+                        v = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16))
+                        send(fx.Int32(v[0]), fx.Int32(v[1]), fx.Int32(v[2]), fx.Int32(v[3]), src, tr % TM,
+                             w0.shrui(fx.Int32(24)), ok, all8, pools, nb, col, tx)
+                    else:
+                        ok, dst = epi_dst[rr]
+                        v = llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16)
+                        if ok:
+                            _store128_sys(dst + (nb * tn + col) * 2, v)
             if const_expr(dret):  # pending until the next routed GEMM2 tile or a flush retires it
                 if fx.thread_idx.x == 0:
                     llvm.StoreOp(_raw(fx.Int32(1)), _lds_ptr(pend, 0), alignment=4)
@@ -1578,16 +1670,19 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False, lat
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False, retfp8=False, a4=False, mix=False, a4g2=False, tile_major=False):
+                  shared_expert=False, retfp8=False, a4=False, mix=False, a4g2=False, tile_major=False, reg_epi=False,
+                  dec_rec=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
     expert; ``retfp8``: the routed rows return as MXFP8; ``a4``: the routed rows go out as MXFP4; ``mix`` (64-row tier,
     MXFP4 rows): experts with more than 64 rows in 128-row blocks; ``a4g2`` (MXFP4 rows): the routed GEMM1 writes
     MXFP4 activations and the routed GEMM2 runs FP4 x FP4; ``tile_major`` (64- and 128-row tiers): an expert's tiles in
-    its XCD run column tile by column tile; module docstring)."""
+    its XCD run column tile by column tile; ``reg_epi`` (with ``retfp8``): the routed GEMM2 tiles quantize the MXFP8
+    return from their accumulators; ``dec_rec``: a work item's expert comes from one LDS record; module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
     assert not tile_major or bm >= 64
     assert not a4g2 or a4
+    assert not reg_epi or retfp8
     r8 = {"retfp8": True} if retfp8 else {}
     a4k = {"a4": True} if a4 else {}
     g1o = {"a4out": True} if a4g2 else {}
@@ -1599,8 +1694,10 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                                 shared=shared_expert, **a4k, **tl, **g1o)
     c1 = I // tn1
     dret = retfp8 and bm >= DRET_BM  # the routed GEMM2 tiles retire one tile late (``DRET_BM``)
+    rek = {"reg_epi": True} if reg_epi else {}
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
-                           shared=shared_expert, nslot=nslot, **r8, **tl, **g2a, **({"dret": True} if dret else {}))
+                           shared=shared_expert, nslot=nslot, **r8, **tl, **g2a, **rek,
+                           **({"dret": True} if dret else {}))
     c2 = H // tn2
     # the shared expert's block rows: the launch's, at most SHARED_MAX_BM (a 128-row launch runs 64-row shared blocks)
     sbm = min(bm, SHARED_MAX_BM)
@@ -1624,7 +1721,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g1b, tn1b, lds1b = _gemm1_tile(world=world, epr=epr, kw=mc["kw"], pf=mc["pf1"], bm=128, ni=mc["ni"],
                                        nbuf=mc["nb1"], nwv=nwv, hot=hot, shared=shared_expert, **a4k, **g1o)
         g2b, lds2b = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=128, pf=mc["pf2"], nbuf=mc["nb2"], signal=c1, hot=hot,
-                                 nwv=nwv, shared=shared_expert, nslot=nslot, **r8, **g2a)
+                                 nwv=nwv, shared=shared_expert, nslot=nslot, **r8, **g2a, **rek)
         assert tn1b == tn1 and nwv == 8
     lk = {} if bm >= LATE_CLAIM_BM else {"late_from": TM + 1}
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8, **a4k, **lk)
@@ -1643,13 +1740,15 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
             + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
             + ("_r8" if retfp8 else "") + ("_mix128" if mix else "") + ("_g2a4" if a4g2 else "")
-            + ("_tm" if tile_major else ""))
+            + ("_tm" if tile_major else "") + ("_re" if reg_epi else "") + ("_dr" if dec_rec else ""))
     if dret:
         flush = _retire_pending_for(world, tn2)
 
+    DREC_OFF = PLAN_BYTES + (16 if dret else 0)  # dec_rec's records: past the plan region and the dret word
+
     @fx.struct
     class Shared:
-        raw: fx.Array[fx.Uint8, lds + PLAN_BYTES + (16 if dret else 0), 16]
+        raw: fx.Array[fx.Uint8, lds + PLAN_BYTES + (16 if dret else 0) + (1024 if dec_rec else 0), 16]
 
     @flyc.kernel(name=name, known_block_size=[nt, 1, 1])
     def kernel(X: fx.Tensor, XS: fx.Tensor, TID: fx.Tensor, TW: fx.Tensor, W13: fx.Tensor, WS13: fx.Tensor,
@@ -1802,6 +1901,10 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                              _lds_ptr(plan, NEXP + lane * 4), alignment=4)
             llvm.StoreOp(_raw(c), _lds_ptr(plan, lane * 4), alignment=4)
             llvm.StoreOp(_raw(end), _lds_ptr(plan, 256 + lane * 4), alignment=4)
+            if const_expr(dec_rec):  # per plan expert one 16-byte record: rows, first block, end block, first unit
+                urec = (_wave_incl_scan(units) - units) if mix else fx.Int32(0)
+                llvm.StoreOp(_raw(Vec.from_elements([c, end - blocks, end, urec], fx.Int32)),
+                             _lds_ptr(plan, DREC_OFF + lane * 16), alignment=16)
         if tx == 0:
             llvm.StoreOp(_raw(first), _lds_ptr(plan, 512), alignment=4)
             if const_expr(dret):  # no pending routed GEMM2 tile
@@ -1920,7 +2023,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 jj = xm.select(q_lo(qy) * c1 + qi, item)
                 jj = is1.select(jj, xm.select(q_lo(qy) * c2 + qi - n1y - nshy, item - n1))
                 per = is1.select(fx.Int32(c1), fx.Int32(c2))
-                mb = jj // per
+                mb = is1.select(jj // c1, jj // c2) if dec_rec else jj // per
                 nbt = jj - mb * per
                 if const_expr(shx):  # the shared GEMM2 tiles: column tile qy + 8 c of shared block b
                     so = qi - n1y
@@ -1952,13 +2055,21 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             # the item's expert: the count of experts whose blocks end at or before block mb (one LDS read per lane)
             end_l = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, 256 + lane * 4), alignment=4))
             e = fx.Int32(fx.Int64(llvm.intr_ctpop(_raw(fx.Int64(fx.rocdl.ballot(T.i64, end_l <= mb))))))
-            fb = (e == 0).select(fx.Int32(0), plan_word(64 + (e > 0).select(e - 1, fx.Int32(0))))
-            # block b of an expert with nbe blocks takes records b, b + nbe, ...: records arrive clustered by source
-            # rank, so a contiguous split sends a hot expert's GEMM2 returns over one or two links at a time
-            j0 = mb - fb
-            js = plan_word(64 + e) - fb
-            cnt = plan_word(e)
-            multi = (plan_word(64 + e) - fb) > 1
+            if const_expr(dec_rec):  # the expert's record in one LDS read
+                rec = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(plan, DREC_OFF + e * 16), alignment=16))
+                cnt, fb, eb = (_uniform(fx.Int32(rec[i])) for i in range(3))
+                urec = _uniform(fx.Int32(rec[3]))
+                j0 = mb - fb
+                js = eb - fb
+                multi = js > 1
+            else:
+                fb = (e == 0).select(fx.Int32(0), plan_word(64 + (e > 0).select(e - 1, fx.Int32(0))))
+                # block b of an expert with nbe blocks takes records b, b + nbe, ...: records arrive clustered by
+                # source rank, so a contiguous split sends a hot expert's GEMM2 returns over one or two links at a time
+                j0 = mb - fb
+                js = plan_word(64 + e) - fb
+                cnt = plan_word(e)
+                multi = (plan_word(64 + e) - fb) > 1
             if const_expr(xs and tile_major):
                 # the item's place in the run [lo, hi) of the expert's blocks on this XCD: column tile i2 // nbx of
                 # block lo + i2 % nbx (the queue's order of a run is otherwise block by block)
@@ -1985,7 +2096,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 if const_expr(shared_expert):
                     big = big & (e != 0)
                 bmx = big.select(fx.Int32(128), bmx)
-                ub = plan_word(UNITS // 4 + e) + j0 * (bmx // 16)
+                ub = (urec if dec_rec else plan_word(UNITS // 4 + e)) + j0 * (bmx // 16)
             # rows j0, j0 + js, ... below cnt: a prefix of the block's rows
             nrow = (cnt - j0 + js - 1) // js
             nrow = (nrow < bmx).select(nrow, bmx)
