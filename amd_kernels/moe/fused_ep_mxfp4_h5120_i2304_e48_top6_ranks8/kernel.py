@@ -41,8 +41,10 @@ call needs no fences (every cross-rank store is a system-scope write-through sto
 its flag).
 
 Record decode (``compile_fused(dec_rec=True)``, the 64- and 128-row tiers of ``ExpertParallel(record_decode=True)``):
-the scan also stores one 16-byte record per expert (rows, first block, end block, first unit) after the plan words; an
-item reads its expert's record in one LDS load and finds its block by a division by a constant (the same items).
+the scan also stores one 32-byte record per expert after the plan words (rows, first block, end block, first unit, and
+the rows over the blocks as quotient and remainder); an item reads its expert's record in two LDS loads issued
+together, takes its row count as the quotient plus one below the remainder and its tile-major (and shared column)
+position from an f32 reciprocal, so its decode runs no integer division (the same items).
 
 Shared expert (``compile_fused(shared_expert=True)``, MXFP8 input, every tier): the weights hold the layer's FP8 e4m3
 shared expert after the local experts (``host.fp8_shared_layout``: two expert slots of weights, one of 1x32 e8m0
@@ -1386,6 +1388,19 @@ def _reduce_wide(*, world, epr, nt, nw, nslot=TOPK, shared=False, retfp8=False):
     return run
 
 
+def _udiv(a, b):
+    """``a // b`` of non-negative i32 values as an unsigned division (no floor-division sign fix-ups)."""
+    return fx.Int32(arith.divui(_raw(fx.Int32(a)), _raw(fx.Int32(b))))
+
+
+def _udiv_small(a, b):
+    """``a // b`` for 0 <= a < 2**20 and b >= 1 in f32, without correction steps: ``(a + 0.5) / b`` lies at least
+    ``0.5 / b`` from an integer, and ``(a + 0.5) * rcp(b)`` is within ``a * 2**-22 / b`` of it."""
+    fa = fx.Float32(arith.uitofp(T.f32, _raw(fx.Int32(a)))) + 0.5
+    r = fx.Float32(fx.rocdl.rcp(T.f32, arith.uitofp(T.f32, _raw(fx.Int32(b)))))
+    return fx.Int32(arith.fptoui(T.i32, _raw(fa * r)))
+
+
 def _uniform(v):
     """An i32 value that is the same in every lane, in SGPRs."""
     return fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
@@ -1744,11 +1759,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     if dret:
         flush = _retire_pending_for(world, tn2)
 
-    DREC_OFF = PLAN_BYTES + (16 if dret else 0)  # dec_rec's records: past the plan region and the dret word
+    DREC_OFF = PLAN_BYTES + (16 if dret else 0)  # dec_rec's records (32 bytes each): past the plan and the dret word
 
     @fx.struct
     class Shared:
-        raw: fx.Array[fx.Uint8, lds + PLAN_BYTES + (16 if dret else 0) + (1024 if dec_rec else 0), 16]
+        raw: fx.Array[fx.Uint8, lds + PLAN_BYTES + (16 if dret else 0) + (2048 if dec_rec else 0), 16]
 
     @flyc.kernel(name=name, known_block_size=[nt, 1, 1])
     def kernel(X: fx.Tensor, XS: fx.Tensor, TID: fx.Tensor, TW: fx.Tensor, W13: fx.Tensor, WS13: fx.Tensor,
@@ -1901,10 +1916,16 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                              _lds_ptr(plan, NEXP + lane * 4), alignment=4)
             llvm.StoreOp(_raw(c), _lds_ptr(plan, lane * 4), alignment=4)
             llvm.StoreOp(_raw(end), _lds_ptr(plan, 256 + lane * 4), alignment=4)
-            if const_expr(dec_rec):  # per plan expert one 16-byte record: rows, first block, end block, first unit
+            if const_expr(dec_rec):
+                # per plan expert one 32-byte record: rows, first block, end block, first unit, and the rows over the
+                # blocks as quotient and remainder (block j of nbe takes rows j, j + nbe, ..: q + (j < r) of them)
                 urec = (_wave_incl_scan(units) - units) if mix else fx.Int32(0)
+                nbe = (blocks > 0).select(blocks, fx.Int32(1))
+                rq = _udiv(c, nbe)
                 llvm.StoreOp(_raw(Vec.from_elements([c, end - blocks, end, urec], fx.Int32)),
-                             _lds_ptr(plan, DREC_OFF + lane * 16), alignment=16)
+                             _lds_ptr(plan, DREC_OFF + lane * 32), alignment=16)
+                llvm.StoreOp(_raw(Vec.from_elements([rq, c - rq * nbe, fx.Int32(0), fx.Int32(0)], fx.Int32)),
+                             _lds_ptr(plan, DREC_OFF + lane * 32 + 16), alignment=16)
         if tx == 0:
             llvm.StoreOp(_raw(first), _lds_ptr(plan, 512), alignment=4)
             if const_expr(dret):  # no pending routed GEMM2 tile
@@ -2030,7 +2051,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     shi = xm & (so >= 0) & (so < nshy)
                     so = (so > 0).select(so, fx.Int32(0))
                     npg = (npre > 0).select(npre, fx.Int32(1))
-                    sc = so // npg
+                    sc = _udiv_small(so, npg) if dec_rec else so // npg
                     mb = shi.select(so - sc * npg, mb)
                     nbt = shi.select(qy + XCDS * sc, nbt)
                 if const_expr(not late_pop):
@@ -2055,10 +2076,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             # the item's expert: the count of experts whose blocks end at or before block mb (one LDS read per lane)
             end_l = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, 256 + lane * 4), alignment=4))
             e = fx.Int32(fx.Int64(llvm.intr_ctpop(_raw(fx.Int64(fx.rocdl.ballot(T.i64, end_l <= mb))))))
-            if const_expr(dec_rec):  # the expert's record in one LDS read
-                rec = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(plan, DREC_OFF + e * 16), alignment=16))
+            if const_expr(dec_rec):  # the expert's record in two LDS reads issued together
+                rec = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(plan, DREC_OFF + e * 32), alignment=16))
+                rec2 = Vec(llvm.load(T.vec(2, T.i32), _lds_ptr(plan, DREC_OFF + e * 32 + 16), alignment=8))
                 cnt, fb, eb = (_uniform(fx.Int32(rec[i])) for i in range(3))
                 urec = _uniform(fx.Int32(rec[3]))
+                rq, rr = _uniform(fx.Int32(rec2[0])), _uniform(fx.Int32(rec2[1]))
                 j0 = mb - fb
                 js = eb - fb
                 multi = js > 1
@@ -2083,8 +2106,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 hi = (fb + js < xhi).select(fb + js, xhi)
                 nbx = (hi - lo > 0).select(hi - lo, fx.Int32(1))
                 i2 = jj - lo * per
-                mb = rm.select(lo + i2 % nbx, mb)
-                nbt = rm.select(i2 // nbx, nbt)
+                if const_expr(dec_rec):  # (i2 >= 0 where rm holds, below nbx * per)
+                    i2 = (i2 > 0).select(i2, fx.Int32(0))
+                    q2 = _udiv_small(i2, nbx)
+                    mb = rm.select(lo + i2 - q2 * nbx, mb)
+                    nbt = rm.select(q2, nbt)
+                else:
+                    mb = rm.select(lo + i2 % nbx, mb)
+                    nbt = rm.select(i2 // nbx, nbt)
                 j0 = mb - fb
             ub = mb * (bm // 16)
             if const_expr(shared_expert and sbm != bm):
@@ -2098,7 +2127,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 bmx = big.select(fx.Int32(128), bmx)
                 ub = (urec if dec_rec else plan_word(UNITS // 4 + e)) + j0 * (bmx // 16)
             # rows j0, j0 + js, ... below cnt: a prefix of the block's rows
-            nrow = (cnt - j0 + js - 1) // js
+            nrow = (rq + (j0 < rr).select(fx.Int32(1), fx.Int32(0))) if dec_rec else (cnt - j0 + js - 1) // js
             nrow = (nrow < bmx).select(nrow, bmx)
             live = _uniform((nrow + 15) // 16)
             if const_expr(TRACE):
