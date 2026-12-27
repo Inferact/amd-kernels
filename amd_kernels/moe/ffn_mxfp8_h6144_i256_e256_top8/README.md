@@ -26,22 +26,32 @@ Callers use `amd_kernels.moe.ffn_launch` (`ffn_launch_common`). This package hol
 - `unsupported_reason`: why a device or a layer's weights do not fit.
 
 ## Performance
-8 x MI355X, FlyDSL 0.5.5, random weights in GLM-5.4's shapes, graph replay of 24 calls over 2 weight copies (1.2 GB
-each), slowest rank's median us a call. `separate`: the launches vLLM runs in its place, without the shared expert,
-which this kernel includes. It ends with the next layer's RMSNorm; `+ norm` is this kernel and a separate RMSNorm
-launch, so the same outputs.
+8 x MI355X, FlyDSL 0.5.5, AITER 0.1.29.post1 + ROCm/aiter#8550 and #7622, random weights in GLM-5.4's shapes, graph
+replay of 24 calls over 2 weight copies (1.2 GB each), slowest rank's median us a call. `separate`: the launches vLLM
+runs in its place, without the shared expert, which this kernel includes. It ends with the next layer's RMSNorm;
+`+ norm` is this kernel and a separate RMSNorm launch, so the same outputs.
 
 | rows | separate us | this kernel us | speedup | + norm us | speedup |
 |---|---|---|---|---|---|
-| 1 | 60.0 | 33.8 | 1.77x | 35.9 | 1.67x |
-| 2 | 66.5 | 37.6 | 1.77x | 39.8 | 1.67x |
-| 4 | 75.7 | 46.2 | 1.64x | 48.6 | 1.56x |
-| 8 | 89.4 | 67.7 | 1.32x | 70.2 | 1.27x |
-| 12 | 113.9 | 88.0 | 1.29x | 90.5 | 1.26x |
-| 16 | 124.1 | 100.4 | 1.24x | 102.7 | 1.21x |
+| 1 | 60.1 | 33.7 | 1.78x | 35.7 | 1.68x |
+| 2 | 66.9 | 37.6 | 1.78x | 39.8 | 1.68x |
+| 3 | 70.7 | 44.2 | 1.60x | 46.3 | 1.53x |
+| 4 | 75.6 | 46.9 | 1.61x | 48.9 | 1.55x |
+| 5 | 79.3 | 56.3 | 1.41x | 58.6 | 1.35x |
+| 6 | 83.0 | 60.9 | 1.36x | 63.5 | 1.31x |
+| 7 | 87.5 | 64.2 | 1.36x | 66.6 | 1.31x |
+| 8 | 89.5 | 68.0 | 1.32x | 70.5 | 1.27x |
+| 9 | 93.4 | 72.2 | 1.29x | 74.6 | 1.25x |
+| 10 | 100.1 | 76.2 | 1.31x | 78.7 | 1.27x |
+| 11 | 106.8 | 81.8 | 1.31x | 84.2 | 1.27x |
+| 12 | 113.8 | 88.6 | 1.28x | 90.8 | 1.25x |
+| 13 | 117.2 | 91.7 | 1.28x | 94.0 | 1.25x |
+| 14 | 120.2 | 94.7 | 1.27x | 97.2 | 1.24x |
+| 15 | 121.7 | 97.5 | 1.25x | 99.9 | 1.22x |
+| 16 | 124.0 | 100.3 | 1.24x | 102.9 | 1.21x |
 
 ## Tests
 ```bash
 python3 -m pytest tests/moe/ffn_mxfp8_h6144_i256_e256_top8 -q   # test_ffn_ranks8: 8 GPUs
-python3 benchmarks/moe/ffn_mxfp8_h6144_i256_e256_top8/benchmark_ffn.py   # 8 GPUs
+python3 benchmarks/moe/ffn_mxfp8_h6144_i256_e256_top8/benchmark_ffn.py $(seq 1 16)   # 8 GPUs
 ```
