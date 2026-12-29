@@ -32,6 +32,15 @@ def _blocker(key, expert_offset: int, sort: bool) -> str | None:
     )
 
 
+def _gate_blocker(weight, bias) -> str | None:
+    """Why no package takes this gate, whatever its shape key."""
+    return first(
+        None if weight.dtype == torch.bfloat16 else f"{_OP}: the gate weight must be bf16",
+        None if bias.dtype == torch.float32 and bias.shape == weight.shape[:1] else
+        f"{_OP}: bias must be fp32 [{weight.shape[0]}]",
+    )
+
+
 def expert_routing_shapes() -> frozenset:
     """(hidden, experts, top_k) keys."""
     return _ROUTES.shapes()
@@ -45,8 +54,8 @@ def expert_routing_blocker(x, weight, bias, top_k: int, routed_scaling_factor: f
         return f"{_OP}: x must be [rows, hidden], weight [experts, hidden], bias [experts]"
     return first(
         _blocker((x.shape[1], weight.shape[0], top_k), expert_offset, sort),
-        None if x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 else f"{_OP}: x and weight must be bf16",
-        None if bias.dtype == torch.float32 else f"{_OP}: bias must be fp32",
+        None if x.dtype == torch.bfloat16 else f"{_OP}: x must be bf16",
+        _gate_blocker(weight, bias),
     ) or (ROWS if sort else ROWS_NO_SORT)[x.shape[1]].blocker(_OP, x.shape[0])
 
 
@@ -97,4 +106,4 @@ def prepare_expert_routing(weight, bias, top_k: int, routed_scaling_factor: floa
                   expert_offset=expert_offset, sort=sort)
         return ExpertRouting(pkg, route, w, bias, top_k, routed_scaling_factor, expert_offset, sort)
 
-    return prepare(_blocker(key, expert_offset, sort), build)
+    return prepare(first(_blocker(key, expert_offset, sort), _gate_blocker(weight, bias)), build)
