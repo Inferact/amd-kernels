@@ -2,11 +2,11 @@
 
 ## What it does
 The FFN half of one GLM-5.4 decode layer on each of the eight TP ranks, in one persistent launch (256 workgroups x 512
-threads, all resident), 1..16 rows: the ranks' attention partials summed onto the residual stream, RMSNorm, router
-(gate GEMM, sigmoid + bias, top 8 of 256), routed and shared experts (MXFP8 1x32, SiLU, I 256 a rank), the ranks' MoE
-partials summed onto the stream. `attn_partial`, `residual` and the output are bf16 [S, 6144]; the output is equal on
-every rank. The routed experts are read in place in AITER's shuffled layout; the shared expert is a copy in the same
-layout and runs as one more expert that every token picks with weight 1.
+threads, all resident), 1..16 rows: the ranks' attention partials summed onto the residual stream, RMSNorm, router (gate
+GEMM, sigmoid + bias, top 8 of 256), routed and shared experts (MXFP8 1x32, SwiGLU without a clamp, I 256 a rank), the
+ranks' MoE partials summed onto the stream. `attn_partial`, `residual` and the output are bf16 [S, 6144]; the output is
+equal on every rank. The routed experts are read in place in AITER's shuffled layout; the shared expert is a copy in the
+same layout and runs as one more expert that every token picks with weight 1.
 
 Numerics and tolerances: `reference.py`. Sums run in a fixed order without atomics, so repeats are equal bit for bit.
 The ranks exchange columns through peer memory. Hand-offs are tagged words (step epoch, slot), so nothing is zeroed

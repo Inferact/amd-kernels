@@ -50,30 +50,36 @@ def _not_owned(state) -> str:
     return f"{_OP}: no kernel for a {type(state).__qualname__} (covered: {sorted(_ROUTES.hosts)})"
 
 
-def ffn_launch_weights_blocker(state, *, w_gate, bias, w13, w13s, w2, w2s, shared, post_norm) -> str | None:
+def ffn_launch_weights_blocker(state, *, w_gate, bias, w13, w13s, w2, w2s, shared, post_norm,
+                               clamp_limit=None) -> str | None:
+    """``clamp_limit``: the layer's SwiGLU clamp. The experts compute ``silu(gate) * up`` without one, so any limit is
+    declined; the tensors do not show it, so a caller whose model can set one must pass it."""
     host = _host(state)
     if host is None:
         return _not_owned(state)
     if shared is None or post_norm is None:
         return f"{_OP}: needs the shared expert and the post-attention norm"
+    if clamp_limit is not None:
+        return f"{_OP}: SwiGLU clamp {clamp_limit} (the experts do not clamp)"
     reason = host.unsupported_reason(w_gate.device, w_gate=w_gate, bias=bias, w13=w13, w13s=w13s, w2=w2, w2s=w2s,
                                      shared=shared, post_norm=post_norm)
     return None if reason is None else f"{_OP}: {reason}"
 
 
-def ffn_launch_weights(state, *, w_gate, bias, w13, w13s, w2, w2s, shared, post_norm):
+def ffn_launch_weights(state, *, w_gate, bias, w13, w13s, w2, w2s, shared, post_norm, clamp_limit=None):
     """One layer's weights. ``w13`` .. ``w2s``: the routed experts in AITER's shuffled MXFP8 layout, used in place.
-    ``shared``: the shared expert's row-major (gate | up, its e8m0, down, its e8m0), copied into that layout."""
+    ``shared``: the shared expert's row-major (gate | up, its e8m0, down, its e8m0), copied into that layout.
+    ``clamp_limit``: as in ``ffn_launch_weights_blocker``."""
     check(ffn_launch_weights_blocker(state, w_gate=w_gate, bias=bias, w13=w13, w13s=w13s, w2=w2, w2s=w2s,
-                                     shared=shared, post_norm=post_norm))
+                                     shared=shared, post_norm=post_norm, clamp_limit=clamp_limit))
     host = _host(state)
     return host.FfnWeights(w_gate, bias, w13, w13s, w2, w2s, host.shuffle_shared(*shared), post_norm)
 
 
-def prepare_ffn_launch_weights(state, *, w_gate, bias, w13, w13s, w2, w2s, shared, post_norm):
+def prepare_ffn_launch_weights(state, *, w_gate, bias, w13, w13s, w2, w2s, shared, post_norm, clamp_limit=None):
     """The weights, or the reason the kernel cannot take them."""
     w = {"w_gate": w_gate, "bias": bias, "w13": w13, "w13s": w13s, "w2": w2, "w2s": w2s, "shared": shared,
-         "post_norm": post_norm}
+         "post_norm": post_norm, "clamp_limit": clamp_limit}
     return prepare(ffn_launch_weights_blocker(state, **w), lambda: ffn_launch_weights(state, **w))
 
 

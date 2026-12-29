@@ -9,7 +9,9 @@ routed and shared experts, final all-reduce. Keyed by (hidden, a rank's intermed
 ## Entry points
 
 - `prepare_ffn_launch_state` (`ffn_launch_state`, `_blocker`): a rank's state for all layers, or the reason.
-- `prepare_ffn_launch_weights` (`ffn_launch_weights`, `_blocker`): one layer's weights, or the reason.
+- `prepare_ffn_launch_weights` (`ffn_launch_weights`, `_blocker`): one layer's weights, or the reason. The experts
+  compute `silu(gate) * up` without a clamp and the tensors do not show one: a caller whose model can set a SwiGLU clamp
+  passes the layer's `clamp_limit`, and any limit is declined.
 - `ffn_launch`, `ffn_launch_blocker`, `ffn_launch_shapes`: one layer's launch.
 
 ```python

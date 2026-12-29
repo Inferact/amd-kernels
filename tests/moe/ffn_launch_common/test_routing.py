@@ -67,6 +67,7 @@ def test_weights_are_checked(state, monkeypatch):
     assert "shared[2]" in blocker(state, **{**w, "shared": (*w["shared"][:2], meta(6144, 512, dtype=F8), None)})
     assert "post_norm" in blocker(state, **{**w, "post_norm": meta(6144, dtype=torch.float32)})
     assert "shared expert" in blocker(state, **{**w, "shared": None})
+    assert "clamp 7.0" in moe.prepare_ffn_launch_weights(state, **w, clamp_limit=7.0)
     device.multi_processor_count = 224
     assert "224 compute units" in blocker(state, **w)
 
