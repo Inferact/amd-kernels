@@ -2,19 +2,19 @@
 
 ## What it does
 
-One launch per rank for a whole EP MoE layer of GLM-5.4 (256 experts over 8 ranks, `epr` = 32 local experts by
-default; any `epr` <= 63 is a shape parameter, 32, 33 and 63 are tested): MXFP8 quantize of bf16 rows (or MXFP8 rows as
-given), dispatch to the owner ranks (one row per distinct destination), route records, GEMM1 with `silu(g) * u` and
+One launch per rank for a whole EP MoE layer of GLM-5.4 (256 experts over 8 ranks, `epr` = 32 local experts by default;
+any `epr` <= 63 is a shape parameter, 32, 33 and 63 are tested): MXFP8 quantize of bf16 rows (or MXFP8 rows as given),
+dispatch to the owner ranks (one row per distinct destination), route records, GEMM1 with `silu(g) * u` (no clamp) and
 MXFP8 requant in the epilogue, GEMM2 with route weights and a return of each weighted row to the token's rank as its
 tile finishes, deterministic combine. Out: bf16 `[rows, 6144]`. Weights MXFP8 (e4m3, 1x32 e8m0 scales along K) in the
 layouts of `reference.py` (`w13_layout`, `w2_layout`, `w13_scale_layout`, `w2_scale_layout`). No output atomics or
 fences, bitwise repeatable, graph capturable, counters reset by the kernel. Per-rank row counts may differ (0 = idle
 rank .. 1024). `topk_ids` are physical rank-major ids (owner = `id // epr`, -1 pads contribute zero). Contract:
 `reference.py` over all ranks (bounds in the tests). Assumptions: one `epr` for all ranks, one node (xGMI, IPC pools),
-one call in flight per device, every rank calls every layer (idle ranks with 0 rows); a call returns only after every
-rank's GEMM2 finished. Option: an MXFP8 shared expert (same layouts, one slot) in the same launch on MXFP8 rows, weight
-1, its slot added last (`reference.ep_reference(shared_expert=...)`); a pool with it takes MXFP8 rows only and at most
-62 (`NE_MAX - 1`) local experts.
+one call in flight per device, 256 compute units (8 XCDs), every rank calls every layer (idle ranks with 0 rows); a call
+returns only after every rank's GEMM2 finished. Option: an MXFP8 shared expert (same layouts, one slot) in the same
+launch on MXFP8 rows, weight 1, its slot added last (`reference.ep_reference(shared_expert=...)`); a pool with it takes
+MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
 
 Adapted from `fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8` (same protocol, scheduling and shared-expert path); the
 routed experts use 8-dword FP8 weight operands (`cbsz 0 / blgp 0` scaled MFMA).

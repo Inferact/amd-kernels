@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""MXFP8 x MXFP8 routed experts (e4m3 weights, 1 x 32 e8m0 scales, standard SwiGLU): the fused expert-parallel MoE
-(dispatch, both GEMMs and combine in one launch per rank), routed by (ranks, hidden, intermediate, top_k)
+"""MXFP8 x MXFP8 routed experts (e4m3 weights, 1 x 32 e8m0 scales, SwiGLU without a clamp): the fused expert-parallel
+MoE (dispatch, both GEMMs and combine in one launch per rank), routed by (ranks, hidden, intermediate, top_k)
 (``_FUSED_EP``)."""
 
+import torch
+
+from amd_kernels import routes
 from amd_kernels.routes import Routes, first, prepare
 
 _FUSED_EP = Routes(
@@ -21,18 +24,25 @@ def mxfp8_expert_parallel_shapes() -> frozenset:
 
 def mxfp8_expert_parallel_blocker(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
                                   experts_per_rank: int = 32, max_tokens: int = 1024,
-                                  shared_expert: bool = False) -> str | None:  # fmt: skip
+                                  shared_expert: bool = False,
+                                  clamp_limit: float | None = None) -> str | None:  # fmt: skip
     """None when the fused EP MoE serves this layer on one node for up to ``max_tokens`` rows per rank. A collective:
     decide it the same on every rank (from the global maximum of tokens per rank), or the ranks that run it wait for
     the ones that do not. ``shared_expert``: also the layer's MXFP8 shared expert (at most ``NE_MAX - 1`` local
-    experts, MXFP8 rows only)."""
+    experts, MXFP8 rows only). ``clamp_limit``: the layer's SwiGLU clamp; the experts compute ``silu(gate) * up``
+    without one, so any limit is declined, and a caller whose model can set one must pass it."""
     key = (world, hidden, inter, top_k)
     reason = _FUSED_EP.blocker(key)
     if reason is not None:
         return reason
+    if not routes.available():
+        return f"{_EP_OP}: needs gfx950 with FlyDSL"
     host = _FUSED_EP.package(key).host
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
     ne_max = host.NE_MAX - int(shared_expert)  # the shared expert takes one expert slot
     return first(
+        None if cus == host.BLOCKS else f"{_EP_OP}: {cus} compute units (needs {host.BLOCKS})",
+        None if clamp_limit is None else f"{_EP_OP}: SwiGLU clamp {clamp_limit} (the experts do not clamp)",
         None if 1 <= experts_per_rank <= ne_max else f"{_EP_OP}: {experts_per_rank} experts per rank outside "
         f"1..{ne_max}",
         None if max_tokens <= host.MAX_TOKENS else f"{_EP_OP}: {max_tokens} tokens per rank above {host.MAX_TOKENS}",
@@ -53,12 +63,12 @@ def mxfp8_expert_parallel(rank: int, world: int, group, device, *, hidden: int, 
 
 def prepare_mxfp8_expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
                                   experts_per_rank: int = 32, max_tokens: int = 1024,
-                                  shared_expert: bool = False):  # fmt: skip
+                                  shared_expert: bool = False, clamp_limit: float | None = None):  # fmt: skip
     """``mxfp8_expert_parallel``'s object, or the reason the fused EP MoE does not serve this layer (a collective:
     every rank gets the same answer from the same arguments)."""
     kw = dict(hidden=hidden, inter=inter, top_k=top_k, experts_per_rank=experts_per_rank, max_tokens=max_tokens,
               shared_expert=shared_expert)
-    return prepare(mxfp8_expert_parallel_blocker(rank, world, group, device, **kw),
+    return prepare(mxfp8_expert_parallel_blocker(rank, world, group, device, clamp_limit=clamp_limit, **kw),
                    lambda: mxfp8_expert_parallel(rank, world, group, device, **kw))
 
 

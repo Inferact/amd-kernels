@@ -183,9 +183,12 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
 def test_prepare_mxfp8_expert_parallel(monkeypatch):
     from amd_kernels.moe.mxfp8_experts_common import host as experts
 
-    ep = SimpleNamespace(host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024),
+    ep = SimpleNamespace(host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024, BLOCKS=256),
                          ExpertParallel=lambda *a, **kw: ("ep", a, kw))
+    gpu = SimpleNamespace(multi_processor_count=256)
     monkeypatch.setattr(experts._FUSED_EP, "package", lambda key: ep)
+    monkeypatch.setattr(experts.routes, "available", lambda: True)
+    monkeypatch.setattr(experts.torch.cuda, "get_device_properties", lambda device: gpu)
     kw = dict(hidden=6144, inter=2048, top_k=8)
     assert moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw)[2] == {"epr": 32}
     assert moe.mxfp8_expert_parallel_blocker(0, 8, "g", "d", **kw, experts_per_rank=63) is None
@@ -196,6 +199,11 @@ def test_prepare_mxfp8_expert_parallel(monkeypatch):
     sx = {"epr": 62, "shared_expert": True}
     assert moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=62, shared_expert=True)[2] == sx
     assert "no kernel" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", hidden=5120, inter=2304, top_k=6)
+    assert "clamp 7.0" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, clamp_limit=7.0)
+    gpu.multi_processor_count = 128
+    assert "128 compute units (needs 256)" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw)
+    monkeypatch.setattr(experts.routes, "available", lambda: False)
+    assert "needs gfx950" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw)
 
     class Weights(SimpleNamespace):
         from_row_major = classmethod(lambda cls, *a: cls(form="row_major", shape=tuple(a[0].shape)))
@@ -207,6 +215,7 @@ def test_prepare_mxfp8_expert_parallel(monkeypatch):
     assert moe.mxfp8_fused_ep_expert_weights(*w, world=8, top_k=8).form == "row_major"
     s = (4, 5, 6, 7)
     assert moe.mxfp8_fused_ep_expert_weights(*w, world=8, top_k=8, shared_expert=s) == ("shared", "row_major", s)
+
 
 def test_prepare_mxfp8_q_rope_fp8_kv_insert(monkeypatch):
     from amd_kernels.gemm.mxfp8_common import prepared

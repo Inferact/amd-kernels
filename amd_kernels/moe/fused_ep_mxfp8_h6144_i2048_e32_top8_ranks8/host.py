@@ -16,6 +16,7 @@ from .kernel import CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile_
 
 MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
+BLOCKS = 256  # persistent workgroups, one a CU, their first items queued per XCD (8): fewer CUs never finish
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weights for an expert with several blocks, waves per
 # workgroup, persistent workgroups). FP8 weight operands are 8 dwords per lane, so the 4-wave bodies take 300-352
