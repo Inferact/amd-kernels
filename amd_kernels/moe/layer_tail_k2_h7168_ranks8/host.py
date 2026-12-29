@@ -15,6 +15,7 @@ from . import kernel as K
 from .kernel import K2Build, build
 
 TP = K.TP_
+RESIDENT = K.BLOCKS
 
 
 def _run_compiled(launcher, *args) -> None:

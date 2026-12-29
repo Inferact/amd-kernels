@@ -17,6 +17,7 @@ def available() -> bool:
 
 
 from .host import MAX_ROWS, markov_gumbel_fused, row_tiles, scratch_dwords
+from .kernel import NWG as RESIDENT
 from .reference import RANK, V
 
-__all__ = ["MAX_ROWS", "RANK", "V", "available", "markov_gumbel_fused", "row_tiles", "scratch_dwords"]
+__all__ = ["MAX_ROWS", "RANK", "RESIDENT", "V", "available", "markov_gumbel_fused", "row_tiles", "scratch_dwords"]

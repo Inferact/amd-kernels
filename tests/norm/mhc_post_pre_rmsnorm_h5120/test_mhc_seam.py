@@ -3,6 +3,7 @@
 import pytest
 import torch
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import mhc_post_pre_rmsnorm, pack_gate_weight, warmup_mhc_post_pre_rmsnorm
+from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import host
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.host import _config
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.reference import (
     dequantize_mxfp8,
@@ -129,9 +130,11 @@ def test_post_aux_repeat(m):
     assert _repeats(m, post=True, aux_mean=True)
 
 
-@pytest.mark.xfail(strict=True, reason="known defect: without the post-mix, the seam with a carried pre gate does not "
-                                       "repeat in the tiers with 4-5 chunks per wave (from 385 rows); mhc_common "
-                                       "serves that call at 1-288 rows, but with aux_mean at any row count")
+# (by chance on fewer than 256 CUs: a run may repeat there)
+@pytest.mark.xfail(strict=(host.compute_units() or 256) >= 256,
+                   reason="known defect: without the post-mix, the seam with a carried pre gate does not repeat in the "
+                          "tiers with 4-5 chunks per wave (from 385 rows); mhc_common serves that call at 1-288 rows, "
+                          "but with aux_mean at any row count")
 @pytest.mark.parametrize("aux", (False, True))
 @pytest.mark.parametrize("m", (512, 576, 720))
 def test_nopost_pre_repeat_kernel_large_m(m, aux):
@@ -166,11 +169,15 @@ def test_graph_poison_change_and_repeat():
         check(d, out, True)
 
 
-def test_dispatch_grid_within_cus():
+@pytest.mark.parametrize("cus", (128, 256))
+def test_dispatch_grid_within_cus(monkeypatch, cus):
+    monkeypatch.setattr(host, "compute_units", lambda: cus)
     for m in range(16, 4097, 16):
         rt, ks, waves = _config(m)
-        assert (m // 16 + (m % 16 > 0)) * ks <= 256 or ks == 1
+        assert (m // 16 + (m % 16 > 0)) * ks <= cus or ks == 1
+        assert 8 * ks <= cus  # the splits of 8 blocks are launched together and wait for each other
         assert 160 % ks == 0 and (160 // ks) % waves == 0
+        assert m > 288 or 160 // ks // waves <= 2  # 4-5 chunks a wave do not repeat without the post-mix
 
 
 def test_warmup_covers_every_size():

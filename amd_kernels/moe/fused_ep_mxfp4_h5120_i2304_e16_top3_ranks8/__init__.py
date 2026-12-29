@@ -5,4 +5,6 @@ clamp-SwiGLU + MXFP8 quant, GEMM2 + route weights and combine in one persistent 
 
 from .host import ExpertParallel, ExpertWeights
 
-__all__ = ["ExpertParallel", "ExpertWeights"]
+RESIDENT = 256  # 8 dies: each has its own work queue, and with fewer dies nothing runs the others' items
+
+__all__ = ["RESIDENT", "ExpertParallel", "ExpertWeights"]

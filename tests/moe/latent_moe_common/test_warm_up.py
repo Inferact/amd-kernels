@@ -69,6 +69,7 @@ def scenario():
     return {"warmed": warmed, "late": compile_watch.late_compiles(), "msgs": msgs[:4], "replays": replays}
 
 
+@pytest.mark.launches("moe.router_sigmoid_bias_top16_e896_h7168")
 def test_warm_up_then_no_compile_and_graph_replay():
     from amd_kernels.moe.latent_moe_common import available
 

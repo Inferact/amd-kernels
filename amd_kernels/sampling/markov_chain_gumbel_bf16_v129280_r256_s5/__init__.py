@@ -16,7 +16,8 @@ def available() -> bool:
 
 
 from .host import MAX_ROWS, markov_chain, nrf_for, warmup_markov_chain
+from .kernel import NT as RESIDENT
 from .reference import NSPEC, R, V, markov_chain_reference
 
-__all__ = ["MAX_ROWS", "NSPEC", "R", "V", "available", "markov_chain", "markov_chain_reference", "nrf_for",
+__all__ = ["MAX_ROWS", "NSPEC", "R", "RESIDENT", "V", "available", "markov_chain", "markov_chain_reference", "nrf_for",
            "warmup_markov_chain"]

@@ -47,6 +47,9 @@ A B B A, median us per call. Baseline: vLLM's `rocm_mxfp8_block32_gemm_quant` (A
 Below 640 rows no row of these kernels beats the baseline by more than the run-to-run spread, and at 32 rows the
 baseline is 20% faster: the entry is correct there, not faster.
 
+On an MI350P (128 CUs) the change is 0% to 8 rows, -4% at 16, -11% at 24 and 32, and -44% to -63% from 48 to 1024:
+below 256 CUs it serves from 24 rows.
+
 ## Tests
 
 ```bash

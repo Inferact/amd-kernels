@@ -14,6 +14,7 @@ from .reference import E, H, TOPK
 from .topk import compile_router_sigmoid_bias_top16_e896
 
 MAX_M = 16 * MT_MAX
+RESIDENT = 224  # the grid at every M: workgroups 0..M-1 wait for all of it
 MOE_BUF_COLS = 3584  # the latent width of the MoE output the aux launch zeroes
 # row tile (16 rows) -> (K splits, waves along the columns, fragments per column wave[, row splits])
 # measured (benchmark_router.py, graph, min of 15): up to 48 rows more K splits to use every CU; above, two row splits of

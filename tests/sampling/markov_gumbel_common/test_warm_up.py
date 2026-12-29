@@ -59,6 +59,7 @@ def scenario():
             "warmed": sorted(name for name, _ in warm_up.warmed()), "replay_equal": equal}
 
 
+@pytest.mark.launches("sampling.markov_gumbel_fused_v163840_r512")
 def test_warm_up_through_the_entry(tmp_path):
     if not available():
         pytest.skip("requires gfx950 with FlyDSL")

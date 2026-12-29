@@ -7,6 +7,7 @@ graph of the entry launch, captured with ``importlib.import_module`` unavailable
 import importlib
 from unittest import mock
 
+import pytest
 import torch
 import torch.distributed as dist
 
@@ -94,5 +95,6 @@ def body(rank, errors):
     runner.close()
 
 
+@pytest.mark.launches("moe.layer_tail_k2_h7168_ranks8")
 def test_layer_tail_entry_on_8_ranks():
     run_on_8_gpus(body, timeout=900)

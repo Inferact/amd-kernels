@@ -4,6 +4,7 @@
 reads from its tensors to the registered shape package, and declines an uncovered call with a reason. Host metadata
 only (meta tensors, a stand-in package): no GPU."""
 
+import importlib
 import importlib.util
 import sys
 from types import SimpleNamespace
@@ -30,10 +31,17 @@ ROUTES = {
 }
 
 
+@pytest.fixture(autouse=True)
+def no_gpu(monkeypatch):
+    """The routes as without a GPU, whatever CU count the machine's has."""
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: None)
+
+
 def meta(*shape, dtype=torch.bfloat16):
     return torch.empty(shape, dtype=dtype, device="meta")
 
 
+needs_flydsl = pytest.mark.skipif(importlib.util.find_spec("flydsl") is None, reason="needs FlyDSL")
 F8, U8 = torch.float8_e4m3fn, torch.uint8
 
 
@@ -253,3 +261,56 @@ def test_mxfp8_linear_registry_covers_the_new_shapes():
     assert linear(16, 5120, 15360) is not None and linear(640, 5120, 15360) is None
     assert linear(16, 1792, 5120, torch.float16) is not None
     assert linear(16, 2560, 6144) is None
+
+
+@pytest.mark.parametrize("cus", (128, 256))
+def test_mxfp8_linear_rows_follow_the_cus(monkeypatch, cus):
+    """The rows that beat the served path, measured on 128 CUs (MI350P) and 256 (MI355X)."""
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: cus)
+    small = cus < 256
+    assert linear(16, 1792, 5120) is None and (linear(17, 1792, 5120) is not None) == small
+    assert linear(32, 4096, 1280) is None and (linear(33, 4096, 1280) is not None) == small
+    assert codes(16, 4096, 1280) is not None and codes(17, 4096, 1280) is None
+    assert codes(32, 4096, 1280) is None and (codes(33, 4096, 1280) is not None) == small
+    assert linear(23, 5120, 15360) is not None and (linear(24, 5120, 15360) is None) == small
+    assert linear(640, 5120, 15360) is None
+
+
+# the packages whose launch never ends on a GPU with too few CUs (``RESIDENT``)
+WAITING = (
+    "amd_kernels.attention.kda_mono_decode_k1_h12_d128",
+    "amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8",
+    "amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8",
+    "amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8",
+    "amd_kernels.moe.layer_tail_k2_h7168_ranks8.host",
+    "amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host",
+    "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5",
+    "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256",
+    "amd_kernels.sampling.markov_gumbel_fused_v163840_r512",
+)
+
+
+@needs_flydsl
+@pytest.mark.parametrize("package", WAITING)
+def test_package_needs_its_workgroups_resident(monkeypatch, package):
+    need = importlib.import_module(package).RESIDENT
+    routed = [(routes, key) for routes in ROUTES.values() for key, host in routes.hosts.items() if host == package]
+    assert routed
+    monkeypatch.setattr("amd_kernels.routes.available", lambda: True)
+    for routes, key in routed:
+        monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: need)
+        assert routes.blocker(key) is None
+        monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: need - 1)
+        assert f"needs {need} CUs" in routes.blocker(key)
+        with pytest.raises(ValueError, match="CUs"):  # and not a launch that never ends
+            routes.package(key)
+
+
+@needs_flydsl
+def test_sharded_markov_needs_its_workgroups_resident(monkeypatch):
+    from amd_kernels.sampling.markov_gumbel_sharded_v262144_r256_ranks8 import RESIDENT, ShardedMarkovComm
+
+    monkeypatch.setattr("amd_kernels.routes.available", lambda: True)
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: RESIDENT - 1)
+    with pytest.raises(ValueError, match=f"needs {RESIDENT} CUs"):
+        ShardedMarkovComm(0, None, None)
