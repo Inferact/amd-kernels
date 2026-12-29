@@ -96,7 +96,7 @@ def _matches(rank, errors):
 def _replay(rank, errors):
     dev = torch.device("cuda", rank)
     _, _, w = load(rank, dev)
-    for s in (4, 8):
+    for s in (4, 8, 16):
         st = FfnState(dev, rank, tp=WORLD, group=dist.group.WORLD)
         n = 12
         io = [inputs(rank, dev, s, 50 + i) for i in range(n)]
@@ -151,17 +151,18 @@ def _entry(rank, errors):
 def _expires(rank, errors):
     dev = torch.device("cuda", rank)
     _, _, w = load(rank, dev)
-    st = FfnState(dev, rank, tp=WORLD, group=dist.group.WORLD)
-    part, res = inputs(rank, dev, 4, 1)
-    st.step_begin()
-    ffn(st, w, part, res, slot=0, key=Build(rows=4, shared=True, tp=WORLD, fault_rank=5, fault_epoch=1, fault_slot=0,
-                                            fault_cta=60, fault_ticks=1_200_000_000))  # 12 s > the 10 s bound
-    torch.cuda.synchronize()
-    dist.barrier()
-    if not st.failed():
-        errors.append(f"rank {rank}: a stalled peer did not fail this rank")
-    dist.barrier()
-    st.close()
+    for s in (4, 16):
+        st = FfnState(dev, rank, tp=WORLD, group=dist.group.WORLD)
+        part, res = inputs(rank, dev, s, 1)
+        st.step_begin()
+        ffn(st, w, part, res, slot=0, key=Build(rows=s, shared=True, tp=WORLD, fault_rank=5, fault_epoch=1,
+                                                fault_slot=0, fault_cta=60, fault_ticks=1_200_000_000))  # 12 s > 10 s
+        torch.cuda.synchronize()
+        dist.barrier()
+        if not st.failed():
+            errors.append(f"rank {rank} S={s}: a stalled peer did not fail this rank")
+        dist.barrier()
+        st.close()
 
 
 def test_matches_reference_on_8_ranks():

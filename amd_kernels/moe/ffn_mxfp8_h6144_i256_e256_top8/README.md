@@ -9,7 +9,8 @@ equal on every rank. The routed experts are read in place in AITER's shuffled la
 same layout and runs as one more expert that every token picks with weight 1.
 
 Numerics and tolerances: `reference.py`. Sums run in a fixed order without atomics, so repeats are equal bit for bit.
-The ranks exchange columns through peer memory. Hand-offs are tagged words (step epoch, slot), so nothing is zeroed
+The ranks exchange columns through peer memory: below 12 rows every rank sends its whole partial to every rank; from 12
+rows it sends each 128-column slice to one owner rank, which adds the slice and sends the result to every rank. Hand-offs are tagged words (step epoch, slot), so nothing is zeroed
 between launches. Every wait gives up after 10 s and marks all ranks failed instead of hanging. The workgroup roles are
 in the module docstring of `kernel.py`.
 

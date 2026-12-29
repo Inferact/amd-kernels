@@ -126,6 +126,7 @@ def build(key: Build):
     sh, tp = int(key.shared), key.tp
     npk = s * (st.TOPK + sh)
     play = peer_layout(s, tp)
+    hops2 = st.two_hop(s)
 
     @fx.struct
     class Early:
@@ -233,7 +234,9 @@ def build(key: Build):
         stamp_begin(on, tls, tid, TL_POINTS)
         if const_expr(tp > 1):  # noqa: SIM102 (a build switch, then a traced condition)
             if bid < st.SLICES:
-                st.stage_slice(c, bid, [preg(b, play["ar"][0], "ar") for b in peer_bases(peers, tp)])
+                to = peer_bases(peers, tp)
+                sums = [preg(b, play["arsum"][0], "arsum") for b in to] if const_expr(hops2) else None
+                st.stage_slice(c, bid, [preg(b, play["ar"][0], "ar") for b in to], sums)
                 stamp(on, tls, tid, 10)
         if (bid >= R0) & (bid < R0 + st.R_TASKS):
             st.stage_router(c, bid - R0, st.router_loads(c, bid - R0))
@@ -266,6 +269,7 @@ def build(key: Build):
             # loaded here, not held in SGPRs from the start
             bases = peer_bases(peers, tp)
             c["final_peer"] = [preg(b, play["final"][0], "final") for b in bases]
+            c["outsum_peer"] = [preg(b, play["outsum"][0], "outsum") for b in bases] if const_expr(hops2) else None
         dops = st.down_loads(c, bid, nt, c["wave"])
         st.load_inter(c)
         stamp(on, tls, tid, 7)

@@ -79,9 +79,11 @@ XSC = H // 32  # 192 e8m0, a word each
 IQ = RI // 4 + 4  # words an INTER row in LDS
 PICKS = TOPK + 1  # a token's picks, the shared expert's last
 SLICES = H // 128  # 48
+TWO_HOP_ROWS = 12  # from this many rows the smaller traffic is worth a second hop
 SLICE_LANES = 32  # threads a token: four columns each
 PEER_REGIONS = ("ar", "final")
-REGIONS = ("rpart", "route", "inter", "isc", "msq", "xt", "xqt", "xst") + PEER_REGIONS
+SUM_REGIONS = ("arsum", "outsum")  # (two hops) the settled words of ``ar`` and ``final``
+REGIONS = ("rpart", "route", "inter", "isc", "msq", "xt", "xqt", "xst") + PEER_REGIONS + SUM_REGIONS
 RED = WAVES * 64 * 4  # words of a tile's eight partial sums
 W13_BYTES, W2_BYTES = 2 * RI * H, H * RI
 
@@ -89,6 +91,11 @@ W13_BYTES, W2_BYTES = 2 * RI * H, H * RI
 def max_u(s):
     """Experts S rows can pick at most."""
     return min(E, s * TOPK)
+
+
+def two_hop(s):
+    """Builds whose all-reduces go through each slice's ``owner``."""
+    return s >= TWO_HOP_ROWS
 
 
 def region_pairs(s):
@@ -108,8 +115,16 @@ def region_pairs(s):
 def peer_pairs(s, tp):
     """The peer regions, [source rank][token][bf16 pair]. One copy: a rank pushes a launch's ``ar`` only after it ended
     the launch before, which took every rank's ``final``, sent after that rank had read all of its ``ar``; and it
-    pushes ``final`` only after every rank's ``ar`` of this launch, sent after that rank had read the last ``final``."""
-    return {k: tp * s * H // 2 for k in PEER_REGIONS}
+    pushes ``final`` only after every rank's ``ar`` of this launch, sent after that rank had read the last ``final``.
+
+    Two-hop builds send a partial's slice to its ``owner`` only, and the owner sends the settled words to every rank
+    ([token][bf16 pair]): 2 / tp of the bytes a link for one more hop. The order above holds: a launch ends on a rank
+    with every owner's ``outsum``, which took every rank's ``final``, sent after that rank had every owner's ``arsum``,
+    sent after the owner had read its ``ar``; an owner sends ``arsum`` / ``outsum`` only after this launch's partial of
+    the receiving rank, whose launch before had ended."""
+    assert tp <= SLICES, tp  # every rank owns a slice
+    sums = {k: s * H // 2 for k in SUM_REGIONS} if two_hop(s) else {}
+    return {k: tp * s * H // 2 for k in PEER_REGIONS} | sums
 
 
 def f32_of(w):
@@ -349,14 +364,36 @@ def _pair_words(v):
     return [i32_of(bf16_pair(v[0], v[1])), i32_of(bf16_pair(v[2], v[3]))]
 
 
-def push(c, peers, t, pair, words):
-    """Two bf16-pair words of this rank's partial -> every rank's region (``peers``)."""
-    for p in range_constexpr(c["tp"]):
-        c["put_words"](peers[p], (c["rank"] * c["S"] + t) * (H // 2) + pair, words)
+def owner(c, pair):
+    """(two hops) The rank that adds the partials of the slice of bf16 pair ``pair``."""
+    return pair // 64 % c["tp"]
 
 
 @traced
-def stage_slice(c, j, peers):
+def push(c, peers, t, pair, words):
+    """Two bf16-pair words of this rank's partial -> every rank's region (``peers``); two hops: the slice's owner's."""
+    for p in range_constexpr(c["tp"]):
+        if const_expr(two_hop(c["S"])):
+            if owner(c, pair) == p:
+                c["put_words"](peers[p], (c["rank"] * c["S"] + t) * (H // 2) + pair, words)
+        else:
+            c["put_words"](peers[p], (c["rank"] * c["S"] + t) * (H // 2) + pair, words)
+
+
+@traced
+def settle(c, region, sums, peers, t, pair, live, base):
+    """(two hops) ``base`` + the ranks' summed partials as two bf16-pair words: the slice's owner adds and sends them to
+    every rank's ``sums`` (``peers``)."""
+    if live & (owner(c, pair) == c["rank"]):
+        tot = _peer_sum(c, region, t, pair)
+        words = _pair_words([base[d] + tot[d] for d in range(4)])
+        for p in range_constexpr(c["tp"]):
+            c["put_words"](peers[p], t * (H // 2) + pair, words)
+    return c["poll"]([(c[sums], t * (H // 2) + pair, 2)])[0]
+
+
+@traced
+def stage_slice(c, j, peers, sums):
     """Columns 128 j ..: h = bf16(residual + sum of the ranks' attention partials), kept in LDS for ``stage_final``;
     x = bf16(h * weight / rms(h)) -> XT; x's MXFP8 -> XQT, XST. The squares meet through MSQ, a word a slice."""
     t, i, live, pair = _slice_item(c, j)
@@ -365,8 +402,11 @@ def stage_slice(c, j, peers):
     wn = _f4(_load2(c["post_norm"], pair))
     if live:
         push(c, peers, t, pair, [part[0], part[1]])
-    tot = _peer_sum(c, "ar", t, pair)
-    h = [bf16_round(res[d] + tot[d]) for d in range(4)]
+    if const_expr(two_hop(c["S"])):
+        h = _f4(settle(c, "ar", "arsum", sums, t, pair, live, res))
+    else:
+        tot = _peer_sum(c, "ar", t, pair)
+        h = [bf16_round(res[d] + tot[d]) for d in range(4)]
     sq = butterfly(h[0] * h[0] + h[1] * h[1] + h[2] * h[2] + h[3] * h[3], (16, 8, 4, 2, 1))
     if live:
         for d in range_constexpr(4):
@@ -392,11 +432,17 @@ def stage_slice(c, j, peers):
 def stage_final(c, j):
     """Columns 128 j ..: bf16(h + sum of the ranks' MoE partials) -> ``out`` (h from this CTA's ``stage_slice``)."""
     t, i, live, pair = _slice_item(c, j)
-    tot = _peer_sum(c, "final", t, pair)
-    if live:
-        v = [fx.ptr_load(c["hl"] + (t * 128 + 4 * i + d)) + tot[d] for d in range(4)]
-        w = fx.Vector.from_elements(_pair_words(v), fx.Int32)
-        bo.buffer_store(w, rsrc(c["out"]), t * (H // 2) + pair)
+    if const_expr(two_hop(c["S"])):
+        h = [fx.ptr_load(c["hl"] + (t * 128 + 4 * i + d)) for d in range(4)]
+        got = settle(c, "final", "outsum", c["outsum_peer"], t, pair, live, h)
+        if live:
+            bo.buffer_store(fx.Vector.from_elements([got[0], got[1]], fx.Int32), rsrc(c["out"]), t * (H // 2) + pair)
+    else:
+        tot = _peer_sum(c, "final", t, pair)
+        if live:
+            v = [fx.ptr_load(c["hl"] + (t * 128 + 4 * i + d)) + tot[d] for d in range(4)]
+            w = fx.Vector.from_elements(_pair_words(v), fx.Int32)
+            bo.buffer_store(w, rsrc(c["out"]), t * (H // 2) + pair)
     gpu.barrier()
 
 
