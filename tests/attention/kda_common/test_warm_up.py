@@ -79,6 +79,7 @@ def test_prefill(auto_warm_up, monkeypatch):
     graph_replays_eager(lambda: cases.prefill([4096]), monkeypatch)
 
 
+@pytest.mark.launches("attention.kda_mono_decode_k1_h12_d128")
 @torch.inference_mode()
 def test_mono(auto_warm_up, monkeypatch):
     walk("attention/kda_mono_decode_k1_h12_d128", [lambda s=s: cases.mono(s, 4) for s in MONO_ROWS])

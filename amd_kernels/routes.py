@@ -14,8 +14,6 @@ import functools
 import importlib
 import importlib.util
 
-FULL_CUS = 256  # an MI355X, which every grid fits
-
 
 @functools.cache
 def available() -> bool:
@@ -29,10 +27,12 @@ def available() -> bool:
 
 @functools.cache
 def compute_units() -> int | None:
-    """The GPU's CUs (gfx950: 256 on an MI355X, 128 on an MI350P); None without a GPU."""
+    """The GPU's CUs (256 on an MI355X, 128 on an MI350P); None where no kernel runs (``available``)."""
     import torch
 
-    return torch.cuda.get_device_properties(0).multi_processor_count if torch.cuda.is_available() else None
+    if not available():
+        return None
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
 @functools.cache
@@ -40,15 +40,18 @@ def _import(name: str):
     return importlib.import_module(name)
 
 
-def resident_blocker(what: str, package: str) -> str | None:
+def resident_blocker(package: str) -> str | None:
     """Why this GPU cannot hold a launch of ``package`` (the module its ``Routes`` name), or None. A package whose
     workgroups wait for ones dispatched later sets ``RESIDENT``, the workgroups that must be on the GPU together, one a
     CU: with fewer CUs the launch never ends."""
     cus = compute_units()
-    if cus is None or cus >= FULL_CUS or not available():
-        return None
+    return None if cus is None else _too_few_cus(package, cus)
+
+
+@functools.cache
+def _too_few_cus(package: str, cus: int) -> str | None:
     need = getattr(_import(package), "RESIDENT", 0)
-    return f"{what} needs {need} CUs, this GPU has {cus}" if cus < need else None
+    return f"needs {need} CUs, this GPU has {cus}" if cus < need else None
 
 
 class Routes:
@@ -72,9 +75,10 @@ class Routes:
         return ", ".join(f"{n}={v}" for n, v in zip(self.names, key))
 
     def blocker(self, key) -> str | None:
-        if key in self.hosts:
-            return resident_blocker(f"{self.op}: {self.describe(key)}", self.hosts[key])
-        return f"{self.op}: no kernel for {self.describe(key)} (covered: {sorted(self.hosts)})"
+        if key not in self.hosts:
+            return f"{self.op}: no kernel for {self.describe(key)} (covered: {sorted(self.hosts)})"
+        reason = resident_blocker(self.hosts[key])
+        return None if reason is None else f"{self.op}: {self.describe(key)} {reason}"
 
     def host(self, key):
         """The shape package of ``key``, or None."""
@@ -83,8 +87,10 @@ class Routes:
 
     def package(self, key):
         """The shape package of ``key``; ValueError with the blocker's reason when none serves it."""
-        check(self.blocker(key))
-        return _import(self.hosts[key])
+        name = self.hosts.get(key)
+        if name is None or resident_blocker(name) is not None:
+            raise ValueError(self.blocker(key))
+        return _import(name)
 
     def module(self, key, name: str):
         """Module ``name`` inside the shape package of ``key``."""

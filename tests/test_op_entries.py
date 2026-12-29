@@ -4,6 +4,7 @@
 reads from its tensors to the registered shape package, and declines an uncovered call with a reason. Host metadata
 only (meta tensors, a stand-in package): no GPU."""
 
+import importlib
 import importlib.util
 import sys
 from types import SimpleNamespace
@@ -262,27 +263,38 @@ def test_mxfp8_linear_registry_covers_the_new_shapes():
     assert linear(16, 2560, 6144) is None
 
 
-# the packages whose workgroups wait for ones dispatched later, and the workgroups that must fit
-RESIDENT = {
-    "amd_kernels.attention.kda_mono_decode_k1_h12_d128": 256,
-    "amd_kernels.moe.layer_tail_k2_h7168_ranks8.host": 256,
-    "amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host": 224,
-    "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5": 253,
-    "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256": 256,
-    "amd_kernels.sampling.markov_gumbel_fused_v163840_r512": 256,
-}
+# the packages whose workgroups wait for ones dispatched later (``RESIDENT``)
+WAITING = (
+    "amd_kernels.attention.kda_mono_decode_k1_h12_d128",
+    "amd_kernels.moe.layer_tail_k2_h7168_ranks8.host",
+    "amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host",
+    "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5",
+    "amd_kernels.sampling.markov_chain_gumbel_bf16_v262144_r256",
+    "amd_kernels.sampling.markov_gumbel_fused_v163840_r512",
+)
 
 
 @needs_flydsl
-@pytest.mark.parametrize("package", RESIDENT)
+@pytest.mark.parametrize("package", WAITING)
 def test_package_needs_its_workgroups_resident(monkeypatch, package):
+    need = importlib.import_module(package).RESIDENT
     routed = [(routes, key) for routes in ROUTES.values() for key, host in routes.hosts.items() if host == package]
     assert routed
     monkeypatch.setattr("amd_kernels.routes.available", lambda: True)
     for routes, key in routed:
-        monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: RESIDENT[package])
+        monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: need)
         assert routes.blocker(key) is None
-        monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: RESIDENT[package] - 1)
-        assert f"needs {RESIDENT[package]} CUs" in routes.blocker(key)
+        monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: need - 1)
+        assert f"needs {need} CUs" in routes.blocker(key)
         with pytest.raises(ValueError, match="CUs"):  # and not a launch that never ends
             routes.package(key)
+
+
+@needs_flydsl
+def test_sharded_markov_needs_its_workgroups_resident(monkeypatch):
+    from amd_kernels.sampling.markov_gumbel_sharded_v262144_r256_ranks8 import RESIDENT, ShardedMarkovComm
+
+    monkeypatch.setattr("amd_kernels.routes.available", lambda: True)
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: RESIDENT - 1)
+    with pytest.raises(ValueError, match=f"needs {RESIDENT} CUs"):
+        ShardedMarkovComm(0, None, None)

@@ -22,7 +22,8 @@ class ShardedMarkovComm:
     capture and call ``markov_gumbel_sharded`` on every rank in the same order."""
 
     def __init__(self, rank: int, group, device):
-        check(resident_blocker("markov_gumbel_sharded", __package__))
+        reason = resident_blocker(__package__)
+        check(None if reason is None else f"markov_gumbel_sharded {reason}")
         self.rank = rank
         self.comm = Rank8Comm(rank, group, device, _kernel.BLOCK_BYTES, counters=16)
         self.device = self.comm.device

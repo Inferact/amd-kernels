@@ -35,6 +35,7 @@ def same(a, b):
     return a.shape == b.shape and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
+@pytest.mark.launches("moe.router_sigmoid_bias_top16_e896_h7168")
 @pytest.mark.parametrize("m", [1, 192])
 def test_chain_is_the_package_chain(chain, m):
     w, bias, rh, eh, weights = chain
@@ -88,6 +89,7 @@ def test_aiter_sort_is_the_package_sort(chain, m):
         assert same(getattr(a, f)[:n], getattr(b, f)[:n]), f
 
 
+@pytest.mark.launches("moe.router_sigmoid_bias_top16_e896_h7168")
 def test_router_without_sort_and_into_out(chain):
     w, bias, rh, _, _ = chain
     x = torch.randn(40, 7168, device=w.device).to(torch.bfloat16)
@@ -98,6 +100,7 @@ def test_router_without_sort_and_into_out(chain):
     assert got[0] is out[0] and same(got[0], want[0]) and same(got[1], want[1])
 
 
+@pytest.mark.launches("moe.router_sigmoid_bias_top16_e896_h7168")
 def test_borrowed_workspaces(chain):
     """A stream that borrows another's workspaces (``swap_stream_workspaces``, the latent down projection's too)
     makes no set of its own and gives the same bits; the set goes back the same way."""
@@ -141,6 +144,7 @@ def test_borrowed_workspaces(chain):
         assert same(a, b) and same(a, c)
 
 
+@pytest.mark.launches("moe.router_sigmoid_bias_top16_e896_h7168")
 def test_one_set_serves_eager_calls_and_replays(chain):
     """Graphs of two row counts captured on a stream that borrowed the main stream's workspaces (after eager runs on
     it, as a capture's warm-up), then replays and eager calls of three row counts on the main stream in any order (one

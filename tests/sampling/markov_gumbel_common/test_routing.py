@@ -24,7 +24,7 @@ NAMES = list(inspect.signature(E.markov_gumbel_fused).parameters)
 def on_gfx950(monkeypatch):
     """gfx950, and meta tensors stand for tensors on the current device."""
     monkeypatch.setattr(routes, "available", lambda: True)
-    monkeypatch.setattr(routes, "compute_units", lambda: routes.FULL_CUS)
+    monkeypatch.setattr(routes, "compute_units", lambda: None)
     monkeypatch.setattr(E, "_off_device", lambda **tensors: None)
 
 
@@ -130,7 +130,7 @@ def test_row_mapping_optional(on_gfx950):
 
 def test_device_reasons(monkeypatch):
     monkeypatch.setattr(routes, "available", lambda: True)
-    monkeypatch.setattr(routes, "compute_units", lambda: routes.FULL_CUS)
+    monkeypatch.setattr(routes, "compute_units", lambda: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     assert reason(*call()) == "markov_gumbel_fused: base on meta (the current CUDA device)"
     assert E._off_device(row_mapping=None, seeds=torch.empty(4)) == \

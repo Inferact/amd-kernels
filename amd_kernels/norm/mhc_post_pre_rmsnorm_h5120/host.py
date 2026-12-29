@@ -37,9 +37,10 @@ _FEW_CUS = ((8, 16, 10), (16, 8, 10), (25, 5, 16))
 
 
 def _config(m: int) -> tuple[int, int, int]:
-    """(row tiles of 16 per workgroup, splits, waves), a grid within the CU count; from the m = 16 ... 768 sweeps in
+    """(row tiles of 16 per workgroup, splits, waves), from the m = 16 ... 768 sweeps in
     ``benchmarks/norm/mhc_post_pre_rmsnorm_h5120`` (two or four row tiles per workgroup measured slower at every m).
-    The kernel lays out the splits of 8 blocks next to each other whatever m is, so those must be resident together."""
+    The grid is the blocks rounded up to 8, times the splits; the splits of 8 neighbouring blocks wait for each other,
+    so those fit the CU count."""
     blocks = -(-m // 16)
     cus = compute_units() or _CU
     for bound, ks, waves in _TUNED if cus >= _CU else _FEW_CUS:

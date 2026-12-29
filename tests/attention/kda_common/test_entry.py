@@ -65,6 +65,7 @@ def test_prefill(seq, impl, ck):
 MONO = [(4, 4, -1, True), (16, 4, -1, True), (16, 8, -1, True), (12, 6, 4, False)]
 
 
+@pytest.mark.launches("attention.kda_mono_decode_k1_h12_d128")
 @pytest.mark.parametrize("S,L,write_idx,delta", MONO, ids=["4x4", "16x4", "16x8", "12x6_write_no_delta"])
 @torch.inference_mode()
 def test_mono(S, L, write_idx, delta):
