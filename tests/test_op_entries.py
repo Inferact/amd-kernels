@@ -263,9 +263,25 @@ def test_mxfp8_linear_registry_covers_the_new_shapes():
     assert linear(16, 2560, 6144) is None
 
 
-# the packages whose workgroups wait for ones dispatched later (``RESIDENT``)
+@pytest.mark.parametrize("cus", (128, 256))
+def test_mxfp8_linear_rows_follow_the_cus(monkeypatch, cus):
+    """The rows that beat the served path, measured on 128 CUs (MI350P) and 256 (MI355X)."""
+    monkeypatch.setattr("amd_kernels.routes.compute_units", lambda: cus)
+    small = cus < 256
+    assert linear(16, 1792, 5120) is None and (linear(17, 1792, 5120) is not None) == small
+    assert linear(32, 4096, 1280) is None and (linear(33, 4096, 1280) is not None) == small
+    assert codes(16, 4096, 1280) is not None and codes(17, 4096, 1280) is None
+    assert codes(32, 4096, 1280) is None and (codes(33, 4096, 1280) is not None) == small
+    assert linear(23, 5120, 15360) is not None and (linear(24, 5120, 15360) is None) == small
+    assert linear(640, 5120, 15360) is None
+
+
+# the packages whose launch never ends on a GPU with too few CUs (``RESIDENT``)
 WAITING = (
     "amd_kernels.attention.kda_mono_decode_k1_h12_d128",
+    "amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8",
+    "amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8",
+    "amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8",
     "amd_kernels.moe.layer_tail_k2_h7168_ranks8.host",
     "amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168.host",
     "amd_kernels.sampling.markov_chain_gumbel_bf16_v129280_r256_s5",

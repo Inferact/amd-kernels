@@ -43,7 +43,8 @@ def _import(name: str):
 def resident_blocker(package: str) -> str | None:
     """Why this GPU cannot hold a launch of ``package`` (the module its ``Routes`` name), or None. A package whose
     workgroups wait for ones dispatched later sets ``RESIDENT``, the workgroups that must be on the GPU together, one a
-    CU: with fewer CUs the launch never ends."""
+    CU: with fewer CUs the launch never ends. A package with a work queue for each of 256 CUs' 8 dies sets it too: with
+    fewer dies nothing runs the others' items."""
     cus = compute_units()
     return None if cus is None else _too_few_cus(package, cus)
 
