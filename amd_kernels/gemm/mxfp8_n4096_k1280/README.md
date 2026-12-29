@@ -36,6 +36,10 @@ with AITER PR #6605.
 
 Falls back to the served path (AITER) at M = 192, 256, 384, 512, 768 (and rows between them).
 
+On an MI350P (128 CUs), vs aiter: from bf16 M 1 1.45x, 16 1.15x, 32 1.03x, 40 0.97x, 64 0.95x, 128 0.81x; from codes
+M 16 0.86x, 17 1.14x, 32 1.04x, 33 0.96x, 64 0.84x. Below 256 CUs `covers` serves 1-32 rows from bf16 and 17-32
+from codes.
+
 Other forms, us ours / served chain at M 16 / 64 / 192 / 384 / 768: prequant 3.1 / 3.1, 3.7 / 4.1, 5.3 / 5.2,
 8.2 / 6.7, 14.3 / 9.1.
 

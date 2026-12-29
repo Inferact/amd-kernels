@@ -7,6 +7,7 @@ import torch
 from amd_kernels.gemm.mxfp8_common import gemm as _common
 from amd_kernels.gemm.mxfp8_decode_prequant import gemm as _decode
 from amd_kernels.gemm.mxfp8_decode_prequant import gemm_swiglu_mxfp8 as _decode_swiglu
+from amd_kernels.routes import Rows, small_gpu
 from amd_kernels.warm_up import entry
 
 from . import kernel as _kernel
@@ -14,6 +15,7 @@ from . import kernel as _kernel
 N, K = _kernel.N, _kernel.K
 KEY = "mxfp8_n1792_k5120"
 LIMIT = 10.0
+SMALL_GPU_ROWS = Rows((1, 16))  # bf16 rows served below 256 CUs (128 CUs, README)
 
 
 def preshuffle_weight(weight: torch.Tensor, weight_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -103,6 +105,8 @@ def linear(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor, ou
 
 def covers(m: int, prequant: bool = False) -> bool:
     """Whether the folder's row for ``m`` bf16 rows beat the served path (no row-major-codes rows)."""
+    if small_gpu():
+        return not prequant and m in SMALL_GPU_ROWS
     return not prequant and serves(m)
 
 

@@ -9,6 +9,7 @@ import torch
 
 from amd_kernels.gemm.mxfp8_common import gemm as _gemm
 from amd_kernels.gemm.mxfp8_common.gemm import _Config
+from amd_kernels.routes import small_gpu
 from amd_kernels.warm_up import entry
 
 from .reference import K, N, expand_block_scales
@@ -86,6 +87,7 @@ def warmup_main_proj(w: MainProjWeights) -> None:
 ROWS = {(N, K, "bf16"): DISPATCH}
 LAUNCHERS = {}
 SERVES_FROM = 640  # rows: below, the rows are correct but not faster than the served path (README)
+SMALL_GPU_SERVES_FROM = 24  # below 256 CUs
 
 
 def select(m: int, out_dtype: torch.dtype, allow_decode: bool):
@@ -93,4 +95,4 @@ def select(m: int, out_dtype: torch.dtype, allow_decode: bool):
 
 
 def covers(m: int, prequant: bool = False) -> bool:
-    return not prequant and SERVES_FROM <= m <= MAX_ROWS
+    return not prequant and (SMALL_GPU_SERVES_FROM if small_gpu() else SERVES_FROM) <= m <= MAX_ROWS

@@ -35,6 +35,9 @@ with AITER PR #6605.
 
 Falls back to the served path (AITER) at M = 384, 768 (and rows between them).
 
+On an MI350P (128 CUs) it beats the served path to 16 rows only (vs aiter: M 1 1.42x, 8 1.31x, 16 1.10x, 17 0.86x,
+64 0.77x, 192 1.00x, 512 0.87x), so below 256 CUs `covers` serves 1-16 rows.
+
 Limit: at M 16 the HBM weight stream, 3.19 us for 9.5 MB; achieved 5.78 us (55%). At M 768 fp8 MFMA at the
 power-capped clock (3.46 PF measured with 256 CUs busy), then the per-kernel latency chain; achieved 0.62 PF (18%;
 AITER on codes 0.79 PF, hipBLASLt fp8 0.78 PF).

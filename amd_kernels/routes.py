@@ -35,6 +35,11 @@ def compute_units() -> int | None:
     return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
+def small_gpu() -> bool:
+    """Fewer CUs than the 256 that the row ranges of the packages were measured on."""
+    return (compute_units() or 256) < 256
+
+
 @functools.cache
 def _import(name: str):
     return importlib.import_module(name)
