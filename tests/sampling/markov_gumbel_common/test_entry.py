@@ -21,8 +21,9 @@ from amd_kernels.sampling.markov_gumbel_common.host import _ROUTES
 
 from .inputs import RANK, V, clone, make
 
+pytestmark = pytest.mark.launches("sampling.markov_gumbel_fused_v163840_r512")
 
-@pytest.mark.launches("sampling.markov_gumbel_fused_v163840_r512")
+
 @pytest.mark.parametrize("n,k", [(1, 4), (48, 3), (48, 8)])
 def test_entry_is_the_package(n, k):
     if not available():
