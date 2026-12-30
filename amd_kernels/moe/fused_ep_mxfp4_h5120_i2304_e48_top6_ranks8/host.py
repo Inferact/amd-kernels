@@ -58,11 +58,7 @@ def _mxfp8_return(bm: int, n_tokens: int) -> bool:
 # 64-row-tier MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us zipf-like, +3 uniform
 MIX_FROM = 511
 
-# from this many sized tokens the per-XCD queues run an expert's tiles column tile by column tile
-# (``compile_fused(tile_major=True)``): 8 ranks, epr 49, the model's decode expert popularity, MXFP4 rows + MXFP8
-# return: -0.4 / -1.3 / -2.1 us per call at 336 / 432 / 510 tokens per rank (sized 512), and with the 128-row tier's
-# late retire (``kernel.DRET_BM``) -4.1 / -6.5 / -11.4 at 612 / 720 / 1024; below (sized 128-480: 64 / 160 / 240
-# tokens) -0.2..+0.6
+# tile-major XCD runs from this many sized tokens (8 ranks, epr 49): sized 512 -0.4..-2.1 us, sized 128-480 -0.2..+0.6
 TILE_MAJOR_FROM = 511
 
 

@@ -38,14 +38,14 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert, MXFP4 rows, MXFP8 return, rows hint = T, graph replay
-over 40 weight sets, us per call (max over ranks), two alternating runs per arm; popularity = DeepSeek-V4.1-Flash decode
-expert counts. Cells: without / with `fp4_gemm2`; uniform: the difference.
+8 x MI355X, epr 49 with an EPLB placement, routed + shared expert, MXFP4 rows, MXFP8 return, `fp4_gemm2`, rows hint =
+T, graph replay over 40 weight sets, us per call (max over ranks), two alternating runs per arm; popularity =
+DeepSeek-V4.1-Flash decode expert counts. Cells: block-major XCD runs and every GEMM2 tile retiring at its tail /
+tile-major runs from `host.TILE_MAJOR_FROM` sized tokens and the 128-row tier's late retire (`kernel.DRET_BM`).
 
-| T per rank | 336 | 432 | 612 | 720 |
-|---|---|---|---|---|
-| popularity | 208.0 / 202.3 | 228.6 / 221.9 | 268.9 / 257.6 | 293.0 / 281.4 |
-| uniform, Δ | - | -3.2 | -5.5 | - |
+| T per rank | 336 | 432 | 510 | 612 | 720 | 1024 |
+|---|---|---|---|---|---|---|
+| popularity | 203.4 / 202.9 | 223.1 / 221.8 | 239.6 / 237.5 | 258.6 / 254.5 | 282.5 / 276.0 | 344.6 / 333.2 |
 
 ## Tests
 
@@ -53,7 +53,7 @@ expert counts. Cells: without / with `fp4_gemm2`; uniform: the difference.
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 336,432,612,720 --fp4-dispatch --fp8-return --fp4-gemm2
+    --shared --hint 1 --epr 49 --tokens 336,432,510,612,720,1024 --fp4-dispatch --fp8-return --fp4-gemm2
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 

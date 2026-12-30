@@ -161,7 +161,28 @@ def test_fp4_gemm2_in_the_mxfp4_row_calls(compiled, shared_expert):
             k: v for k, v in base.items() if k != "nb2"}, (m, hint)
 
 
-@pytest.mark.parametrize("options", _option_sets(), ids=lambda o: ",".join(k for k, v in o.items() if v) or "default")
+def _option_ids(options):
+    return ",".join(k for k, v in options.items() if v) or "default"
+
+
+@pytest.mark.parametrize("options", _option_sets(), ids=_option_ids)
+def test_tile_major_from_tile_major_from(compiled, options):
+    # every pool, the default one included: calls sized for TILE_MAJOR_FROM tokens and more run tile-major XCD runs
+    ep = _pool(**options)
+    for m, hint in itertools.product(EDGES, HINTS):
+        sized = host.sized_tokens(m, hint)
+        assert _call(compiled, ep, m, hint).get("tile_major", False) == (sized >= host.TILE_MAJOR_FROM), (m, hint)
+    assert _call(compiled, ep, 1, 511).get("tile_major") and "tile_major" not in _call(compiled, ep, 1, 510)
+
+
+def test_late_retire_is_the_128_row_tier():
+    # the routed GEMM2 tiles retire one tile late only in the 128-row tier's MXFP8-return calls
+    from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import kernel
+
+    assert kernel.DRET_BM == host.FP8_RETURN_BM == host.DISPATCH[-1][1][0]
+
+
+@pytest.mark.parametrize("options", _option_sets(), ids=_option_ids)
 def test_warm_up_compiles_every_variant_a_call_reaches(compiled, options):
     ep = _pool(**options)
     ep.warm_up(_Weights(ep.shared_expert))

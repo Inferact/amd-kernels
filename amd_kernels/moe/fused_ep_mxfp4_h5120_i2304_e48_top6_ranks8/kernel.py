@@ -32,7 +32,9 @@ of an XCD whose queue ran dry); a workgroup whose own queue is empty takes from 
 Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started workgroup
 never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox, and retires once they completed (with the
-MXFP8 return in the 128-row tier the workgroup's next routed GEMM2 tile waits for them after its K loop, ``DRET_BM``);
+MXFP8 return in the 128-row tier the workgroup's next routed GEMM2 tile waits for them after its K loop, ``DRET_BM``:
+a wave's vector memory operations complete in issue order, so the loop's ``s_waitcnt vmcnt`` for its weight loads
+already covers them; any other item, and the end of the work loop, retires the pending tile first);
 the last block adds 1 to this rank's finish counter on every rank. Once every rank's finish counter arrived, the combine
 reduces the tokens (in the 8-wave tiers spread over every thread of the launch): the six slots in slot order, one bf16
 rounding, no atomics into outputs. The last workgroup to retire resets the counters (a two-level ticket). A call ends
@@ -142,10 +144,7 @@ LOC_ARR_G, LOC_ARR = 2048, 80  # the dispatch's group counters (16 words apart) 
 RETIRE_GROUPS = 16
 PF_WIN = 2  # 8-wave tiers, arrival wait: K steps of weight prefetch loads in flight per wave
 PF_STEPS = 8  # K steps of the first GEMM1 tile the prefetch may read
-DRET_BM = 128  # MXFP8 return, launches of blocks of this many rows: a routed GEMM2 tile does not wait for its return
-# stores; the workgroup's next routed GEMM2 tile waits for them after its K loop (whose load waits cover them, in-order
-# vmcnt) and retires it, or the workgroup does before any other item and at the end of its work loop. 8 ranks, epr 49,
-# MXFP4 rows: -2.3 / -3.2 us per call at 612 / 720 tokens; the 64-row tier (mixed blocks) +0.1..+0.5 at 336 / 432
+DRET_BM = 128  # the late retire (module docstring) from this bm: 612 / 720 tokens -2.3 / -3.2 us; bm 64: +0.1..+0.5
 W_CM, WHOT_CM = 2, 0  # cache policy of a single-block / multi-block expert's weight loads (2: nt)
 WS_CM, WSHOT_CM = 2, 0  # cache policy of their weight-scale loads (WS_CM from WS_NT_BM rows)
 WS_NT_BM = 64  # below, single-block experts load weight scales cached (16- / 32-row tiers: 2-4 % faster)
