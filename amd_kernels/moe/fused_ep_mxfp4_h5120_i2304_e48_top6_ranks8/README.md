@@ -16,8 +16,9 @@ every rank calls every layer (idle ranks with 0 rows); a call returns only after
 Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docstring):
 - `shared_expert`: the layer's FP8 shared expert (e4m3, e8m0 per 32 x 32 block) in the same launch on MXFP8 rows,
   weight 1, its slot added last (`reference.ep_reference(shared_expert=...)`), up to `host.SHARED_TOKENS` tokens.
-- `fp8_return` (experimental): a call where every rank runs the 128-row tier returns the routed rows as MXFP8 (e8m0
-  per 32 columns; `reference.ep_reference(mxfp8_return=True)`). Validate the model's accuracy before use.
+- `fp8_return` (experimental): a call where every rank runs the 128-row tier, or a 64-row call sized for
+  `host.FP8_RETURN_FROM` (511) tokens or more, returns the routed rows as MXFP8 (e8m0 per 32 columns;
+  `reference.ep_reference(mxfp8_return=True)`). Validate the model's accuracy before use.
 - `fp4_dispatch` (experimental): a call whose rows hint is above `host.FP4_DISPATCH_HINT` (160) sends the routed rows
   as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
@@ -34,15 +35,15 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP4 rows, MXFP8 return, rows hint =
-T, graph replay over 40 weight sets, us per call (max over ranks); popularity = DeepSeek-V4.1-Flash decode expert
-counts through the placement. Cells: 64-row blocks only / 128-row blocks for the experts above 64 rows (from
-`host.MIX_FROM` sized tokens: 256-512 tokens per rank); uniform: the difference.
+8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP4 rows, rows hint = T, graph
+replay over 40 weight sets, us per call (max over ranks), the mean of two interleaved runs per arm; popularity =
+DeepSeek-V4.1-Flash decode expert counts through the placement. Cells: the MXFP8 return minus the bf16 return of the
+64-row calls; `host.FP8_RETURN_FROM` keeps the bf16 return below 511 sized tokens (up to 255 tokens per rank).
 
-| T per rank | 160 | 240 | 336 | 432 | 512 | 612 |
-|---|---|---|---|---|---|---|
-| popularity | 176.5 / 176.2 | 191.6 / 191.6 | 219.1 / 214.8 | 246.5 / 239.3 | 271.2 / 260.4 | 276.2 / 276.1 |
-| uniform, Δ | - | +0.3 | +3.2 | -0.4 | - | - |
+| T per rank | 120 | 160 | 240 | 336 | 432 | 512 | 612 (128-row tier) |
+|---|---|---|---|---|---|---|---|
+| popularity, Δ | +0.7 | +0.55 | -0.2 | -4.75 | -8.0 | -10.5 | -0.1 |
+| uniform, Δ | +0.55 | - | -0.35 | - | -7.45 | - | +0.2 |
 
 ## Tests
 
@@ -50,7 +51,7 @@ counts through the placement. Cells: 64-row blocks only / 128-row blocks for the
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 160,240,336,432,512,612 --fp4-dispatch --fp8-return
+    --shared --hint 1 --epr 49 --tokens 120,240,336,432,512,612 --fp4-dispatch --fp8-return
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 

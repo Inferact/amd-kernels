@@ -51,7 +51,8 @@ back, between the run's GEMM1 and routed GEMM2 tiles), so every FP8 w2 column ti
 shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
 rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
 
-MXFP8 return (``compile_fused(retfp8=True)``, the 128-row tier of ``ExpertParallel(fp8_return=True)``): a GEMM2 tile
+MXFP8 return (``compile_fused(retfp8=True)``, the calls of ``ExpertParallel(fp8_return=True)`` in the 128-row tier and
+the 64-row calls from ``host.FP8_RETURN_FROM`` sized tokens): a GEMM2 tile
 quantizes its route-weighted bf16 rows to MXFP8 (e4m3 with one e8m0 per 32 columns, from four lanes' amax) and returns
 8 code bytes per lane into the ``slots8`` inbox of the token's rank (the e8m0 bytes of 128 columns from the first lane
 of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch stores its epoch + 1 into ``CTL_RF8`` of

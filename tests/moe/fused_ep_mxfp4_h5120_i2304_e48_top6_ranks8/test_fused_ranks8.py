@@ -333,15 +333,19 @@ def fp8_return_worker(rank, errors, cases, graph_counts, shared_expert=True, bf1
 
 def test_ranks8_fp8_return():
     # the 128-row tier with the group's hint (uniform, all-to-rank-0, skewed, 1024 tokens), the ranks' own counts
-    # (tiers differ: the call returns bf16), and a call below the tier
+    # (tiers differ: the call returns bf16), a call below the tier, and the 64-row tier sized for 512 tokens (MXFP8
+    # return) and for 510 (bf16 return)
     cases = [("uniform", [768] * WORLD, True), ("hot", [600, 0, 5, 300, 64, 1, 128, 33], True),
              ("skew", [1024] * WORLD, True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
-             ("skew", [600, 3, 64, 0, 200, 448, 17, 96], False), ("uniform", [96] * WORLD, True)]
+             ("skew", [600, 3, 64, 0, 200, 448, 17, 96], False), ("uniform", [96] * WORLD, True),
+             ("skew", [432] * WORLD, True), ("uniform", [255] * WORLD, True)]
     run_on_8_gpus(fp8_return_worker, cases, [768, 600, 0, 7, 200, 48, 513, 96], timeout=1800)
 
 
+# the 128-row tier, the 64-row tier sized for 512 tokens (MXFP8 return without MXFP4 rows), ranks in different tiers
 FP8_RETURN_ROUTED = [("uniform", [768] * WORLD, True), ("hot", [600, 0, 5, 300, 64, 1, 128, 33], True),
-                     ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False), ("uniform", [96] * WORLD, True)]
+                     ("skew", [432] * WORLD, True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
+                     ("uniform", [96] * WORLD, True)]
 
 
 def test_ranks8_fp8_return_routed():
