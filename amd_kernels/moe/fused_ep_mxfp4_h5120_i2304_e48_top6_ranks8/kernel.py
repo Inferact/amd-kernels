@@ -27,7 +27,8 @@ owns the run of blocks ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then
 serves an expert's weights to all of its blocks; a workgroup claims its next item of the own queue while it runs the
 current one, except the queue's last ``SYNC_TAIL`` items, which it claims when the current item ends (left unclaimed,
 they stay available to the workgroups of an XCD whose queue ran dry); a workgroup whose own queue is empty takes from
-the queue with the most items left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
+the queue with the most items left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one
+global queue, so a started
 workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
 finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 8-wave
@@ -136,8 +137,7 @@ ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every ran
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
 ROW_SKIP = 128  # tiles of at least this many rows skip the MFMAs of their 16-row tiles without rows (no gain below)
 TILE_TID = 128  # tiles of at least this many rows take the thread id from an opaque copy (removes their spills)
-SYNC_TAIL = 128  # per-XCD queues: the own queue's last items are claimed when the current item ends (8 ranks, epr 49:
-# 128-row tier -4.7..-7.0 us per call at 576-1024 tokens; 64-row tier 64 / 256 / all slower)
+SYNC_TAIL = 128  # per-XCD queues' items claimed late (module docstring); 64 / 256 / all late measured slower (8 ranks)
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
 MIX_CFG = dict(kw=1, pf1=2, ni=2, nb1=3, pf2=3, nb2=3)  # mixed blocks (module docstring): the 128-row bodies' tiles
