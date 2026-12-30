@@ -567,9 +567,11 @@ def mxfp8_gate_up_swiglu_4w(activation, activation_scale, weight, weight_scale, 
             tiles, n_work = (2, 4), r * 2
         plan.append((tiles, tile_off, n_work))
     for tiles, tile_off, n_work in plan:
+        exe = _fourwave_launcher(k, config.xcd_swizzle != 0, False, tiles, False, grid_max, float(limit), variant,
+                                 paired)
         _run_compiled(
-            _fourwave_launcher(k, config.xcd_swizzle != 0, False, tiles, False, grid_max, float(limit), variant, paired),
-            i8(activation), i8(weight), buf, u8(activation_scale), u8(weight_scale), m, n, tile_off, n_work, stream,
+            exe, i8(activation), i8(weight), buf, u8(activation_scale), u8(weight_scale), m, n, tile_off, n_work,
+            stream,
         )  # fmt: skip
     codes = buf[: m * (n // 2)].view(m, n // 2).view(torch.float8_e4m3fn)
     scales = buf[m * (n // 2) :].view(m, n // 64)
