@@ -47,10 +47,7 @@ def sized_tokens(m: int, rows_hint=None) -> int:
 # blocks of this many rows (the 128-row tier, from 513 sized tokens) return MXFP8 rows in a pool with fp8_return
 FP8_RETURN_BM = 128
 
-# from this many sized tokens (``sized_tokens``) a 64-row-tier call with MXFP4 rows runs the experts with more than 64
-# rows in 128-row blocks (``compile_fused(mix=True)``). 8 ranks, epr 49, the model's decode expert popularity: 4.3 /
-# 7.2 / 10.8 us faster per call at 336 / 432 / 512 tokens per rank (sized 512); uniform routing +3.2 us at 336, -0.4
-# at 432. At 240 tokens (sized 480) the 64-row blocks alone are as fast or faster
+# 64-row-tier MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us zipf-like, +3 uniform
 MIX_FROM = 511
 
 

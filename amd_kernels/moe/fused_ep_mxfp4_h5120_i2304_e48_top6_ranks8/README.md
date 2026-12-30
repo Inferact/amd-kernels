@@ -34,15 +34,15 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP8 return, rows hint = T (MXFP4
-rows above 160), graph replay over 40 weight sets, us per call (max over ranks); popularity = DeepSeek-V4.1-Flash
-decode expert counts through the placement. Cells: the 64-row tier (161-512 sized tokens) with the late claim /
-claiming every record slot at once (612: the 128-row tier, which keeps the late claim).
+8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP4 rows, MXFP8 return, rows hint =
+T, graph replay over 40 weight sets, us per call (max over ranks); popularity = DeepSeek-V4.1-Flash decode expert
+counts through the placement. Cells: 64-row blocks only / 128-row blocks for the experts above 64 rows (from
+`host.MIX_FROM` sized tokens: 256-512 tokens per rank); uniform: the difference.
 
 | T per rank | 160 | 240 | 336 | 432 | 512 | 612 |
 |---|---|---|---|---|---|---|
-| popularity | 176.6 / 175.7 | 192.8 / 191.5 | 220.8 / 219.3 | 247.6 / 246.1 | 271.5 / 270.7 | 276.1 / 276.0 |
-| uniform | - | 196.4 / 194.5 | - | 224.3 / 221.3 | - | - |
+| popularity | 176.5 / 176.2 | 191.6 / 191.6 | 219.1 / 214.8 | 246.5 / 239.3 | 271.2 / 260.4 | 276.2 / 276.1 |
+| uniform, Δ | - | +0.3 | +3.2 | -0.4 | - | - |
 
 ## Tests
 

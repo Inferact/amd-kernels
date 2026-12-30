@@ -486,3 +486,52 @@ def test_ranks8_fp4_dispatch_bf16():
 def test_ranks8_fp4_dispatch_64_row_graph():
     # a graph of the 64-row tier with MXFP4 rows (the group's hint 384)
     run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[4:5], [384, 300, 0, 7, 200, 48, 161, 96], True, False, timeout=1800)
+
+
+def threshold_worker(rank, errors, cases, name, keyword, options):
+    """``host.<name>`` as it is against ``host.<name>`` above every sized token count, bit for bit (``options``:
+    ``ExpertParallel`` keywords; MXFP8 rows, the group's largest count as the hint): the threshold only reorders work
+    or regroups rows (the same records, each row's K order and the combine's slot order). The recorded
+    ``compile_fused`` keywords must show ``keyword`` on, then off, in every case."""
+    from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    epr = 49
+    raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
+    shared = wl.make_fp8_shared(500 + rank, dev) if options.get("shared_expert") else None
+    w = ExpertWeights.from_row_major(*raws[rank], shared_expert=shared)
+    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, **options)
+    orig_compile, orig_value = host.compile_fused, getattr(host, name)
+    seen = []
+
+    def recording(**kw):
+        seen.append(bool(kw.get(keyword)))
+        return orig_compile(**kw)
+
+    host.compile_fused = recording
+    try:
+        for ci, (kind, counts) in enumerate(cases):
+            m, hint = counts[rank], max(counts)
+            ids, tw = wl.make_routes(max(m, 1), WORLD, kind, 47 * ci + rank, dev, epr)
+            _, codes, scales = wl.make_tokens(max(m, 1), 83 * ci + rank, dev)
+            ids, tw, codes, scales = ids[:m], tw[:m], codes[:m], scales[:m]
+            outs = []
+            for value in (orig_value, host.MAX_TOKENS + 1):
+                setattr(host, name, value)
+                outs.append(ep(codes, scales, w, tw, ids, rows_hint=hint).clone())
+            torch.cuda.synchronize()
+            tag = f"rank {rank} {name} case {ci} {kind} counts {counts}"
+            if seen[-2:] != [True, False]:
+                errors.append(f"{tag}: compile_fused {keyword} {seen[-2:]}, want [True, False]")
+            if not torch.equal(outs[0], outs[1]):
+                errors.append(f"{tag}: differs from the call without it")
+    finally:
+        host.compile_fused = orig_compile
+        setattr(host, name, orig_value)
+
+
+def test_ranks8_mixed_blocks_bitwise():
+    # 64-row calls sized for 511-512 tokens on every rank (several 64-row blocks per hot expert), with the shared expert
+    cases = [("skew", [432] * WORLD), ("hot", [511, 0, 5, 300, 64, 1, 128, 33]), ("uniform", [512] * WORLD)]
+    run_on_8_gpus(threshold_worker, cases, "MIX_FROM", "mix", {"shared_expert": True, "fp4_dispatch": True},
+                  timeout=1800)

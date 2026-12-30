@@ -127,6 +127,18 @@ def test_late_claim_bm_is_the_128_row_tier():
     assert kernel.LATE_CLAIM <= host.DISPATCH[-2][0] < kernel.TM + 1
 
 
+def test_mixed_blocks_from_mix_from(compiled):
+    # MXFP4-row calls of the 64-row tier sized for MIX_FROM tokens and more run mixed 64- / 128-row blocks
+    ep, plain = _pool(shared_expert=True, fp4_dispatch=True), _pool(shared_expert=True)
+    for m, hint in itertools.product(EDGES, HINTS):
+        sized = host.sized_tokens(m, hint)
+        a4 = hint is not None and min(hint, host.MAX_TOKENS) > host.FP4_DISPATCH_HINT
+        mixed = a4 and host.config_for(sized)[0] == 64 and sized >= host.MIX_FROM
+        assert _call(compiled, ep, m, hint).get("mix", False) == mixed, (m, hint)
+        assert "mix" not in _call(compiled, plain, m, hint), (m, hint)
+    assert _call(compiled, ep, 1, 511).get("mix") and "mix" not in _call(compiled, ep, 1, 510)
+
+
 @pytest.mark.parametrize("options", _option_sets(), ids=lambda o: ",".join(k for k, v in o.items() if v) or "default")
 def test_warm_up_compiles_every_variant_a_call_reaches(compiled, options):
     ep = _pool(**options)

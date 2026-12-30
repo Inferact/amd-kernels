@@ -71,6 +71,14 @@ MXFP4 call traps (``s_trap``) after the arrival wait when some rank's call did n
 rows of the other format. The scale rule and the e2m1 rounding follow ROCm/aiter's MXFP4 quantization
 (``per_1x32_mx_quant``), the one its MegaMoE a4w4 dispatch uses.
 
+Mixed blocks (``compile_fused(mix=True)``, the 64-row tier's calls with MXFP4 rows from ``host.MIX_FROM`` sized
+tokens): a GEMM1 item costs about the same full or partial (its K loop is latency-bound), so a routed expert with more
+than 64 rows gets 128-row blocks, run by the 128-row tier's tile bodies (``MIX_CFG``), and pays half the items and
+weight reads; the other experts and the shared expert keep 64-row blocks. The plan stores each expert's first 16-row
+unit of the GEMM2 operand scratch (``UNITS``), and an item picks its body by its expert's row count. The 64-row bodies
+then take the thread id from an opaque copy (``MIX_TID``), so that neither body set holds hoisted lane offsets over the
+other (with the plain one the launch spills 6-12 VGPRs).
+
 Limit (uniform routing, ``AKR_EP_TRACE=1`` phases): up to 192 tokens per rank the HBM weight stream binds (87-94 % of
 the measured 7.15 TB/s inside the GEMM loops, 71-77 % over the call: arrival, tail and the first tile leave HBM idle);
 from 384 tokens the return grows, most of it overlapping the GEMM2 weight stream.
@@ -128,11 +136,8 @@ TILE_TID = 128  # tiles of at least this many rows take the thread id from an op
 SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are claimed when the current item ends
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
-# a mixed launch (``compile_fused(mix=True)``, 64-row tier, MXFP4 rows): a routed expert with more than 64 rows gets
-# 128-row blocks, run by the 128-row tier's bodies (MIX_CFG); the 64-row bodies then take the opaque thread id (MIX_TID),
-# so that neither body set holds hoisted lane offsets over the other (with the plain one the kernel spills 6-12 VGPRs)
-MIX_CFG = dict(kw=1, pf1=2, ni=2, nb1=3, pf2=3, nb2=3)
-MIX_TID = 64
+MIX_CFG = dict(kw=1, pf1=2, ni=2, nb1=3, pf2=3, nb2=3)  # mixed blocks (module docstring): the 128-row bodies' tiles
+MIX_TID = 64  # mixed blocks: TILE_TID of the 64-row bodies (with the plain thread id the launch spills 6-12 VGPRs)
 UNITS = 1024  # (mixed launch) byte offset in the plan region of LDS: per plan expert its first 16-row unit of the
 # operand scratch (in PLAN_IDS' space: the dispatch is over)
 LATE_CLAIM = 160  # from this many tokens the late claim (module docstring) in tiers of blocks >= LATE_CLAIM_BM rows
@@ -1869,11 +1874,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     else:
                         if const_expr(mix):
                             if big:
-                                g1b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
-                                    ready)
+                                g1b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S,
+                                    rows, ready)
                             else:
-                                g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
-                                   ready)
+                                g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S,
+                                   rows, ready)
                         else:
                             g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
