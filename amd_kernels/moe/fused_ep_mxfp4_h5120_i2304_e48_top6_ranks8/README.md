@@ -22,14 +22,14 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
   disagree traps). Validate the model's accuracy before use.
+- `shared_split` (with `shared_expert`, 128-row tier, rank-local): the shared GEMM2 tiles over the 8 XCD queues.
 - `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
 - `mixed_blocks` (with `fp4_dispatch`, 64-row tier from `host.MIX_FROM`): experts above 64 rows in 128-row blocks.
 
 ## Entry points
 
 - `ExpertWeights.from_row_major`: one layer's local experts (and its FP8 shared expert) in the kernel layouts.
-- `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, one per process); calling it runs a
-  layer on the rank's bf16 or MXFP8 rows.
+- `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective); calling it runs a layer.
 - `ExpertParallel.warm_up`: compiles every variant (a collective, before capture).
 - `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.DISPATCH` / `host.sized_tokens` pick the
   tile tier by token count.
