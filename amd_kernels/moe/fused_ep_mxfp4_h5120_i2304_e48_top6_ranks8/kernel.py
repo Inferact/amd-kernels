@@ -52,8 +52,9 @@ rows keep their places, row 6 is not read), so the ranks need not agree on which
 MXFP8 return (``compile_fused(retfp8=True)``, the 128-row tier of ``ExpertParallel(fp8_return=True)``): a GEMM2 tile
 quantizes its route-weighted bf16 rows to MXFP8 (e4m3 with one e8m0 per 32 columns, from four lanes' amax) and returns
 8 code bytes per lane into the ``slots8`` inbox of the token's rank (the e8m0 bytes of 128 columns from the first lane
-of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch stores its epoch + 1 into ``CTL_RF8`` of
-every rank, and every workgroup reads all ranks' words after the arrival wait: the rows go back as MXFP8 only when
+of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch stores its tag ``2 ep + 1`` into
+``CTL_RF8`` of every rank (odd, so a word no call wrote, 0, never matches, also when the epoch wraps), and every
+workgroup reads all ranks' words after the arrival wait: the rows go back as MXFP8 only when
 every rank's call returns MXFP8 (one decision for the whole call, the same on every rank), else as bf16, so the ranks
 may run different tiers.
 
@@ -103,7 +104,7 @@ CNT_STRIDE = 256  # bytes between two expert counters: one remote atomic stream 
 CTL_CNT = 0  # control words (uncached memory the peers write): per call parity 64 expert counters,
 CTL_ARRIVE = 2 * 64 * CNT_STRIDE  # the dispatch arrival flag of every source rank (64 B apart),
 CTL_FIN = CTL_ARRIVE + 16 * 64  # and its finish counter
-CTL_RF8 = CTL_FIN + 16 * 64  # and, from a call that returns its rows in MXFP8, the call's epoch + 1
+CTL_RF8 = CTL_FIN + 16 * 64  # and, from a call that returns its rows in MXFP8, the call's _rf_tag
 CTL_RF4 = CTL_RF8 + 16 * 64  # and, from a call that sends its rows as MXFP4, the call's epoch + 1
 CTL_BYTES = 65536
 ARRIVE_GROUPS = 16  # workgroups of the dispatch count themselves in this many groups, the last of each in a final counter
@@ -133,6 +134,11 @@ SHARED_NB1, SHARED_NB2 = 4, 6  # GEMM1 / GEMM2 ring stages of its 64-row bodies 
 SHARED_PF1, SHARED_PF2 = 1, 3  # K-step prefetch of its GEMM1 / GEMM2 bodies: deeper GEMM1 / shallower GEMM2 spill
 SHARED_TILE_TID = 64  # TILE_TID of its bodies (the 64-row tier spills without)
 SHARED_EARLY = 4  # up to this many shared blocks run GEMM1 before the arrival wait (2 and 8 measured slower)
+
+
+def _rf_tag(ep):
+    """Call ``ep``'s value in ``CTL_RF8``: odd, so it differs from the zeros of a word no call wrote at every epoch."""
+    return ep * 2 + 1
 
 
 def pool_layout(world: int, epr: int = E, nslot: int = TOPK) -> dict:
@@ -1232,10 +1238,10 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False):
     there (its atomics do not hold up the others); the other waves send each token's fp8 row and e8m0 scales to
     the arena row ``me * TM + token`` of every distinct rank that owns one of its experts (a thread owns 16 columns,
     two threads one scale group, eight threads one scale word). The workgroup then adds 1 to the ``arrive`` word of
-    every rank. ``retfp8``: workgroup 0 stores the epoch + 1 into ``CTL_RF8`` of every rank first. ``a4``: the rows
-    go out as MXFP4 (bf16 or dequantized MXFP8 values; per 32 columns the e8m0 of ``ceil_pow2(amax * fp32(1 / 6))``,
-    e2m1 codes, nearest even), 8 code bytes per thread into an arena row of ``H / 2`` bytes; workgroup 0 stores the
-    epoch + 1 into ``CTL_RF4`` of every rank first."""
+    every rank. ``retfp8``: workgroup 0 stores the call's ``_rf_tag`` into ``CTL_RF8`` of every rank first. ``a4``: the
+    rows go out as MXFP4 (bf16 or dequantized MXFP8 values; per 32 columns the e8m0 of
+    ``ceil_pow2(amax * fp32(1 / 6))``, e2m1 codes, nearest even), 8 code bytes per thread into an arena row of ``H / 2``
+    bytes; workgroup 0 stores the epoch + 1 into ``CTL_RF4`` of every rank first."""
     layout = pool_layout(world, epr)
     cb = 8 if a4 else 16  # code bytes per thread (16 columns)
     pw = nt - 64  # threads that send rows
@@ -1285,7 +1291,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False):
         per_row = 2 if quant_in else 1
         if const_expr(retfp8):
             if (bid == 0) & (tx < world):
-                _store32_sys(_sel(ctls, tx) + (CTL_RF8 + 64 * me), ep + 1)
+                _store32_sys(_sel(ctls, tx) + (CTL_RF8 + 64 * me), _rf_tag(ep))
         if const_expr(a4):
             if (bid == 0) & (tx < world):
                 _store32_sys(_sel(ctls, tx) + (CTL_RF4 + 64 * me), ep + 1)
@@ -1585,7 +1591,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 if tx == 0:
                     llvm.StoreOp(_raw(fx.Int32(1)), _lds_ptr(plan, ARRV), alignment=4)
             if const_expr(retfp8):  # every rank stored its flag before its arrival: whether all return MXFP8
-                f8 = (lane >= world) | (_load_sys(ctl + CTL_RF8 + lane * 64) == ep + 1)
+                f8 = (lane >= world) | (_load_sys(ctl + CTL_RF8 + lane * 64) == _rf_tag(ep))
                 all8 = (fx.rocdl.ballot(T.i64, f8) == fx.Int64(-1)).select(fx.Int32(1), fx.Int32(0))
                 if lane == 0:
                     llvm.StoreOp(_raw(all8), _lds_ptr(plan, RET_LDS), alignment=4)
