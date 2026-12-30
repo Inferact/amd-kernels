@@ -12,11 +12,11 @@ are quantized as ``quantize_mxfp8``. Weights MXFP8 (e4m3, one e8m0 per 1x32 K bl
 ``w2_scale [E, 6144, 64]``.
 
 Numerics, per (token, slot) route of expert e: ``gate, up = x @ w13[e].T`` in fp32; ``act = silu(gate) * up`` in fp32
-(standard SwiGLU, no clamp); ``act`` is quantized to MXFP8 per 32 columns (same rule); ``slot = bf16(w_route *
-(q @ w2[e].T))``. ``out[t] = bf16(sum over the 8 slots in slot order, fp32)``. The kernels accumulate in another order,
-so a bf16 slot or a code of ``act`` may differ near a rounding tie: the tests bound the cosine (each row >= 0.9999,
-the output >= 0.99999 from 16 rows, >= 0.99996 below) and check two runs and a graph replay bit for bit. The optional shared
-expert (MXFP8, the same shapes and numerics, weight 1) is a ninth slot summed after the routed ones.
+(standard SwiGLU, no clamp); ``act`` is quantized to MXFP8 per 32 columns (same rule); ``slot = bf16(w_route * (q @
+w2[e].T))``. ``out[t] = bf16(sum over the 8 slots in slot order, fp32)``. The kernels' MFMA sums do not round as
+torch's, so a bf16 slot or a code of ``act`` may differ near a rounding tie: the tests bound the cosine of each row and
+of the output, and check two runs and a graph replay bit for bit. The optional shared expert (MXFP8, the same shapes
+and numerics, weight 1) is a ninth slot summed after the routed ones.
 """
 
 import torch

@@ -28,7 +28,7 @@ from .kernel import (
 )
 
 MAX_TOKENS = TM
-MAX_ROWS = 512  # largest count per rank the entry serves (README: measured up to 1024)
+MAX_ROWS = 512  # largest count per rank the entry serves
 ND = 128  # dispatch workgroups per rank
 BLOCKS = 256  # persistent workgroups, one a CU, their first items queued per XCD (8): fewer CUs never finish
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,

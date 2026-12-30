@@ -47,17 +47,14 @@ rounds. c16 spread: 19:0:3:7:0:4:8:17 scaled to a mean of T (GLM-5.4 DEP8, idle 
 | zipf 1.2 | 307.1 | 351.4 | 352.7 | 447.7 | 593.3 | 743.9 |
 | hot (every route on one rank) | 650.3 | 780.2 | 782.9 | 1153.4 | 1646.0 | 2136.9 |
 
-The entry serves up to `host.MAX_ROWS` = 512 rows per rank. Up to there the call beats the staged path (all-gather, local
-experts, reduce-scatter) by 11-49% with uniform and zipf routing; `hot` above 160 rows takes 13-15% longer than it.
+The entry serves up to `host.MAX_ROWS` = 512 rows. From 128 rows it is 1.11-1.49x faster than the staged path (all-gather,
+local experts, reduce-scatter) with uniform and zipf routing; `hot` takes 13-15% longer than staged from 161 rows.
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8 -q
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8/benchmark_experts.py --mxfp8
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8/benchmark_experts.py --imb c16 \
-    --imb-tokens 4,8,16,24,32,64,96 --hint-max
+torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8/benchmark_experts.py --hint-max
 ```
 
-Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`; skipped with fewer, `AKR_OVERSUBSCRIBE=1` runs a
-plumbing check only).
+Needs 8 GPUs (skipped with fewer; `AKR_OVERSUBSCRIBE=1` runs a plumbing check only).
