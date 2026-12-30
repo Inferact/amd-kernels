@@ -129,7 +129,7 @@ def test_matches_aiter_stable(kind):
 
 
 def test_same_set_as_aiter_unordered():
-    """DSv4.1's prefill calls AITER's ``top_k_per_row_decode`` (rows [0, ke), k 512, unordered): the same set per row."""
+    """The unordered ``top_k_per_row_decode`` (rows [0, ke), k 512) DSv4.1's prefill calls: the same set per row."""
     require_gfx950()
     from aiter.ops.topk import top_k_per_row_decode
 

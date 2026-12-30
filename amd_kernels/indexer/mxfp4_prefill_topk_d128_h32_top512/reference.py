@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Torch contract of the prefill indexer's top-512 select: ``topk_rows`` = ``reference_topk`` on every row.
 
-Inputs: ``logits`` fp32 [rows, width] (row stride free, finite or +-inf, not NaN; ``-0.0`` and ``+0.0`` are equal), ``ks`` / ``ke``
-int32 [rows] (the row's key window ``[ks, ke)``; only those positions are read as data, the rest of the row is
-unspecified).
+Inputs: ``logits`` fp32 [rows, width] (row stride free, finite or +-inf, not NaN; ``-0.0`` and ``+0.0`` are
+equal), ``ks`` / ``ke`` int32 [rows] (the row's key window ``[ks, ke)``; only those positions are read as data, the
+rest of the row is unspecified).
 
 Output int32 [rows, 512]: the window-relative positions ``n - ks`` of the 512 largest logits of the window in ascending
 order, ties at the 512th value going to the smaller position; a window of fewer than 512 keys lists all of them, and
