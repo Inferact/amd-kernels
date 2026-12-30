@@ -22,6 +22,7 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
   disagree traps). Validate the model's accuracy before use.
+- `shared_split` (with `shared_expert`, 128-row tier, rank-local): the shared GEMM2 tiles over the 8 XCD queues.
 
 ## Entry points
 
@@ -36,8 +37,9 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP4 dispatch, MXFP8 return, rows
 hint = T, graph replay over 40 weight sets, us per call (max over ranks); popularity = DeepSeek-V4.1-Flash decode
-expert counts through the placement. Cells: the 128-row tier's shared GEMM2 tiles all in XCD 0's run / over the 8 XCD
-queues by column tile (432: the 64-row tier, the same kernel).
+expert counts through the placement. Cells: without / with `shared_split` (432: the 64-row tier, the same kernel).
+In-repo benchmark, the same pool, the shared-expert calls at 576 / 672 / 768 tokens, Δ: uniform -5.4 / -6.7 / -6.8,
+zipf 1.2 -5.7 / -8.6 / -4.2, hot (all routes on rank 0) +1.9 / +10.2 / +19.0 us.
 
 | T per rank | 432 | 612 | 666 | 720 |
 |---|---|---|---|---|
@@ -50,7 +52,7 @@ queues by column tile (432: the 64-row tier, the same kernel).
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 432,612,666,720 --fp4-dispatch --fp8-return
+    --shared --hint 1 --epr 49 --tokens 432,612,666,720 --fp4-dispatch --fp8-return --shared-split
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
