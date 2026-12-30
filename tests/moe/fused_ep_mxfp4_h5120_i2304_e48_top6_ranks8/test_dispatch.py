@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+"""Host-only checks of the fused EP MoE's dispatch (no GPU): the ``compile_fused`` keywords a call picks on both sides
+of every tier and option edge, the constants tied to the tier table, and that ``warm_up`` compiles every variant a
+call of each option combination can reach (kernel rule 4)."""
+
+import itertools
+
+import pytest
+import torch
+from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
+
+EPR = 49
+OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch")
+# every tier edge (both sides) as a token count and as a rows hint
+EDGES = (0, 1, 2, 3, 8, 9, 48, 49, 80, 81, 159, 160, 161, 255, 256, 257, 510, 511, 512, 513, 640, 1023, 1024)
+HINTS = (None, 8, 9, 48, 49, 160, 161, 255, 256, 510, 511, 512, 513, 768, 1024)
+
+
+class _Bytes:
+    """A weight tensor of ``n`` elements that the call only sizes and views."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def numel(self):
+        return self.n
+
+    def view(self, *args):
+        return self
+
+
+class _Weights:
+    def __init__(self, shared_expert):
+        self.shared_expert = shared_expert
+        self.w13 = _Bytes((EPR + 2 * int(shared_expert)) * 2 * host.I * (host.H // 2))
+        self.w13_scale = self.w2 = self.w2_scale = _Bytes(1)
+
+    def routed(self):
+        return _Weights(False)
+
+
+@pytest.fixture
+def compiled(monkeypatch):
+    """The keywords of every ``compile_fused`` call, in order (nothing compiles or launches)."""
+    calls = []
+    monkeypatch.setattr(host, "compile_fused", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(host, "_run_compiled", lambda *args, **kw: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kw: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args, **kw: None)
+    monkeypatch.setattr(host.dist, "barrier", lambda *args, **kw: None)
+    return calls
+
+
+def _pool(**options):
+    ep = object.__new__(host.ExpertParallel)
+    ep.rank, ep.world, ep.device, ep.epr, ep.group = 0, 8, torch.device("cpu"), EPR, None
+    for name in OPTIONS:
+        setattr(ep, name, options.get(name, False))
+    ep.nslot = host.TOPK + int(ep.shared_expert)
+    ep.loc = ep.ready = ep.q = ep.s = None
+    ep._rows = 0
+    ep.pool_addrs = ep.ctl_addrs = [0] * 8
+    return ep
+
+
+def _call(compiled, ep, m, hint=None, bf16=False):
+    """The ``compile_fused`` keywords of a call on ``m`` tokens (``bf16`` rows, else MXFP8)."""
+    x = torch.empty((m, host.H), dtype=torch.bfloat16 if bf16 else torch.float8_e4m3fn)
+    xs = None if bf16 else torch.empty((m, host.H // 32), dtype=torch.uint8)
+    w = _Weights(ep.shared_expert)
+    w = w if ep.runs_shared_expert(w, m, hint) else w.routed()
+    ids = torch.empty((m, host.TOPK), dtype=torch.int32)
+    ep(x, xs, w, torch.empty((m, host.TOPK)), ids, rows_hint=hint)
+    return compiled[-1]
+
+
+def _option_sets():
+    return [dict(zip(OPTIONS, bits)) for bits in itertools.product((False, True), repeat=len(OPTIONS))]
+
+
+def test_fp8_return_bm_is_the_128_row_tier():
+    assert host.FP8_RETURN_BM == host.DISPATCH[-1][1][0]
+    assert host.config_for(host.DISPATCH[-2][0])[0] < host.FP8_RETURN_BM
+
+
+@pytest.mark.parametrize("shared_expert", (False, True))
+def test_fp8_return_in_the_128_row_tier(compiled, shared_expert):
+    on, off = _pool(shared_expert=shared_expert, fp8_return=True), _pool(shared_expert=shared_expert)
+    for m, hint in itertools.product(EDGES, HINTS):
+        bm = host.config_for(host.sized_tokens(m, hint))[0]
+        assert _call(compiled, on, m, hint).get("retfp8", False) == (bm == 128), (m, hint)
+        assert "retfp8" not in _call(compiled, off, m, hint), (m, hint)
+
+
+def test_fp4_dispatch_hint_is_a_tier_edge():
+    assert host.FP4_DISPATCH_HINT in [bound for bound, _ in host.DISPATCH]
+    assert host._fp4_call(host.FP4_DISPATCH_HINT + 1) and not host._fp4_call(host.FP4_DISPATCH_HINT)
+
+
+@pytest.mark.parametrize("shared_expert", (False, True))
+def test_fp4_dispatch_from_a_hint_above_the_bound(compiled, shared_expert):
+    on, off = _pool(shared_expert=shared_expert, fp4_dispatch=True), _pool(shared_expert=shared_expert)
+    for m, hint in itertools.product(EDGES, HINTS):
+        a4 = hint is not None and min(hint, host.MAX_TOKENS) > host.FP4_DISPATCH_HINT
+        kw = _call(compiled, on, m, hint)
+        assert kw.get("a4", False) == a4, (m, hint)
+        assert not a4 or kw["bm"] >= 64, (m, hint)
+        assert "a4" not in _call(compiled, off, m, hint), (m, hint)
+
+
+@pytest.mark.parametrize("options", _option_sets(), ids=lambda o: ",".join(k for k, v in o.items() if v) or "default")
+def test_warm_up_compiles_every_variant_a_call_reaches(compiled, options):
+    ep = _pool(**options)
+    ep.warm_up(_Weights(ep.shared_expert))
+    warmed = {tuple(sorted(kw.items())) for kw in compiled}
+    for m, hint in itertools.product(sorted(set(EDGES) | set(range(0, 1025, 37))), HINTS):
+        for bf16 in (False,) if ep.shared_expert else (False, True):
+            kw = _call(compiled, ep, m, hint, bf16)
+            assert tuple(sorted(kw.items())) in warmed, (m, hint, bf16, kw)
