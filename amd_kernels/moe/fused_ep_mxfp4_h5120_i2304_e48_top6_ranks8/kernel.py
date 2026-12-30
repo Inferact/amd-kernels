@@ -74,13 +74,13 @@ MXFP4 call traps (``s_trap``) after the arrival wait when some rank's call did n
 rows of the other format. The scale rule and the e2m1 rounding follow ROCm/aiter's MXFP4 quantization
 (``per_1x32_mx_quant``), the one its MegaMoE a4w4 dispatch uses.
 
-Mixed blocks (``compile_fused(mix=True)``, the 64-row tier's calls with MXFP4 rows from ``host.MIX_FROM`` sized
-tokens): a GEMM1 item costs about the same full or partial (its K loop is latency-bound), so a routed expert with more
-than 64 rows gets 128-row blocks, run by the 128-row tier's tile bodies (``MIX_CFG``), and pays half the items and
-weight reads; the other experts and the shared expert keep 64-row blocks. The plan stores each expert's first 16-row
-unit of the GEMM2 operand scratch (``UNITS``), and an item picks its body by its expert's row count. The 64-row bodies
-then take the thread id from an opaque copy (``MIX_TID``), so that neither body set holds hoisted lane offsets over the
-other (with the plain one the launch spills 6-12 VGPRs).
+Mixed blocks (``compile_fused(mix=True)``; a pool with ``mixed_blocks``: the 64-row tier's calls with MXFP4 rows from
+``host.MIX_FROM`` sized tokens): a GEMM1 item costs about the same full or partial (its K loop is latency-bound), so a
+routed expert with more than 64 rows gets 128-row blocks, run by the 128-row tier's tile bodies (``MIX_CFG``), and pays
+half the items and weight reads; the other experts and the shared expert keep 64-row blocks. The plan stores each
+expert's first 16-row unit of the GEMM2 operand scratch (``UNITS``), and an item picks its body by its expert's row
+count. The 64-row bodies then take the thread id from an opaque copy (``MIX_TID``), so that neither body set holds
+hoisted lane offsets over the other (with the plain one the launch spills 6-12 VGPRs).
 
 Limit (uniform routing, ``AKR_EP_TRACE=1`` phases): up to 192 tokens per rank the HBM weight stream binds (87-94 % of
 the measured 7.15 TB/s inside the GEMM loops, 71-77 % over the call: arrival, tail and the first tile leave HBM idle);

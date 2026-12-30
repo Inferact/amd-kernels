@@ -23,6 +23,7 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
   disagree traps). Validate the model's accuracy before use.
 - `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
+- `mixed_blocks` (with `fp4_dispatch`, 64-row tier from `host.MIX_FROM`): experts above 64 rows in 128-row blocks.
 
 ## Entry points
 
@@ -35,15 +36,16 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP4 rows, MXFP8 return, rows hint =
-T, graph replay over 40 weight sets, us per call (max over ranks); popularity = DeepSeek-V4.1-Flash decode expert
-counts through the placement. Cells: 64-row blocks only / 128-row blocks for the experts above 64 rows (from
-`host.MIX_FROM` sized tokens: 256-512 tokens per rank); uniform: the difference.
+8 x MI355X, epr 49, EPLB placement, routed + shared expert in the launch, MXFP4 rows, MXFP8 return, rows hint = T, 40
+weight sets, graph replay, us per call (max over ranks). Cells: without / with `mixed_blocks` under DeepSeek-V4.1-Flash
+decode expert popularity; Δ under uniform, zipf 1.2 and hot (all routes on rank 0) routing, the in-repo benchmark.
 
-| T per rank | 160 | 240 | 336 | 432 | 512 | 612 |
-|---|---|---|---|---|---|---|
-| popularity | 176.5 / 176.2 | 191.6 / 191.6 | 219.1 / 214.8 | 246.5 / 239.3 | 271.2 / 260.4 | 276.2 / 276.1 |
-| uniform, Δ | - | +0.3 | +3.2 | -0.4 | - | - |
+| T per rank | 240 | 288 | 336 | 432 | 512 |
+|---|---|---|---|---|---|
+| popularity | 191.9 / 191.9 | - | 219.6 / 215.1 | 246.5 / 238.9 | 270.5 / 258.2 |
+| uniform, Δ | -1.9 | +3.1 | +2.3 | +2.4 | -31.2 |
+| zipf 1.2, Δ | +0.1 | +10.6 | +7.4 | +0.5 | +1.4 |
+| hot, Δ | +0.2 | -78.3 | -101.7 | -77.3 | -170.3 |
 
 ## Tests
 
@@ -51,7 +53,7 @@ counts through the placement. Cells: 64-row blocks only / 128-row blocks for the
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 160,240,336,432,512,612 --fp4-dispatch --fp8-return --early-claims
+    --shared --hint 1 --epr 49 --tokens 240,288,336,432,512 --fp4-dispatch --fp8-return --mixed-blocks
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
