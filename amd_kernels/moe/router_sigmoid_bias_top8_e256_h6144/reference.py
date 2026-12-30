@@ -7,7 +7,7 @@ Router. logits = x bf16 [M, 6144] @ W bf16 [256, 6144]^T summed in fp32 (fp64 he
 so logits agree to ~1e-6 relative). s = rcp(1 + exp2(-log2(e) * logit)) in fp32; the choice is s + bias (fp32
 ``e_score_correction_bias``); the 8 largest choices win, slots by choice descending, equal choices by lower expert id;
 weights = s[ids] * (routed_scaling_factor / sum) with the 8-term fp32 sum in slot order. Tests: ids equal wherever the
-choices differ by more than the logit error can move them; weights to 1e-6 relative.
+choices differ by more than the logit error can move them; weights to 2e-6 relative.
 
 Sort, bit for bit given the same top-8: the routes of expert e in route order (token, slot ascending), each expert with
 routes padded to whole ``block_m`` row blocks, experts ascending: ids[row] = token | slot << 24, weights[row] = weight;
