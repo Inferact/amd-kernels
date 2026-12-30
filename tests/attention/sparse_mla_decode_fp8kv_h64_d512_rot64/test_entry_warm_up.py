@@ -29,7 +29,8 @@ def scenario():
 
     MlirCompiler.compile = spy
     bad = []
-    for qlens in ([6, 6, 4], [6] * 8, [6, 1, 3, 2, 6, 5], [6] * 32):
+    # each head group, and 384 rows: the 64-head kernel with two rows a workgroup (the transition overlap)
+    for qlens in ([6, 6, 4], [6] * 8, [6, 1, 3, 2, 6, 5], [6] * 22, [6] * 32, [6] * 64):
         before = len(late)
         case = make_case(row_lengths(qlens), seed=len(qlens))
         rows = case["q"].shape[0]

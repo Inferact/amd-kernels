@@ -13,6 +13,8 @@ the minimum over 15 rounds, in us per launch. The first and the last launch are 
 dequantized output and the first against ``reference.py`` (16 rows) before timing.
 
     python3 benchmarks/attention/sparse_mla_decode_fp8kv_h64_d512_rot64/benchmark_decode.py [--rows 16 192 768]
+
+``--topk N``: keys of the extra list per row (default 512; 64 gives lists of 3 tiles with the window).
 """
 
 import argparse
@@ -140,7 +142,9 @@ def main() -> None:
     parser.add_argument("--rows", nargs="*", type=int, default=[16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768])
     parser.add_argument("--copies", type=int, default=100)
     parser.add_argument("--p-terms", type=int, default=2, help="1: one e4m3 P (the baseline's numerics), 2: hi + residual")
+    parser.add_argument("--topk", type=int, default=TOPK)
     args = parser.parse_args()
+    globals()["TOPK"] = args.topk
     if not torch.cuda.is_available() or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName:
         raise RuntimeError("requires gfx950")
     gen = torch.Generator(device="cuda").manual_seed(0)

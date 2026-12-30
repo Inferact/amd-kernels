@@ -35,9 +35,9 @@ those of ``kernel.py``. What this file does differently:
     and take all 16 tasks (PV wave p: p and 15 - p, the RoPE tasks on SIMDs 0 and 3).
   - The prefetch flag comes from the QK waves through ``rec``, and the PV waves' wait for the next unit's tile 1
     precedes their epilogue stores (the vmcnt count is in order).
-- The QK and PV waves run separate unit loops (one ``unit_body`` traced per role): the compiler no longer merges one
-  role's pending loads into the other's state at the loop header (vmcnt waits for the warm tile DMAs at every unit
-  start), and it allocates registers per role (hg 64: 156 VGPRs, no SGPR spills; was 168 and 22).
+- The QK and PV waves run separate unit loops (one ``unit_body`` traced per role), so the compiler does not merge one
+  role's pending loads into the other's state at the loop header (a vmcnt wait for the warm tile DMAs at every unit
+  start), and it allocates registers per role.
 - Epilogue cost: a block without RoPE is quantized from its bf16 pairs (the |x| max as an unsigned max of the bf16
   bit patterns, x * 2^k -> e4m3 by ``v_cvt_scalef32_pk_fp8_bf16``: the same bytes as the fp32 path at a third of the
   VALU); at hg = 64 the two RoPE tasks run on different SIMDs; the sink is first used after the key loop's last DMA
@@ -71,8 +71,10 @@ SLACK = 3.0  # log2 headroom of the first reference: later tiles rarely exceed i
 
 
 def _pk_max_u16(a, b):
-    return fx.Int32(_llvm.inline_asm(T.i32, [fx.as_ir_value(fx.Int32(a)), fx.as_ir_value(fx.Int32(b))],
-                                     "v_pk_max_u16 $0, $1, $2", "=v,v,v", has_side_effects=False))
+    """Lane-wise unsigned max of two packed u16 pairs (``v_pk_max_u16``)."""
+    v2 = _ir.VectorType.get([2], _ir.IntegerType.get_signless(16))
+    m = _llvm.UMaxOp(_llvm.bitcast(v2, fx.as_ir_value(fx.Int32(a))), _llvm.bitcast(v2, fx.as_ir_value(fx.Int32(b))))
+    return fx.Int32(_llvm.bitcast(T.i32, m.result))
 
 
 def _opaque_f32(x):
@@ -691,8 +693,8 @@ def compile_sparse_mla_decode_hg(
 
                 def task_bf16(dws, blk, head):
                     """A block without RoPE (its values are the bf16 rows): |x| max as an unsigned max of the bf16 bit
-                    patterns, e4m3 codes by the scaled convert of the bf16 pairs (division by 2^(sbf - 127): the bytes of
-                    the fp32 path ``x * 2^(127 - sbf)``)."""
+                    patterns, e4m3 codes by the scaled convert of the bf16 pairs (division by 2^(sbf - 127): the bytes
+                    of the fp32 path ``x * 2^(127 - sbf)``)."""
                     m = [fx.Int32(dws[j]) & fx.Int32(0x7FFF7FFF) for j in range_constexpr(16)]
                     for _ in range_constexpr(4):
                         m = [_pk_max_u16(m[2 * i], m[2 * i + 1]) for i in range_constexpr(len(m) // 2)]
@@ -776,8 +778,8 @@ def compile_sparse_mla_decode_hg(
                     return ((pfv != 0) & ((w8 == NQW) | (w8 == NQW + 7))) | ((pfv == 0) & rope_wave)
                 return rope_wave
             cs_vals = [fx.Float32(0.0) for _ in range_constexpr(32)]
-            # every wave loads a sink (the QK waves' is unused) outside any branch: its first use is after the key loop's
-            # last DMA wait (``_opaque_f32`` below), so the in-order vmcnt wait for it costs nothing
+            # every wave loads a sink (the QK waves' is unused) outside any branch: its first use is after the key
+            # loop's last DMA wait (``_opaque_f32`` below), so the in-order vmcnt wait for it costs nothing
             wps_ = (w8 - NQW + NWV) % NWV % NPW
             sink_head = (l32 % 16) if HG == 16 else (32 * ((wps_ // 4) if NPW == 8 else 0) + l32)
             sink2 = fx.Float32(_llvm.load(T.f32, _g_ptr(arg_sink + fx.Int64(head_base + sink_head) * 4), alignment=4))
