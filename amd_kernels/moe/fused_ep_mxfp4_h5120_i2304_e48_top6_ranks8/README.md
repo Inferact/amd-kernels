@@ -16,8 +16,9 @@ every rank calls every layer (idle ranks with 0 rows); a call returns only after
 Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docstring):
 - `shared_expert`: the layer's FP8 shared expert (e4m3, e8m0 per 32 x 32 block) in the same launch on MXFP8 rows,
   weight 1, its slot added last (`reference.ep_reference(shared_expert=...)`), up to `host.SHARED_TOKENS` tokens.
-- `fp8_return` (experimental): a call where every rank runs the 128-row tier returns the routed rows as MXFP8 (e8m0
-  per 32 columns; `reference.ep_reference(mxfp8_return=True)`). Validate the model's accuracy before use.
+- `fp8_return` (experimental): a call where every rank runs the 128-row tier, or a 64-row call sized for
+  `host.FP8_RETURN_FROM` (511) tokens or more, returns the routed rows as MXFP8 (e8m0 per 32 columns;
+  `reference.ep_reference(mxfp8_return=True)`). Validate the model's accuracy before use.
 - `fp4_dispatch` (experimental): a call whose rows hint is above `host.FP4_DISPATCH_HINT` (160) sends the routed rows
   as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
@@ -37,19 +38,22 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP8 rows, rows hint = T, graph
-replay, us per call; popularity = DeepSeek-V4.1-Flash decode expert counts through the placement. Cells: `fp4_dispatch`
-from a hint above 512 (MXFP8 rows at these T) / above 160 (`host.FP4_DISPATCH_HINT`, MXFP4 rows).
+8 x MI355X, epr 49 with an EPLB placement, routed + shared expert, MXFP4 rows, MXFP8 return, rows hint = T, graph replay
+over 40 weight sets, us per call (max over ranks), two alternating runs per arm; popularity = DeepSeek-V4.1-Flash decode
+expert counts. Cells: without / with `fp4_gemm2`; uniform: the difference.
 
-| T per rank | 288 | 384 | 480 |
-|---|---|---|---|
-| popularity | 215.1 / 207.3 | 243.8 / 232.2 | 279.3 / 264.0 |
+| T per rank | 336 | 432 | 612 | 720 |
+|---|---|---|---|---|
+| popularity | 208.0 / 202.3 | 228.6 / 221.9 | 268.9 / 257.6 | 293.0 / 281.4 |
+| uniform, Δ | - | -3.2 | -5.5 | - |
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
+torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
+    --shared --hint 1 --epr 49 --tokens 336,432,612,720 --fp4-dispatch --fp8-return --fp4-gemm2
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
