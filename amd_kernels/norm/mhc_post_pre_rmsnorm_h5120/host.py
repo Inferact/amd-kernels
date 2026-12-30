@@ -46,8 +46,8 @@ def _config(m: int) -> tuple[int, int, int]:
 
 
 def _coalesced_config(m: int, ident_pre: bool) -> tuple[int, int] | None:
-    """(splits, waves) of ``kernel_coalesced`` with a carried pre gate above 288 rows, else None (``kernel.py``); from
-    the 288-1024 row sweeps in ``benchmarks/norm/mhc_post_pre_rmsnorm_h5120``."""
+    """(splits, waves) of ``kernel_coalesced`` with a carried pre gate above 288 rows, else None (``kernel.py``): the
+    fastest at 289-1024 rows in ``benchmark_seam.py --coalesced KS,WAVES`` (``off``: ``kernel.py``)."""
     if ident_pre or m <= 288:
         return None
     return (10, 8) if m <= 384 else (10, 4)

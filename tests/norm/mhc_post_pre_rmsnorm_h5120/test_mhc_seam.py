@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+import json
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import mhc_post_pre_rmsnorm, pack_gate_weight, warmup_mhc_post_pre_rmsnorm
@@ -168,6 +173,100 @@ def test_coalesced_against_split_layout(m, post, monkeypatch):
     assert ((y - yw).abs() <= yw.abs() * 2.0 ** -7).all()
 
 
+@pytest.mark.parametrize("post", (False, True))
+@pytest.mark.parametrize("m", (289, 384, 385, 512, 513, 720, 721, 816, 817, 1024))
+def test_coalesced_repeat_10(m, post):
+    """Ten repeats bitwise for every (quant, aux_mean) pair, both coalesced configurations and ``_config``'s tier
+    edges above 288 rows."""
+    d = make(m, post=post)
+    for quant in (False, True):
+        for aux in (False, True):
+            out = run(d, quant=quant, aux_mean=aux)
+            for _ in range(10):
+                assert same(run(d, quant=quant, aux_mean=aux), out), (m, post, quant, aux)
+
+
+@pytest.mark.parametrize("post", (False, True))
+@pytest.mark.parametrize("m", (336, 720))
+def test_coalesced_graph_replay(m, post):
+    """The coalesced kernel's block hand-off re-arms itself: graph replays with changed inputs match eager calls."""
+    d = make(m, post=post)
+    run(d, quant=True)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = run(d, quant=True)
+    for i in range(3):
+        fresh = make(m, seed=30 + i, post=post)
+        for k in ("residual", "sublayer_out", "pre_mix"):
+            if k in d:
+                d[k].copy_(fresh[k])
+        eager = run(d, quant=True)
+        for t in out if post else out[1:]:  # without the post-mix out[0] is the residual itself
+            t.view(torch.uint8).fill_(255) if t.dtype in (torch.uint8, torch.float8_e4m3fn) else t.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        assert same(out, eager), i
+
+
+def test_carried_gate_above_288_rows_runs_the_coalesced_kernel(monkeypatch):
+    """Host only (CPU tensors, launches stubbed): the kernel each call compiles, per variant and row count."""
+    keys = []
+    monkeypatch.setattr(host, "_kernel_exe", lambda *k: ("split",) + k)
+    monkeypatch.setattr(host, "_coalesced_exe", lambda *k: ("coalesced",) + k)
+    monkeypatch.setattr(host, "_run_compiled", lambda exe, *a: keys.append(exe))
+    monkeypatch.setattr(host, "_scratch_for", lambda dev, rt: (torch.empty(1), torch.empty(1)))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: None)
+    fn, w = torch.empty(4, host.CHUNKS, 3, 4, 16, 8, dtype=torch.bfloat16), torch.empty(H, dtype=torch.bfloat16)
+    for m in (1, 288, 289, 384, 385, 720, 1024, 4096):
+        for post in (False, True):
+            for ident in (False, True):
+                kw = {} if ident else {"pre_mix": torch.empty(m, 4)}
+                if post:
+                    kw.update(sublayer_out=torch.empty(m, H, dtype=torch.bfloat16), post_mix=torch.empty(m, 4),
+                              comb_mix=torch.empty(m, 16), residual_out=torch.empty(m, 4, H, dtype=torch.bfloat16))
+                host._mhc_post_pre_rmsnorm(torch.empty(m, 4, H, dtype=torch.bfloat16), fn, torch.empty(3),
+                                           torch.empty(24), w, **KW, quant=True, **kw)  # fmt: skip
+                want = (("coalesced", 10, 8 if m <= 384 else 4, post) if not ident and m > 288
+                        else ("split",) + _config(m) + (post, ident))  # fmt: skip
+                assert keys.pop()[: len(want)] == want, (m, post, ident)
+
+
+def scenario():
+    """A fresh process: after each variant's first call (its warm-up), calls at every tier compile nothing."""
+    from flydsl.compiler.jit_function import MlirCompiler
+
+    from amd_kernels import warm_up
+
+    warm_up.set_auto(True)
+    late, original = [], MlirCompiler.compile
+
+    def spy(*a, **k):
+        if warm_up._current.get() is not None and not warm_up._in_warm_up.get():
+            late.append(1)
+        return original(*a, **k)
+
+    MlirCompiler.compile = spy
+    bad = []
+    for m in (16, 200, 288, 289, 300, 384, 385, 512, 600, 720, 816, 817, 1024):
+        for post in (False, True):
+            for pre in (False, True):
+                for aux in (False, True):
+                    before = len(late)
+                    run(make(m, post=post, pre=pre), quant=True, aux_mean=aux)
+                    if len(late) > before:
+                        bad.append((m, post, pre, aux))
+    torch.cuda.synchronize()
+    return {"late": bad, "reported": warm_up.late_compiles()}
+
+
+def test_first_call_warm_up_fresh_process(tmp_path):
+    proc = subprocess.run([sys.executable, "-m", __name__], capture_output=True, text=True, timeout=1800,
+                          env={**os.environ, "FLYDSL_RUNTIME_CACHE_DIR": str(tmp_path / "flydsl")})  # fmt: skip
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["late"] == [] and result["reported"] == 0, result
+
+
 def test_zero_rows_and_partial_block():
     d = make(20)
     d["residual"][3].zero_()
@@ -229,3 +328,7 @@ def test_warmup_covers_every_size():
     finally:
         MlirCompiler.compile = orig
         warm_up.set_auto(False)
+
+
+if __name__ == "__main__":
+    print(json.dumps(scenario()))
