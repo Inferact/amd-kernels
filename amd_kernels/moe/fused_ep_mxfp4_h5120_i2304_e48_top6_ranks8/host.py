@@ -261,8 +261,8 @@ class ExpertParallel:
     activations never leave the rank). ``reg_epilogue`` (with ``fp8_return``): the calls with MXFP4 rows that
     return MXFP8 rows quantize them from the GEMM2 accumulators and store whole rows (``compile_fused(reg_epi=True)``;
     the same bytes).
-    ``record_decode`` (the 64- and 128-row tiers): the work loop decodes an item from one LDS record per expert
-    (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default.
+    ``record_decode`` (the 64- and 128-row tiers' calls with MXFP4 rows): the work loop decodes an item from one LDS
+    record per expert (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default.
     ``early_claims`` (rank-local): the 64-row tier's calls claim every record slot at once instead of once the route's
     rows are acknowledged (``compile_fused(early_claims=True)``; the same outputs): faster under uniform routing,
     slower under skewed routing."""
@@ -367,7 +367,7 @@ class ExpertParallel:
             kwargs["retfp8"] = True
             if self.reg_epilogue and self.fp4_dispatch and _fp4_call(rows_hint):  # MXFP8-row bodies spill: not used
                 kwargs["reg_epi"] = True
-        if self.record_decode and bm >= 64:  # measured in these tiers; the 32-row body grows (+8 VGPRs)
+        if self.record_decode and bm >= 64 and self.fp4_dispatch and _fp4_call(rows_hint):  # as reg_epilogue
             kwargs["dec_rec"] = True
         if _tile_major(sized):
             kwargs["tile_major"] = True
