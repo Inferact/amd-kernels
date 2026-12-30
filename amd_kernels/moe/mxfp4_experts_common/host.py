@@ -97,8 +97,9 @@ def expert_parallel_shapes() -> frozenset:
 
 def _ep_static(world: int, hidden: int, inter: int, top_k: int, experts_per_rank: int, max_tokens: int,
                shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
-               fp4_gemm2: bool = False, reg_epilogue: bool = False, record_decode: bool = False,
-               early_claims: bool = False, mixed_blocks: bool = False) -> str | None:  # fmt: skip
+               shared_split: bool = False, fp4_gemm2: bool = False, reg_epilogue: bool = False,
+               record_decode: bool = False, early_claims: bool = False,
+               mixed_blocks: bool = False) -> str | None:  # fmt: skip
     key = (world, hidden, inter, top_k)
     reason = _FUSED_EP.blocker(key)
     if reason is not None:
@@ -116,6 +117,8 @@ def _ep_static(world: int, hidden: int, inter: int, top_k: int, experts_per_rank
         else f"expert_parallel: no register MXFP8 return epilogue for {key}"
         + ("" if fp8_return else " without fp8_return"),
         None if not record_decode or hasattr(host, "RECORD_DECODE") else f"expert_parallel: no record decode for {key}",
+        None if not shared_split or shared_expert and hasattr(host, "SHARED_SPLIT")
+        else f"expert_parallel: no shared GEMM2 split for {key}" + ("" if shared_expert else " without shared_expert"),
         None if not early_claims or hasattr(host, "EARLY_CLAIMS") else f"expert_parallel: no early claims for {key}",
         None if not mixed_blocks or fp4_dispatch and hasattr(host, "MIXED_BLOCKS")
         else f"expert_parallel: no mixed blocks for {key}" + ("" if fp4_dispatch else " without fp4_dispatch"),
@@ -128,8 +131,8 @@ def _ep_static(world: int, hidden: int, inter: int, top_k: int, experts_per_rank
 
 def expert_parallel_blocker(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
                             experts_per_rank: int = 48, max_tokens: int = 1024, shared_expert: bool = False,
-                            fp8_return: bool = False, fp4_dispatch: bool = False, fp4_gemm2: bool = False,
-                            reg_epilogue: bool = False, record_decode: bool = False,
+                            fp8_return: bool = False, fp4_dispatch: bool = False, shared_split: bool = False,
+                            fp4_gemm2: bool = False, reg_epilogue: bool = False, record_decode: bool = False,
                             early_claims: bool = False, mixed_blocks: bool = False) -> str | None:  # fmt: skip
     """None when the fused EP MoE serves this layer on one node for up to ``max_tokens`` rows per rank. A collective:
     decide it the same on every rank (from the global maximum of tokens per rank), or the ranks that run it wait for
@@ -138,19 +141,20 @@ def expert_parallel_blocker(rank: int, world: int, group, device, *, hidden: int
     holds (the ranks may differ), other calls pass ``w.routed()``. ``fp8_return``: packages with an MXFP8 return
     (experimental, the same on every rank). ``fp4_dispatch``: packages with an MXFP4 dispatch (experimental, the
     same on every rank). ``fp4_gemm2``: with ``fp4_dispatch``, packages with an FP4 x FP4 GEMM2 (experimental).
-    ``reg_epilogue``: with ``fp8_return``, packages with the register MXFP8 return epilogue. ``record_decode``: packages
-    with the one-record item decode (both bitwise equal to the default, rank-local). ``early_claims``: packages whose
-    64-row tier can claim every record slot at once (rank-local). ``mixed_blocks``: with ``fp4_dispatch``, packages
-    with mixed 64- / 128-row blocks (the same on every rank)."""
+    ``shared_split``: with ``shared_expert``, packages that can split the shared expert's GEMM2 tiles over the XCD
+    queues (rank-local). ``reg_epilogue``: with ``fp8_return``, packages with the register MXFP8 return epilogue.
+    ``record_decode``: packages with the one-record item decode (both bitwise equal to the default, rank-local).
+    ``early_claims``: packages whose 64-row tier can claim every record slot at once (rank-local). ``mixed_blocks``:
+    with ``fp4_dispatch``, packages with mixed 64- / 128-row blocks (the same on every rank)."""
     return _ep_static(world, hidden, inter, top_k, experts_per_rank, max_tokens, shared_expert, fp8_return,
-                      fp4_dispatch, fp4_gemm2, reg_epilogue, record_decode, early_claims, mixed_blocks)
+                      fp4_dispatch, shared_split, fp4_gemm2, reg_epilogue, record_decode, early_claims, mixed_blocks)
 
 
 def expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
                     experts_per_rank: int = 48, max_tokens: int = 1024, shared_expert: bool = False,
-                    fp8_return: bool = False, fp4_dispatch: bool = False, fp4_gemm2: bool = False,
-                    reg_epilogue: bool = False, record_decode: bool = False, early_claims: bool = False,
-                    mixed_blocks: bool = False):  # fmt: skip
+                    fp8_return: bool = False, fp4_dispatch: bool = False, shared_split: bool = False,
+                    fp4_gemm2: bool = False, reg_epilogue: bool = False, record_decode: bool = False,
+                    early_claims: bool = False, mixed_blocks: bool = False):  # fmt: skip
     """One rank's fused EP MoE (IPC pool, control words, scratch): a collective, created on every rank before graph
     capture, one per process for every layer. ``ep(x, x_scales, w, topk_weights, topk_ids, out=None,
     rows_hint=None)`` runs a layer; every rank calls every layer (an idle rank with 0 rows), one call in flight per
@@ -161,11 +165,12 @@ def expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter:
     ``fp4_dispatch`` (experimental, the same on every rank): the package's calls that support it (with the same
     ``rows_hint`` on every rank) send the routed rows as MXFP4 (the ``ExpertParallel`` keyword). ``fp4_gemm2``
     (experimental, with ``fp4_dispatch``): those calls also run the routed GEMM2 as FP4 x FP4 on MXFP4 activations
-    (the ``ExpertParallel`` keyword; rank-local). ``reg_epilogue`` (with ``fp8_return``) and ``record_decode``: the
-    register MXFP8 return epilogue and the one-record item decode (the ``ExpertParallel`` keywords; rank-local,
-    bitwise equal to the default). ``early_claims`` (rank-local): the 64-row tier claims every record slot at once
-    (the ``ExpertParallel`` keyword). ``mixed_blocks`` (with ``fp4_dispatch``, the same on every rank): mixed 64- /
-    128-row blocks (the ``ExpertParallel`` keyword)."""
+    (the ``ExpertParallel`` keyword; rank-local). ``shared_split`` (rank-local): the 128-row tier's shared GEMM2 tiles
+    over the XCD queues (the ``ExpertParallel`` keyword). ``reg_epilogue`` (with ``fp8_return``) and
+    ``record_decode``: the register MXFP8 return epilogue and the one-record item decode (the ``ExpertParallel``
+    keywords; rank-local, bitwise equal to the default). ``early_claims`` (rank-local): the 64-row tier claims every
+    record slot at once (the ``ExpertParallel`` keyword). ``mixed_blocks`` (with ``fp4_dispatch``, the same on every
+    rank): mixed 64- / 128-row blocks (the ``ExpertParallel`` keyword)."""
     key = (world, hidden, inter, top_k)
     kw = {"shared_expert": True} if shared_expert else {}
     if fp8_return:
@@ -174,6 +179,8 @@ def expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter:
         kw["fp4_dispatch"] = True
     if fp4_gemm2:
         kw["fp4_gemm2"] = True
+    if shared_split:
+        kw["shared_split"] = True
     if reg_epilogue:
         kw["reg_epilogue"] = True
     if record_decode:
@@ -187,14 +194,14 @@ def expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter:
 
 def prepare_expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
                             experts_per_rank: int = 48, max_tokens: int = 1024, shared_expert: bool = False,
-                            fp8_return: bool = False, fp4_dispatch: bool = False, fp4_gemm2: bool = False,
-                            reg_epilogue: bool = False, record_decode: bool = False,
+                            fp8_return: bool = False, fp4_dispatch: bool = False, shared_split: bool = False,
+                            fp4_gemm2: bool = False, reg_epilogue: bool = False, record_decode: bool = False,
                             early_claims: bool = False, mixed_blocks: bool = False):  # fmt: skip
     """``expert_parallel``'s object, or the reason the fused EP MoE does not serve this layer (a collective: every rank
     gets the same answer from the same arguments)."""
     kw = dict(hidden=hidden, inter=inter, top_k=top_k, experts_per_rank=experts_per_rank, max_tokens=max_tokens,
-              shared_expert=shared_expert, fp8_return=fp8_return, fp4_dispatch=fp4_dispatch, fp4_gemm2=fp4_gemm2,
-              reg_epilogue=reg_epilogue, record_decode=record_decode, early_claims=early_claims,
+              shared_expert=shared_expert, fp8_return=fp8_return, fp4_dispatch=fp4_dispatch, shared_split=shared_split,
+              fp4_gemm2=fp4_gemm2, reg_epilogue=reg_epilogue, record_decode=record_decode, early_claims=early_claims,
               mixed_blocks=mixed_blocks)
     return prepare(expert_parallel_blocker(rank, world, group, device, **kw),
                    lambda: expert_parallel(rank, world, group, device, **kw))
