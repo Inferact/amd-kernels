@@ -47,7 +47,7 @@ def sized_tokens(m: int, rows_hint=None) -> int:
 # blocks of this many rows (the 128-row tier, from 513 sized tokens) return MXFP8 rows in a pool with fp8_return
 FP8_RETURN_BM = 128
 
-# 64-row-tier MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us zipf-like, +3 uniform
+# 64-row MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us decode popularity, +3 uniform
 MIX_FROM = 511
 
 
