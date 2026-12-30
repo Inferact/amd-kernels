@@ -58,8 +58,8 @@ def _mxfp8_return(bm: int, n_tokens: int) -> bool:
 # 64-row MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us decode popularity, +3 uniform
 MIX_FROM = 511
 
-# tile-major XCD runs from this many sized tokens (8 ranks, epr 49): sized 512 -0.4..-2.1 us, sized 128-480 -0.2..+0.6
-TILE_MAJOR_FROM = 511
+# tile-major XCD runs in the 128-row tier only: in the 64-row tier (sized 512) it lost up to 4 us under uniform routing
+TILE_MAJOR_FROM = DISPATCH[-2][0] + 1
 
 
 def _tile_major(n_tokens: int) -> bool:

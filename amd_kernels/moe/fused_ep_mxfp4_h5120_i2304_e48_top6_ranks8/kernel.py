@@ -1605,9 +1605,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
     expert; ``retfp8``: the routed rows return as MXFP8; ``a4``: the routed rows go out as MXFP4; ``mix`` (64-row tier,
     MXFP4 rows): experts with more than 64 rows in 128-row blocks; ``a4g2`` (MXFP4 rows): the routed GEMM1 writes
-    MXFP4 activations and the routed GEMM2 runs FP4 x FP4; ``tile_major`` (64- and 128-row tiers): an expert's tiles in
-    its XCD run column tile by column tile; ``early_claims`` (blocks below ``LATE_CLAIM_BM`` rows): every record slot
-    is claimed at once; module docstring)."""
+    MXFP4 activations and the routed GEMM2 runs FP4 x FP4; ``tile_major`` (blocks of 64 rows or more; the host's
+    128-row tier): an expert's tiles in its XCD run column tile by column tile; ``early_claims`` (blocks below
+    ``LATE_CLAIM_BM`` rows): every record slot is claimed at once; module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
     assert not tile_major or bm >= 64
     assert not a4g2 or a4

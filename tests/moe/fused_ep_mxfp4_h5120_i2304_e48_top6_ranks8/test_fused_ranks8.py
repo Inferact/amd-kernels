@@ -561,12 +561,12 @@ def test_ranks8_mixed_blocks_bitwise():
                   timeout=1800)
 
 
-TILE_MAJOR_CASES = [("skew", [432] * WORLD), ("hot", [600, 0, 5, 300, 64, 1, 128, 33]), ("skew", [1024] * WORLD)]
+TILE_MAJOR_CASES = [("skew", [600] * WORLD), ("hot", [600, 0, 5, 300, 64, 1, 128, 33]), ("skew", [1024] * WORLD)]
 
 
 def test_ranks8_tile_major_bitwise():
     # tile-major against block-major XCD runs (TILE_MAJOR_FROM above every sized count): the default pool (MXFP8 rows,
-    # bf16 return) on 64-row calls sized for 512 tokens and on the 128-row tier
+    # bf16 return) in the 128-row tier
     run_on_8_gpus(threshold_worker, TILE_MAJOR_CASES, "TILE_MAJOR_FROM", "tile_major", {}, timeout=1800)
 
 

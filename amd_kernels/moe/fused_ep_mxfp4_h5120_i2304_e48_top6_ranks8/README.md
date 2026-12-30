@@ -33,27 +33,27 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 - `ExpertWeights.from_row_major`: one layer's local experts (and its FP8 shared expert) in the kernel layouts.
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective); calling it runs a layer.
 - `ExpertParallel.warm_up`: compiles every variant (a collective, before capture).
-- `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.DISPATCH` / `host.sized_tokens` pick the
-  tile tier by token count.
+- `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.DISPATCH` picks the tile tier by tokens.
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert, MXFP4 rows, MXFP8 return, `fp4_gemm2`, rows hint =
-T, graph replay over 40 weight sets, us per call (max over ranks), two alternating runs per arm; popularity =
-DeepSeek-V4.1-Flash decode expert counts. Cells: block-major XCD runs and every GEMM2 tile retiring at its tail /
-tile-major runs from `host.TILE_MAJOR_FROM` sized tokens and the 128-row tier's late retire (`kernel.DRET_BM`).
+8 x MI355X, epr 49 (EPLB placement), shared expert, MXFP4 rows, MXFP8 return, `fp4_gemm2`, hint = T, us per call (max
+over ranks); popularity: decode expert counts; uniform / zipf 1.2 / hot: the in-repo benchmark (A B B A). Cells: 128-row
+tier block-major, tiles retiring at their tail / tile-major, late retire (64-row tier unchanged).
 
-| T per rank | 336 | 432 | 510 | 612 | 720 | 1024 |
-|---|---|---|---|---|---|---|
-| popularity | 203.4 / 202.9 | 223.1 / 221.8 | 239.6 / 237.5 | 258.6 / 254.5 | 282.5 / 276.0 | 344.6 / 333.2 |
+| T per rank | 612 | 720 | 1024 |
+|---|---|---|---|
+| popularity | 258.6 / 254.5 | 282.5 / 276.0 | 344.6 / 333.2 |
+| uniform | - | 269.1 / 266.8 | 347.0 / 339.3 |
+| zipf 1.2 | - | 486.1 / 474.3 | 615.9 / 597.3 |
+| hot | - | 1095.2 / 1034.4 | 1507.2 / 1434.9 |
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 336,432,510,612,720,1024 --fp4-dispatch --fp8-return --fp4-gemm2 --early-claims
+    --shared --hint 1 --epr 49 --tokens 612,720,1024 --fp4-dispatch --fp8-return --fp4-gemm2
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 

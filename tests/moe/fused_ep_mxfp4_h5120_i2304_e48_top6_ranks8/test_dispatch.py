@@ -179,12 +179,14 @@ def _option_ids(options):
 
 @pytest.mark.parametrize("options", _option_sets(), ids=_option_ids)
 def test_tile_major_from_tile_major_from(compiled, options):
-    # every pool, the default one included: calls sized for TILE_MAJOR_FROM tokens and more run tile-major XCD runs
+    # every pool, the default one included: calls of the 128-row tier (from TILE_MAJOR_FROM) run tile-major XCD runs
     ep = _pool(**options)
     for m, hint in itertools.product(EDGES, HINTS):
         sized = host.sized_tokens(m, hint)
         assert _call(compiled, ep, m, hint).get("tile_major", False) == (sized >= host.TILE_MAJOR_FROM), (m, hint)
-    assert _call(compiled, ep, 1, 511).get("tile_major") and "tile_major" not in _call(compiled, ep, 1, 510)
+    assert _call(compiled, ep, 1, 513).get("tile_major") and "tile_major" not in _call(compiled, ep, 1, 512)
+    assert host.config_for(host.TILE_MAJOR_FROM)[0] == host.DISPATCH[-1][1][0]  # the 128-row tier only
+    assert host.config_for(host.TILE_MAJOR_FROM - 1)[0] < host.DISPATCH[-1][1][0]
 
 
 def test_late_retire_is_the_128_row_tier():
