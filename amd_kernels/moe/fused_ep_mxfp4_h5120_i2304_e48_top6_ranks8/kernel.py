@@ -27,7 +27,8 @@ owns the run of blocks ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then
 serves an expert's weights to all of its blocks; a workgroup claims its next item of the own queue while it runs the
 current one, except the queue's last ``SYNC_TAIL`` items, which it claims when the current item ends (left unclaimed,
 they stay available to the workgroups of an XCD whose queue ran dry); a workgroup whose own queue is empty takes from
-the queue with the most items left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
+the queue with the most items left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one
+global queue, so a started
 workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
 finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 8-wave
@@ -53,7 +54,8 @@ back, between the run's GEMM1 and routed GEMM2 tiles), so every FP8 w2 column ti
 shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
 rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
 
-MXFP8 return (``compile_fused(retfp8=True)``, the 128-row tier of ``ExpertParallel(fp8_return=True)``): a GEMM2 tile
+MXFP8 return (``compile_fused(retfp8=True)``, the calls of ``ExpertParallel(fp8_return=True)`` in the 128-row tier and
+the 64-row calls from ``host.FP8_RETURN_FROM`` sized tokens): a GEMM2 tile
 quantizes its route-weighted bf16 rows to MXFP8 (e4m3 with one e8m0 per 32 columns, from four lanes' amax) and returns
 8 code bytes per lane into the ``slots8`` inbox of the token's rank (the e8m0 bytes of 128 columns from the first lane
 of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch stores its epoch + 1 into ``CTL_RF8`` of
@@ -72,6 +74,14 @@ rank must pass the same hint: the dispatch stores its epoch + 1 into ``CTL_RF4``
 MXFP4 call traps (``s_trap``) after the arrival wait when some rank's call did not send MXFP4 rows, instead of reading
 rows of the other format. The scale rule and the e2m1 rounding follow ROCm/aiter's MXFP4 quantization
 (``per_1x32_mx_quant``), the one its MegaMoE a4w4 dispatch uses.
+
+Mixed blocks (``compile_fused(mix=True)``, the 64-row tier's calls with MXFP4 rows from ``host.MIX_FROM`` sized
+tokens): a GEMM1 item costs about the same full or partial (its K loop is latency-bound), so a routed expert with more
+than 64 rows gets 128-row blocks, run by the 128-row tier's tile bodies (``MIX_CFG``), and pays half the items and
+weight reads; the other experts and the shared expert keep 64-row blocks. The plan stores each expert's first 16-row
+unit of the GEMM2 operand scratch (``UNITS``), and an item picks its body by its expert's row count. The 64-row bodies
+then take the thread id from an opaque copy (``MIX_TID``), so that neither body set holds hoisted lane offsets over the
+other (with the plain one the launch spills 6-12 VGPRs).
 
 Limit (uniform routing, ``AKR_EP_TRACE=1`` phases): up to 192 tokens per rank the HBM weight stream binds (87-94 % of
 the measured 7.15 TB/s inside the GEMM loops, 71-77 % over the call: arrival, tail and the first tile leave HBM idle);
@@ -127,15 +137,11 @@ ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every ran
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
 ROW_SKIP = 128  # tiles of at least this many rows skip the MFMAs of their 16-row tiles without rows (no gain below)
 TILE_TID = 128  # tiles of at least this many rows take the thread id from an opaque copy (removes their spills)
-SYNC_TAIL = 128  # per-XCD queues: the own queue's last items are claimed when the current item ends (8 ranks, epr 49:
-# 128-row tier -4.7..-7.0 us per call at 576-1024 tokens; 64-row tier 64 / 256 / all slower)
+SYNC_TAIL = 128  # per-XCD queues' items claimed late (module docstring); 64 / 256 / all late measured slower (8 ranks)
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
-# a mixed launch (``compile_fused(mix=True)``, 64-row tier, MXFP4 rows): a routed expert with more than 64 rows gets
-# 128-row blocks, run by the 128-row tier's bodies (MIX_CFG); the 64-row bodies then take the opaque thread id (MIX_TID),
-# so that neither body set holds hoisted lane offsets over the other (with the plain one the kernel spills 6-12 VGPRs)
-MIX_CFG = dict(kw=1, pf1=2, ni=2, nb1=3, pf2=3, nb2=3)
-MIX_TID = 64
+MIX_CFG = dict(kw=1, pf1=2, ni=2, nb1=3, pf2=3, nb2=3)  # mixed blocks (module docstring): the 128-row bodies' tiles
+MIX_TID = 64  # mixed blocks: TILE_TID of the 64-row bodies (with the plain thread id the launch spills 6-12 VGPRs)
 UNITS = 1024  # (mixed launch) byte offset in the plan region of LDS: per plan expert its first 16-row unit of the
 # operand scratch (in PLAN_IDS' space: the dispatch is over)
 LATE_CLAIM = 160  # from this many tokens the late claim (module docstring) in tiers of blocks >= LATE_CLAIM_BM rows
@@ -1933,13 +1939,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     else:
                         if const_expr(mix):
                             if big:
-                                g1b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
-                                    ready)
+                                g1b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S,
+                                    rows, ready)
                             else:
-                                g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
-                                   ready)
+                                g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S,
+                                   rows, ready)
                         else:
-                            g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
+                            g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
+                               ready)
                 else:
                     if sh:
                         g2s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,

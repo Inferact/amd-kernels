@@ -46,9 +46,7 @@ def sized_tokens(m: int, rows_hint=None) -> int:
 
 # blocks of this many rows (the 128-row tier, from 513 sized tokens) return MXFP8 rows in a pool with fp8_return
 FP8_RETURN_BM = 128
-# and the 64-row tier's calls from this many sized tokens (MAX_TOKENS + 1: none): at 336 / 432 / 512 tokens per rank
-# (sized 512, mixed blocks) 4.8 / 8.0 / 10.5 us faster per call (8 ranks, epr 49, the model's decode expert
-# popularity); below (sized 480 at 240 tokens, 320 at 160, 240 at 120) -0.2 / +0.6 / +0.7 us
+# and 64-row calls sized for this many tokens or more (8 ranks, epr 49, MXFP4 rows): sized 512 -5..-11 us, 240-480 +-1
 FP8_RETURN_FROM = 511
 
 
@@ -57,10 +55,7 @@ def _mxfp8_return(bm: int, n_tokens: int) -> bool:
     ``fp8_return``; the combine reads MXFP8 only when every rank's call does)."""
     return bm >= FP8_RETURN_BM or (bm == 64 and n_tokens >= FP8_RETURN_FROM)
 
-# from this many sized tokens (``sized_tokens``) a 64-row-tier call with MXFP4 rows runs the experts with more than 64
-# rows in 128-row blocks (``compile_fused(mix=True)``). 8 ranks, epr 49, the model's decode expert popularity: 4.3 /
-# 7.2 / 10.8 us faster per call at 336 / 432 / 512 tokens per rank (sized 512); uniform routing +3.2 us at 336, -0.4
-# at 432. At 240 tokens (sized 480) the 64-row blocks alone are as fast or faster
+# 64-row-tier MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us zipf-like, +3 uniform
 MIX_FROM = 511
 
 
@@ -241,8 +236,9 @@ class ExpertParallel:
     the global experts ``48 r`` .. ``48 r + 47``. ``shared_expert``: calls may also run the layer's shared expert
     (weights with ``ExpertWeights.shared_expert``, at most ``NE_MAX - 1`` local experts); the pool then holds one more
     inbox row per token in every call and takes MXFP8 rows only. ``fp8_return`` (experimental, the same on every rank):
-    calls in the 128-row tier return the routed rows as MXFP8 (``reference.ep_reference(mxfp8_return=True)``); the
-    pool then holds an MXFP8 inbox too. ``fp4_dispatch`` (experimental, the same on every rank): calls with a
+    calls in the 128-row tier, and 64-row calls from ``FP8_RETURN_FROM`` sized tokens, return the routed rows as MXFP8
+    (``reference.ep_reference(mxfp8_return=True)``); the pool then holds an MXFP8 inbox too. ``fp4_dispatch``
+    (experimental, the same on every rank): calls with a
     ``rows_hint`` above ``FP4_DISPATCH_HINT`` send the routed rows as MXFP4, quantized from the input
     (``reference.ep_reference(mxfp4_dispatch=True)``); the shared expert keeps the MXFP8 rows. Every rank must pass
     the same ``rows_hint`` to a call: ranks on both sides of the bound would read each other's rows in the wrong

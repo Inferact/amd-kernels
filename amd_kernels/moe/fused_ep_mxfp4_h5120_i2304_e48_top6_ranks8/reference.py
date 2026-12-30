@@ -19,7 +19,8 @@ saturating) of ``act * 2^(127 - e8m0)``; ``slot = bf16(w_route * (q @ w2[e].T))`
 slots in slot order, fp32)``. The kernels accumulate in another order, so a bf16 slot or a code of ``act`` may differ
 near a rounding tie (4 % of the slots differ in one bf16 ulp): the tests bound the cosine over the output >= 0.99999
 (each row >= 0.9999) and check two runs, and a graph replay, bit for bit. ``ExpertParallel(fp8_return=True)`` returns
-the routed slots of the 128-row tier as MXFP8 (``ep_reference(mxfp8_return=True)``: each bf16 slot quantized as
+the routed slots of the 128-row tier, and of the 64-row calls from ``host.FP8_RETURN_FROM`` sized tokens, as MXFP8
+(``ep_reference(mxfp8_return=True)``: each bf16 slot quantized as
 ``quantize_mxfp8`` and back before the sum; a slot near an MXFP8 rounding tie may differ in one e4m3 code: the tests
 bound the cosine >= 0.99995, each row >= 0.9995). ``ExpertParallel(fp4_dispatch=True)`` sends the routed rows of
 its calls above ``host.FP4_DISPATCH_HINT`` as MXFP4 (``ep_reference(mxfp4_dispatch=True)``: the routed experts take
