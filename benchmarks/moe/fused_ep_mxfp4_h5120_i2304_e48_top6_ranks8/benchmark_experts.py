@@ -103,6 +103,7 @@ def main():
     parser.add_argument("--epr", type=int, default=EPR, help="local experts per rank")
     parser.add_argument("--fp8-return", action="store_true", help="ExpertParallel(fp8_return=True)")
     parser.add_argument("--fp4-dispatch", action="store_true", help="ExpertParallel(fp4_dispatch=True)")
+    parser.add_argument("--early-claims", action="store_true", help="ExpertParallel(early_claims=True)")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     rank, world, local = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
@@ -114,7 +115,7 @@ def main():
 
     w = make_weights(rank, dev, args.shared, args.epr)
     ep = ExpertParallel(rank, world, dist.group.WORLD, dev, epr=args.epr, shared_expert=args.shared,
-                        fp8_return=args.fp8_return, fp4_dispatch=args.fp4_dispatch)
+                        fp8_return=args.fp8_return, fp4_dispatch=args.fp4_dispatch, early_claims=args.early_claims)
     args.mxfp8 = args.mxfp8 or args.shared
     scenarios = [(str(t), [t] * world) for t in map(int, args.tokens.split(",")) if t]
     for t in [int(v) for v in args.imb_tokens.split(",") if v]:
