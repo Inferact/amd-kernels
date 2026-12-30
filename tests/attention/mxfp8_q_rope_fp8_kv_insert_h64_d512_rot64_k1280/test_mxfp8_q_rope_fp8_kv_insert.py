@@ -27,10 +27,10 @@ BS = 32
 CS_ROWS = 8192
 # every launch plan and its edges: 128x128 top halves to 128 rows, 128x256 to 256, 256x256 to 512, 128x256 in three
 # rounds to 768, 256x256 in two rounds above; prefill steps (many rounds, a partial last M tile)
-ROWS = (1, 16, 31, 64, 255, 256, 257, 324, 432, 512, 513, 576, 612, 640, 641, 666, 720, 768, 769, 1024, 2049, 8192,
-        15744, 16385)
-# the one-round plan edges (128 / 129, 256 / 257, 512 / 513 rows) and multi-round launches
-EDGE_ROWS = (1, 128, 129, 256, 257, 288, 512, 513, 666, 1024)
+ROWS = (1, 16, 31, 64, 255, 256, 257, 324, 432, 512, 513, 576, 612, 640, 641, 666, 720, 768, 769, 1024, 1025, 2049,
+        8192, 15744, 16384, 16385, 32768)
+# the one-round plan edges (128 / 129, 256 / 257, 512 / 513 rows) and multi-round launches (row-major from 1025)
+EDGE_ROWS = (1, 128, 129, 256, 257, 288, 512, 513, 666, 1024, 2049)
 REPEAT_ROWS = (324, 384, 432, 512, 576, 612, 640, 666, 720, 768)
 F8 = torch.float8_e4m3fn
 
@@ -239,6 +239,43 @@ def test_one_round_launches_at_most_512_rows():
     for m, ((tiles, top, bs, one_round, *_), side) in launch_keys((1, 128, 129, 256, 257, 512, 513, 768, 1024)).items():
         assert one_round == (m <= 512) and side == (1 if m <= 512 else m * H * 64), (m, one_round, side)
         assert (tiles, top) == (plan(m).tiles, plan(m).top) and bs == BS
+
+
+def test_row_major_at_1025_to_16384_rows():
+    """Host only: multi-round launches of 1025-16384 rows walk the tiles row-major, every other launch keeps the XCD
+    remap (one-round launches included)."""
+    keys = launch_keys((1, 512, 513, 1024, 1025, 2048, 16384, 16385, 32768))
+    for m, ((tiles, top, bs, one_round, xcd_remap), _) in keys.items():
+        assert xcd_remap == (not 1025 <= m <= 16384), (m, xcd_remap)
+
+
+def test_entry_rows_end_at_the_package_limit():
+    from amd_kernels.attention.mxfp8_q_rope_fp8_kv_insert_common.host import _ROWS
+    from amd_kernels.attention.mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280.host import MAX_ROWS
+
+    assert max(hi for _, hi in _ROWS.spans) == MAX_ROWS and MAX_ROWS * H * D < 2**31
+
+
+@torch.inference_mode()
+def test_blocker_declines_what_the_kernel_would_misread(weight):
+    """The entry's blocker serves the call as the tests make it and declines each tensor the kernel would read as
+    raw bytes of another dtype, row count or device."""
+    from amd_kernels.attention import mxfp8_q_rope_fp8_kv_insert_blocker as blocker
+
+    m = 300
+    t = make(m)
+    q = torch.empty(m, H, D, dtype=F8, device="cuda")
+    ok = dict(codes=t["codes"], scale=t["scale"], weight=weight.shuffled, weight_scale=weight.scale, kv=t["kv"],
+              q_fp8=q, kv_cache=t["cache"], slot_mapping=t["slots"], positions=t["pos"], cos_sin_cache=t["cs"])
+    assert blocker(**ok) is None
+    bad = dict(q_fp8=torch.empty(m, H, D, dtype=torch.bfloat16, device="cuda"), kv=t["kv"].float(),
+               weight=torch.empty(N, K, dtype=torch.bfloat16, device="cuda"), positions=t["pos"][: m - 1],
+               slot_mapping=t["slots"].int(), cos_sin_cache=t["cs"].bfloat16())
+    bad["kv_rows"] = ("kv", torch.cat([t["kv"], t["kv"][:1]]))
+    bad["cpu"] = ("kv", t["kv"].cpu())
+    for name, v in bad.items():
+        key, v = v if isinstance(v, tuple) else (name, v)
+        assert blocker(**{**ok, key: v}) is not None, name
 
 
 def test_plan_covers_the_rows():

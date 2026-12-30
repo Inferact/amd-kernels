@@ -2,7 +2,8 @@
 
 ## What it does
 
-The query side of an MLA decode layer from the norm's MXFP8 rows to the sparse attention's inputs, in one launch:
+The query side of an MLA layer (decode and prefill steps, up to 32768 rows) from the norm's MXFP8 rows to the sparse
+attention's inputs, in one launch:
 `q = codes @ W^T` (W [32768, 1280] = 64 heads x 512, E4M3 with E8M0 scales), rounded to bf16, then GPT-J RoPE on dims
 448..511 of each head, times the query scale inverse, e4m3 (saturating at +-448); and the KV row's RoPE + e4m3 insert
 into the sliding-window cache `[pages, block, 512]` at its slot (slot < 0 skips). The 4-wave MXFP8 GEMM of
@@ -33,11 +34,6 @@ from 1024 rows). Served chain: the bf16 MXFP8 GEMM vLLM runs on the same codes, 
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | entry | 12.45 | 13.04 | 16.52 | 17.31 | 22.47 | 23.14 | 23.48 | 24.18 | 40.46 | 49.62 | 90.33 | 168.64 | 331.01 | 638.97 | 661.57 |
 | served | 15.76 | 18.39 | 22.75 | 26.67 | 27.39 | 31.25 | 35.27 | 38.01 | 52.53 | 66.67 | 121.35 | 230.78 | 450.83 | 857.77 | 890.91 |
-
-Above one round the RoPE columns go through the side buffer and each workgroup's tail (~50 us at 15744 rows,
-bandwidth-bound: issuing the next tile's positions early does not shorten it); applying the RoPE on the read side for
-every tile, as a one-round launch does, would remove it but needs ~70 more VGPRs per RoPE quadrant than the
-persistent pipeline has free (212 + 256 accumulators of 512).
 
 The code stores are non-temporal. Above 512 rows the RoPE columns and the KV insert after the last tile cost about what
 a separate launch for them costs, and save its launch boundary. At 257-512 rows the 256x256 tile computes up to 512

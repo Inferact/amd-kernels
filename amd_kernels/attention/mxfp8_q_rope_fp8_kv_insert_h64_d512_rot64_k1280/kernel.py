@@ -19,6 +19,11 @@ A launch of at most ``GRID_MAX`` work items (``one_round``: one tile per workgro
 and no tail: its last two K-steps load no next tile but the positions (step K - 2) and cos / sin (step K - 1) of the
 RoPE quadrants' rows and each wave's KV row (``KvRowEarly``); after the K loop the RoPE is applied on the read side of
 the LDS transpose, with the same arithmetic on the same bf16 values, and each wave inserts its KV row.
+
+Above one round the tail stays (~50 us at 15744 rows): it is bandwidth-bound (loading the next tile's positions early
+does not shorten it), and the read-side RoPE of every tile needs ~70 VGPRs per RoPE quadrant more than the
+persistent pipeline has free (212 VGPRs + 256 accumulators of 512). Launches of more than one round walk the tiles
+row-major (``xcd_remap=False``) where that measured faster (``host.ROW_MAJOR_ROWS``).
 """
 
 import flydsl.compiler as flyc
