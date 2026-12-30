@@ -12,8 +12,8 @@ _SEAM = Routes("mhc_post_pre_rmsnorm", {(4, 5120): "amd_kernels.norm.mhc_post_pr
 _TAIL = Routes("mhc_post_collapse_rmsnorm", {(4, 5120): "amd_kernels.norm.mhc_post_collapse_rmsnorm_h5120"}, _NAMES)
 _FINISH = Routes("mhc_gate_finish", {(4, 5120): "amd_kernels.norm.mhc_gate_finish_rmsnorm_h5120"}, _NAMES)
 MHC_MAX_ROWS = 4096  # rows per call of the mHC entries
-# rows at which the seam (with its MXFP8 output and the next GEMM) beat AITER's MXFP8 mega-mHC seam on MI355X
-# (vLLM DeepSeek-V4.1 DEP8 routes: ties at 289-384, AITER ahead from 385 rows)
+# rows at which the seam (with its MXFP8 output and the next GEMM) beat the caller's other path on MI355X
+# (vLLM DeepSeek-V4.1 DEP8 routes: ties at 289-384, the other path ahead from 385 rows)
 _SEAM_ROWS = Rows((1, 288))
 
 
@@ -50,8 +50,8 @@ def _nopost_pre(rows: int, sublayer_out, pre_mix) -> str | None:
 def mhc_post_pre_rmsnorm_blocker(residual, fn_packed=None, hc_scale=None, hc_base=None, norm_weight=None, *,
                                  aux_mean: bool = False, sublayer_out=None, pre_mix=None,
                                  **kwargs) -> str | None:  # fmt: skip
-    """None when a package serves the mHC seam of ``residual`` [rows, streams, hidden] bf16 and beats AITER's seam at
-    its row count (the variant that also emits the streams' mean, ``aux_mean``, wins at any row count). Declines the
+    """None when a package serves the mHC seam of ``residual`` [rows, streams, hidden] bf16 and is the faster path at
+    its row count (the variant that also emits the streams' mean, ``aux_mean``, at any row count). Declines the
     no-post call (no ``sublayer_out``) with a carried pre gate (``pre_mix`` given; without it the collapse is stream 0)
     above ``_NOPOST_PRE_MAX_ROWS`` rows, where it does not repeat bitwise."""
     return first(_seam(residual), _nopost_pre(residual.shape[0], sublayer_out, pre_mix),
