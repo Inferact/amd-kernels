@@ -30,8 +30,8 @@ chain: the bf16 MXFP8 GEMM vLLM runs on the same codes, then `rope_fp8_kv_insert
 
 | Rows | 96 | 128 | 192 | 256 | 288 | 384 | 441 | 512 | 666 |
 |---|---|---|---|---|---|---|---|---|---|
-| entry | 12.45 | 13.04 | 16.52 | 17.31 | 22.47 | 23.14 | 23.48 | 24.18 | 40.46 |
-| served | 15.76 | 18.39 | 22.75 | 26.67 | 27.39 | 31.25 | 35.27 | 38.01 | 52.53 |
+| entry | 12.49 | 12.95 | 16.26 | 17.15 | 21.88 | 22.64 | 23.18 | 24.18 | 39.92 |
+| served | 15.80 | 18.63 | 22.57 | 25.95 | 27.24 | 30.88 | 33.66 | 36.16 | 52.46 |
 
 The code stores are non-temporal. Above 512 rows the RoPE columns and the KV insert after the last tile cost about what
 a separate launch for them costs, and save its launch boundary. At 257-512 rows the 256x256 tile computes up to 512
