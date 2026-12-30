@@ -75,7 +75,9 @@ FP4_DISPATCH_HINT = DISPATCH[3][0]
 # ExpertParallel(reg_epilogue=True): the register MXFP8 return epilogue, in the 64-row tier (8 ranks, epr 49, the
 # 128-row tier: +9..+25 us hot, +1..+6 Zipf 1.2, with and without fp4_gemm2)
 REG_EPILOGUE = True
-RECORD_DECODE = True  # ExpertParallel(record_decode=True): the one-record item decode
+# ExpertParallel(record_decode=True): the one-record item decode, in the 64-row tier (the 128-row tier's calls with
+# the shared expert: +2..+6 us under every routing, +2.0..+2.6 under the decode popularity)
+RECORD_DECODE = True
 # fp4_gemm2: the 128-row tier's GEMM2 ring stages, in the LDS of 3 MXFP8 ones (8 ranks, epr 49: -1 us at 612-720 tokens)
 A4G2_NB2_128 = 6
 
@@ -273,8 +275,8 @@ class ExpertParallel:
     popularity, slower when one rank receives every route. ``reg_epilogue`` (with ``fp8_return``): the 64-row tier's
     calls with MXFP4 rows that return MXFP8 rows quantize them from the GEMM2 accumulators and store whole rows
     (``compile_fused(reg_epi=True)``; the same bytes).
-    ``record_decode`` (the 64- and 128-row tiers' calls with MXFP4 rows): the work loop decodes an item from one LDS
-    record per expert (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default.
+    ``record_decode`` (the 64-row tier's calls with MXFP4 rows): the work loop decodes an item from one LDS record per
+    expert (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default.
     ``early_claims`` (rank-local): the 64-row tier's calls claim every record slot at once instead of once the route's
     rows are acknowledged (``compile_fused(early_claims=True)``; the same outputs): faster under uniform routing,
     slower under skewed routing. ``mixed_blocks`` (with ``fp4_dispatch``, the same on every rank): the 64-row tier's
@@ -387,7 +389,7 @@ class ExpertParallel:
             kwargs["retfp8"] = True
             if self.reg_epilogue and bm == 64 and self.fp4_dispatch and _fp4_call(rows_hint):  # REG_EPILOGUE
                 kwargs["reg_epi"] = True
-        if self.record_decode and bm >= 64 and self.fp4_dispatch and _fp4_call(rows_hint):  # as reg_epilogue
+        if self.record_decode and bm == 64 and self.fp4_dispatch and _fp4_call(rows_hint):  # RECORD_DECODE
             kwargs["dec_rec"] = True
         if _tile_major(sized):
             kwargs["tile_major"] = True

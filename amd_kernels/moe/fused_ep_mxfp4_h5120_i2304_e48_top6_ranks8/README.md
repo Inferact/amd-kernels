@@ -28,7 +28,7 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   keeps MXFP8. Rank-local. Validate the model's accuracy before use.
 - `shared_split` (with `shared_expert`, 128-row tier, rank-local): the shared GEMM2 tiles over the 8 XCD queues.
 - `reg_epilogue` (with `fp8_return`; 64-row tier, MXFP4 rows): MXFP8 return rows quantized from the accumulators.
-  `record_decode` (64- / 128-row tiers, MXFP4 rows): an item's expert from one LDS record. Rank-local, bitwise equal.
+  `record_decode` (64-row tier, MXFP4 rows): an item's expert from one LDS record. Both rank-local, bitwise equal.
 - `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
 - `mixed_blocks` (with `fp4_dispatch`, 64-row tier from `host.MIX_FROM`): experts above 64 rows in 128-row blocks.
 
@@ -40,20 +40,20 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 (EPLB placement), shared expert, MXFP8 return, MXFP4 rows, `fp4_gemm2`, hint = T, us per call (max
-over ranks), popularity routing. Cells: without / with `reg_epilogue` + `record_decode` (72-240: `record_decode` only).
+8 x MI355X, epr 49 (EPLB), shared expert, MXFP8 return, MXFP4 rows, `fp4_gemm2`, hint = T, us per call (max over ranks),
+decode popularity. Cells: without / with both options; served: `mixed_blocks`, `early_claims`, `shared_split` on too.
 
-| T per rank | 72 | 240 | 420 | 612 | 720 | 1024 |
-|---|---|---|---|---|---|---|
-| popularity | 148.0 / 147.8 | 188.8 / 187.7 | 221.9 / 219.6 | 255.4 / 253.4 | 277.4 / 276.4 | 335.2 / 336.1 |
+| T per rank | 240 | 336 | 432 | 512 |
+|---|---|---|---|---|
+| alone | 189.1 / 188.3 | 215.0 / 215.7 | 238.4 / 239.1 | 261.2 / 261.9 |
+| served | 186.2 / 185.8 | 203.0 / 202.0 | 222.2 / 220.9 | 238.9 / 237.5 |
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py \
-    --mxfp8 --shared --hint 1 --epr 49 --tokens 72,240,420,612,720,1024 --fp4-dispatch --fp8-return --fp4-gemm2 \
-    --reg-epilogue --record-decode --early-claims
+torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --shared \
+    --hint 1 --epr 49 --tokens 240,336,432,512 --fp4-dispatch --fp8-return --fp4-gemm2 --reg-epilogue --record-decode
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
