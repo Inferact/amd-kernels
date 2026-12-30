@@ -36,6 +36,9 @@ def test_blocker_of_the_all_experts_package():
     assert "every expert" in moe.expert_routing_blocker(x, w, b, 8, expert_offset=32)
     assert "sort" in moe.prepare_expert_routing(w, b, 8, sort=False)
     assert "every expert" in moe.prepare_expert_routing(w, b, 8, expert_offset=32)
+    assert moe.expert_routing_blocker(x, w, b, 8, block_m=16) is None
+    assert "8-row blocks" in moe.expert_routing_blocker(x, w, b, 8, block_m=8)
+    assert "contiguous" in moe.expert_routing_blocker(meta(6144, 64).t(), w, b, 8)
 
 
 @pytest.mark.parametrize("hidden", (6144, 8192))
@@ -44,7 +47,8 @@ def test_prepare_declines_a_gate_no_package_takes(hidden):
     x, bias = torch.zeros(16, hidden, dtype=torch.bfloat16), torch.zeros(256)
     fp32, bf16 = torch.rand(256, hidden), torch.rand(256, hidden, dtype=torch.bfloat16)
     for w, b, reason in ((fp32, bias, "weight must be bf16"), (bf16, bias.bfloat16(), "bias must be fp32"),
-                         (bf16, bias[:128], "fp32 [256]")):
+                         (bf16, bias[:128], "fp32 [256]"), (bf16, None, "bias"), (bf16, bias.to("meta"), "device"),
+                         (bf16, torch.zeros(512)[::2], "contiguous"), (bf16.t().contiguous().t(), bias, "contiguous")):
         before = w.clone()
         assert reason in moe.prepare_expert_routing(w, b, 8, in_place=True)
         assert reason in moe.expert_routing_blocker(x, w, b, 8)

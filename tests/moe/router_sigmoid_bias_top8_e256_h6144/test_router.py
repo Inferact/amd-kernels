@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The all-experts routing launch against ``reference.py``: every row count of its tiers, both row blocks, rows that
-grow and shrink in a tier, repeated calls and CUDA-graph replay on refreshed rows, and the family's prepared handle."""
+grow and shrink in a tier, padding, tied and NaN rows, repeated calls and CUDA-graph replay on refreshed rows, and the
+family's prepared handle."""
 import pytest
 import torch
 
@@ -69,11 +70,12 @@ def check(r, x, w, bias):
     got = r.sorted_scales.view(-1)[scale_index(route_row)]
     assert torch.equal(got, scales.repeat_interleave(8, 0))
     # nothing past the valid rows is written
-    assert (r.ids[v:].view(torch.uint8) == 0xA5).all() and (r.weights[v:].view(torch.uint8) == 0xA5).all()
+    for f, end in (("ids", v), ("weights", v), ("block_experts", v // r.block_m)):
+        assert (getattr(r, f)[end:].view(torch.uint8) == 0xA5).all(), f
     written = torch.zeros(r.sorted_scales.numel(), dtype=torch.bool, device=x.device)
     written[scale_index(route_row).reshape(-1)] = True
     assert (r.sorted_scales.view(-1)[~written] == 0xA5).all()
-    assert (r.accumulator.view(torch.int16) == 0).all()
+    assert r.accumulator is None or (r.accumulator.view(torch.int16) == 0).all()
 
 
 @pytest.mark.parametrize("block_m", (16, 32))
@@ -84,6 +86,45 @@ def test_matches_reference(gate, n, block_m):
         x = make_x(n, seed, norm)
         out = fill(make_routing(n, x.device, block_m))
         check(router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=out), x, w, bias)
+
+
+@pytest.mark.parametrize("block_m", (16, 32))
+@pytest.mark.parametrize("n", (1, 16, 17, 33, 64))
+def test_sort_without_the_accumulator(gate, n, block_m):
+    w, ws, bias, norm = gate
+    x = make_x(n, 6, norm)
+    out = fill(make_routing(n, x.device, block_m, accumulator=False))
+    check(router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=out), x, w, bias)
+
+
+@pytest.mark.parametrize("n", (3, 16, 20, 33, 64))
+def test_padding_rows_and_ties(gate, n):
+    """The last rows are zero (the padding of a CUDA graph's row count) and the bias has a few values only: choices
+    tie, and the lower ids win."""
+    w, ws, bias, norm = gate
+    bias = (bias * 20).round() / 20
+    x = make_x(n, 7, norm)
+    x[-2:] = 0
+    r = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=fill(make_routing(n, x.device)))
+    check(r, x, w, bias)
+    assert torch.equal(r.topk_ids[-2:], top8_reference(logits_reference(x, w), bias, SCALE)[1][-2:])
+
+
+@pytest.mark.parametrize("n", (4, 17, 64))
+def test_nan_row_leaves_the_others(gate, n):
+    w, ws, bias, norm = gate
+    x = make_x(n, 8, norm)
+    want = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE)
+    x[1] = float("nan")
+    r = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=fill(make_routing(n, x.device)))
+    others = torch.arange(n, device=x.device) != 1
+    for f in ("topk_weights", "topk_ids", "codes", "scales"):
+        assert torch.equal(getattr(r, f)[others], getattr(want, f)[others]), f
+    nan_ids = r.topk_ids[1].sort()[0]
+    assert (nan_ids[1:] != nan_ids[:-1]).all() and nan_ids[0] >= 0 and nan_ids[-1] < E
+    ids, _, eids, nv, _ = sort_reference(r.topk_ids, r.topk_weights, r.block_m)
+    assert torch.equal(r.num_valid, nv) and torch.equal(r.ids[:len(ids)], ids)
+    assert torch.equal(r.block_experts[:len(eids)], eids)
 
 
 def test_same_experts_for_every_token(gate):

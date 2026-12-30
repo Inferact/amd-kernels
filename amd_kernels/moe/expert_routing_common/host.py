@@ -35,9 +35,11 @@ def _blocker(key, expert_offset: int, sort: bool) -> str | None:
 def _gate_blocker(weight, bias) -> str | None:
     """Why no package takes this gate, whatever its shape key."""
     return first(
-        None if weight.dtype == torch.bfloat16 else f"{_OP}: the gate weight must be bf16",
-        None if bias.dtype == torch.float32 and bias.shape == weight.shape[:1] else
-        f"{_OP}: bias must be fp32 [{weight.shape[0]}]",
+        None if weight.dtype == torch.bfloat16 and weight.is_contiguous() else
+        f"{_OP}: the gate weight must be bf16 and contiguous",
+        None if bias is not None and bias.dtype == torch.float32 and bias.shape == weight.shape[:1]
+        and bias.is_contiguous() and bias.device == weight.device else
+        f"{_OP}: bias must be fp32 [{weight.shape[0]}], contiguous, on the gate's device",
     )
 
 
@@ -47,14 +49,16 @@ def expert_routing_shapes() -> frozenset:
 
 
 def expert_routing_blocker(x, weight, bias, top_k: int, routed_scaling_factor: float = 1.0, *, sort: bool = True,
-                           expert_offset: int = 0, **kwargs) -> str | None:
+                           expert_offset: int = 0, block_m: int | None = None, **kwargs) -> str | None:
     """None when a package routes ``x`` [rows, hidden] over the gate ``weight`` [experts, hidden] (the package's
-    load-time layout) and the fp32 correction ``bias`` [experts] at this row count (``sort``: as the call's)."""
-    if x.dim() != 2 or weight.dim() != 2 or bias.dim() != 1:
+    load-time layout) and the fp32 correction ``bias`` [experts] at this row count (keyword arguments as the call's)."""
+    if x.dim() != 2 or weight.dim() != 2 or bias is None or bias.dim() != 1:
         return f"{_OP}: x must be [rows, hidden], weight [experts, hidden], bias [experts]"
     return first(
         _blocker((x.shape[1], weight.shape[0], top_k), expert_offset, sort),
-        None if x.dtype == torch.bfloat16 else f"{_OP}: x must be bf16",
+        None if x.dtype == torch.bfloat16 and x.is_contiguous() else f"{_OP}: x must be bf16 and contiguous",
+        None if block_m is None or (x.shape[1] == 6144 and block_m in (16, 32)) else
+        f"{_OP}: no sort in {block_m}-row blocks for hidden {x.shape[1]}",
         _gate_blocker(weight, bias),
     ) or (ROWS if sort else ROWS_NO_SORT)[x.shape[1]].blocker(_OP, x.shape[0])
 
@@ -62,8 +66,7 @@ def expert_routing_blocker(x, weight, bias, top_k: int, routed_scaling_factor: f
 def expert_routing(x, weight, bias, top_k: int, routed_scaling_factor: float = 1.0, **kwargs):
     """The shape package's ``Routing`` (top-k, the rank's expert sort, MXFP8 rows); keyword arguments
     (``expert_offset``, ``out``, ``sort``: False leaves out the expert sort) as its entry."""
-    check(expert_routing_blocker(x, weight, bias, top_k, routed_scaling_factor, sort=kwargs.get("sort", True),
-                                 expert_offset=kwargs.get("expert_offset", 0)))
+    check(expert_routing_blocker(x, weight, bias, top_k, routed_scaling_factor, **kwargs))
     return _entry((x.shape[1], weight.shape[0], top_k))[1](x, weight, bias, routed_scaling_factor, **kwargs)
 
 

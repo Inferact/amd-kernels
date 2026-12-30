@@ -22,13 +22,11 @@ this package holds every expert (no `expert_offset`) and also writes the sorted 
 - Callers use `amd_kernels.moe.expert_routing` / `prepare_expert_routing`; the dispatch is in `expert_routing_common`.
 
 ## Performance
-MI355X, FlyDSL 0.5.5, standalone graph replay, 106 cold gate copies, a checkpoint's gate; median us a call. Baseline: the launches the
-server runs in its place (gate GEMM, top-8, expert sort, quant with the scale sort).
+MI355X, FlyDSL 0.5.5, standalone graph replay, 106 cold gate copies, random gate and rows; median us a call.
 
 | n | 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32 | 48 | 64 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| baseline | 15.4 | 17.5 | 18.5 | 18.6 | 19.3 | 19.7 | 22.8 | 23.6 | 30.2 | 30.2 |
-| this | 8.0 | 8.3 | 8.5 | 9.3 | 9.8 | 10.1 | 10.6 | 10.8 | 12.2 | 12.9 |
+| us | 8.0 | 8.3 | 8.4 | 9.3 | 9.8 | 10.1 | 10.5 | 10.9 | 12.1 | 13.1 |
 
 ## Tests
 ```bash
