@@ -540,8 +540,8 @@ def threshold_worker(rank, errors, cases, name, keyword, options):
 def test_ranks8_mixed_blocks_bitwise():
     # 64-row calls sized for 511-512 tokens on every rank (several 64-row blocks per hot expert), with the shared expert
     cases = [("skew", [432] * WORLD), ("hot", [511, 0, 5, 300, 64, 1, 128, 33]), ("uniform", [512] * WORLD)]
-    run_on_8_gpus(threshold_worker, cases, "MIX_FROM", "mix", {"shared_expert": True, "fp4_dispatch": True},
-                  timeout=1800)
+    run_on_8_gpus(threshold_worker, cases, "MIX_FROM", "mix",
+                  {"shared_expert": True, "fp4_dispatch": True, "mixed_blocks": True}, timeout=1800)
 
 
 def _seed_epoch(ep, calls):
