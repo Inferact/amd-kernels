@@ -29,14 +29,14 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 - `reg_epilogue` (with `fp8_return`, in the calls with MXFP4 rows): the MXFP8 return is quantized from the GEMM2
   accumulators and stored as whole rows. `record_decode` (64- and 128-row tiers): a work item's expert comes from one
   LDS record. Both rank-local, bitwise equal to the default.
+- `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
 
 ## Entry points
 
 - `ExpertWeights.from_row_major`: one layer's local experts (and its FP8 shared expert) in the kernel layouts.
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective); calling it runs a layer.
 - `ExpertParallel.warm_up`: compiles every variant (a collective, before capture).
-- `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.DISPATCH` / `host.sized_tokens` pick the
-  tile tier by token count.
+- `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.DISPATCH` picks the tile tier by tokens.
 
 ## Performance
 
@@ -53,7 +53,7 @@ over ranks), popularity routing. Cells: without / with `reg_epilogue` + `record_
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py \
     --mxfp8 --shared --hint 1 --epr 49 --tokens 72,240,420,612,720,1024 --fp4-dispatch --fp8-return --fp4-gemm2 \
-    --reg-epilogue --record-decode
+    --reg-epilogue --record-decode --early-claims
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 

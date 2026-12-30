@@ -11,7 +11,7 @@ import torch
 from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
 
 EPR = 49
-OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "fp4_gemm2", "reg_epilogue", "record_decode")
+OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "fp4_gemm2", "reg_epilogue", "record_decode", "early_claims")
 # every tier edge (both sides) as a token count and as a rows hint
 EDGES = (0, 1, 2, 3, 8, 9, 48, 49, 80, 81, 159, 160, 161, 255, 256, 257, 510, 511, 512, 513, 640, 1023, 1024)
 HINTS = (None, 8, 9, 48, 49, 160, 161, 255, 256, 510, 511, 512, 513, 768, 1024)
@@ -126,7 +126,7 @@ def test_fp4_dispatch_from_a_hint_above_the_bound(compiled, shared_expert):
 
 
 def test_late_claim_bm_is_the_128_row_tier():
-    # the dispatch claims record slots late only in the 128-row tier; the 64-row tier claims them at once
+    # early_claims applies below the 128-row tier; the late claim starts inside the 64-row tier
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import kernel
 
     assert kernel.LATE_CLAIM_BM == host.DISPATCH[-1][1][0]
@@ -176,18 +176,32 @@ def test_reg_epilogue_and_record_decode_calls(compiled, shared_expert, options):
         assert {k: v for k, v in kw.items() if k not in ("reg_epi", "dec_rec")} == base, (m, hint)
 
 
+@pytest.mark.parametrize("options", ({}, {"shared_expert": True}, {"shared_expert": True, "fp4_dispatch": True}),
+                         ids=("default", "shared", "shared_fp4"))
+def test_early_claims_in_the_64_row_tier(compiled, options):
+    # early_claims only in the 64-row tier of a pool with the option; every other keyword as without it
+    on, off = _pool(early_claims=True, **options), _pool(**options)
+    for m, hint in itertools.product(EDGES, HINTS):
+        kw, base = _call(compiled, on, m, hint), _call(compiled, off, m, hint)
+        assert kw.get("early_claims", False) == (base["bm"] == 64), (m, hint)
+        assert "early_claims" not in base, (m, hint)
+        assert {k: v for k, v in kw.items() if k != "early_claims"} == base, (m, hint)
+
+
 def _option_ids(options):
     return ",".join(k for k, v in options.items() if v) or "default"
 
 
 @pytest.mark.parametrize("options", _option_sets(), ids=_option_ids)
 def test_tile_major_from_tile_major_from(compiled, options):
-    # every pool, the default one included: calls sized for TILE_MAJOR_FROM tokens and more run tile-major XCD runs
+    # every pool, the default one included: calls of the 128-row tier (from TILE_MAJOR_FROM) run tile-major XCD runs
     ep = _pool(**options)
     for m, hint in itertools.product(EDGES, HINTS):
         sized = host.sized_tokens(m, hint)
         assert _call(compiled, ep, m, hint).get("tile_major", False) == (sized >= host.TILE_MAJOR_FROM), (m, hint)
-    assert _call(compiled, ep, 1, 511).get("tile_major") and "tile_major" not in _call(compiled, ep, 1, 510)
+    assert _call(compiled, ep, 1, 513).get("tile_major") and "tile_major" not in _call(compiled, ep, 1, 512)
+    assert host.config_for(host.TILE_MAJOR_FROM)[0] == host.DISPATCH[-1][1][0]  # the 128-row tier only
+    assert host.config_for(host.TILE_MAJOR_FROM - 1)[0] < host.DISPATCH[-1][1][0]
 
 
 def test_late_retire_is_the_128_row_tier():

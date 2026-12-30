@@ -107,6 +107,7 @@ def main():
     parser.add_argument("--fp4-gemm2", action="store_true", help="ExpertParallel(fp4_gemm2=True), with --fp4-dispatch")
     parser.add_argument("--reg-epilogue", action="store_true", help="ExpertParallel(reg_epilogue=True)")
     parser.add_argument("--record-decode", action="store_true", help="ExpertParallel(record_decode=True)")
+    parser.add_argument("--early-claims", action="store_true", help="ExpertParallel(early_claims=True)")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     rank, world, local = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
@@ -119,7 +120,8 @@ def main():
     w = make_weights(rank, dev, args.shared, args.epr)
     ep = ExpertParallel(rank, world, dist.group.WORLD, dev, epr=args.epr, shared_expert=args.shared,
                         fp8_return=args.fp8_return, fp4_dispatch=args.fp4_dispatch, fp4_gemm2=args.fp4_gemm2,
-                        reg_epilogue=args.reg_epilogue, record_decode=args.record_decode)
+                        reg_epilogue=args.reg_epilogue, record_decode=args.record_decode,
+                        early_claims=args.early_claims)
     args.mxfp8 = args.mxfp8 or args.shared
     scenarios = [(str(t), [t] * world) for t in map(int, args.tokens.split(",")) if t]
     for t in [int(v) for v in args.imb_tokens.split(",") if v]:

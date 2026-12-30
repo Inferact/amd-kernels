@@ -58,8 +58,8 @@ def _mxfp8_return(bm: int, n_tokens: int) -> bool:
 # 64-row MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us decode popularity, +3 uniform
 MIX_FROM = 511
 
-# tile-major XCD runs from this many sized tokens (8 ranks, epr 49): sized 512 -0.4..-2.1 us, sized 128-480 -0.2..+0.6
-TILE_MAJOR_FROM = 511
+# tile-major XCD runs in the 128-row tier only: in the 64-row tier (sized 512) it lost up to 4 us under uniform routing
+TILE_MAJOR_FROM = DISPATCH[-2][0] + 1
 
 
 def _tile_major(n_tokens: int) -> bool:
@@ -103,6 +103,9 @@ SHARED_TOKENS = MAX_TOKENS
 
 def _shared_fits(m: int, rows_hint=None) -> bool:
     return max(m, min(rows_hint or 0, MAX_TOKENS)) <= SHARED_TOKENS
+
+
+EARLY_CLAIMS = True  # ExpertParallel(early_claims=True): the 64-row tier claims every record slot at once
 
 
 def _fp8_w13_layout(w13: torch.Tensor) -> torch.Tensor:
@@ -259,11 +262,15 @@ class ExpertParallel:
     return MXFP8 rows quantize them from the GEMM2 accumulators and store whole rows (``compile_fused(reg_epi=True)``;
     the same bytes).
     ``record_decode`` (the 64- and 128-row tiers): the work loop decodes an item from one LDS record per expert
-    (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default."""
+    (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default.
+    ``early_claims`` (rank-local): the 64-row tier's calls claim every record slot at once instead of once the route's
+    rows are acknowledged (``compile_fused(early_claims=True)``; the same outputs): faster under uniform routing,
+    slower under skewed routing."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
                  shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
-                 fp4_gemm2: bool = False, reg_epilogue: bool = False, record_decode: bool = False):
+                 fp4_gemm2: bool = False, reg_epilogue: bool = False, record_decode: bool = False,
+                 early_claims: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         assert fp4_dispatch or not fp4_gemm2, "fp4_gemm2 runs in the calls with MXFP4 rows (fp4_dispatch)"
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
@@ -273,6 +280,7 @@ class ExpertParallel:
         self.fp4_gemm2 = fp4_gemm2
         self.reg_epilogue = reg_epilogue
         self.record_decode = record_decode
+        self.early_claims = early_claims
         self.nslot = TOPK + int(shared_expert)
         self.layout = pool_layout(world, epr, self.nslot)
         ptr, handle = _alloc_pool(self.layout["total" if fp8_return else "slots8"], device)
@@ -372,6 +380,8 @@ class ExpertParallel:
                 kwargs["a4g2"] = True
                 if bm == 128:
                     nb2 = A4G2_NB2_128
+        if self.early_claims and bm == 64:
+            kwargs["early_claims"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w13.view(-1),
