@@ -555,10 +555,14 @@ def threshold_worker(rank, errors, cases, name, keyword, options):
 
 
 def test_ranks8_mixed_blocks_bitwise():
-    # 64-row calls sized for 511-512 tokens on every rank (several 64-row blocks per hot expert), with the shared expert
+    # 64-row calls sized for 511-512 tokens on every rank (several 64-row blocks per hot expert), with the shared
+    # expert, also with the MXFP8 return (test_ranks8_fp4_dispatch_fp8_return checks those unmixed calls against the
+    # reference)
     cases = [("skew", [432] * WORLD), ("hot", [511, 0, 5, 300, 64, 1, 128, 33]), ("uniform", [512] * WORLD)]
-    run_on_8_gpus(threshold_worker, cases, "MIX_FROM", "mix", {"shared_expert": True, "fp4_dispatch": True},
-                  timeout=1800)
+    for f8 in (False, True):
+        run_on_8_gpus(threshold_worker, cases, "MIX_FROM", "mix",
+                      {"shared_expert": True, "fp4_dispatch": True, "mixed_blocks": True, "fp8_return": f8},
+                      timeout=1800)
 
 
 TILE_MAJOR_CASES = [("skew", [600] * WORLD), ("hot", [600, 0, 5, 300, 64, 1, 128, 33]), ("skew", [1024] * WORLD)]
