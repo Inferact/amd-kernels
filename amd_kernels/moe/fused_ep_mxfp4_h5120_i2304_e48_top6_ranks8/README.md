@@ -26,6 +26,7 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 - `fp4_gemm2` (experimental, with `fp4_dispatch`): those calls also write the routed experts' activations (GEMM1's
   output) as MXFP4 and run their GEMM2 as FP4 x FP4 (`reference.ep_reference(mxfp4_gemm2=True)`); the shared expert
   keeps MXFP8. Rank-local. Validate the model's accuracy before use.
+- `shared_split` (with `shared_expert`, 128-row tier, rank-local): the shared GEMM2 tiles over the 8 XCD queues.
 - `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
 - `mixed_blocks` (with `fp4_dispatch`, 64-row tier from `host.MIX_FROM`): experts above 64 rows in 128-row blocks.
 
@@ -38,9 +39,8 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert, MXFP4 rows, MXFP8 return, rows hint = T, graph replay
-over 40 weight sets, us per call (max over ranks), two alternating runs per arm; popularity = DeepSeek-V4.1-Flash decode
-expert counts. Cells: without / with `fp4_gemm2`; uniform: the difference.
+8 x MI355X, epr 49 (EPLB), routed + shared expert, MXFP4 rows, MXFP8 return, hint = T, 40 weight sets, us per call (max
+over ranks), two runs per arm; popularity: decode expert counts. Cells: without / with `fp4_gemm2`; uniform: the Δ.
 
 | T per rank | 336 | 432 | 612 | 720 |
 |---|---|---|---|---|
@@ -52,8 +52,8 @@ expert counts. Cells: without / with `fp4_gemm2`; uniform: the difference.
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 336,432,612,720 --fp4-dispatch --fp8-return --fp4-gemm2 --early-claims
+torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --shared \
+    --hint 1 --epr 49 --tokens 336,432,612,720 --fp4-dispatch --fp8-return --fp4-gemm2 --early-claims --mixed-blocks
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
