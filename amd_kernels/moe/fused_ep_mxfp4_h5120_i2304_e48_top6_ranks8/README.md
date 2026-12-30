@@ -48,7 +48,7 @@ from a hint above 512 (MXFP8 rows at these T) / above 160 (`host.FP4_DISPATCH_HI
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 612,666,720 --routes uniform --fp4-dispatch  # the table's arms: +/- flag
+    --shared --hint 1 --epr 49 --tokens 288,384,480 --fp4-dispatch
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
