@@ -48,8 +48,7 @@ def config_for(n_tokens: int):
 
 
 # tokens per rank (and rows hint) up to which a call runs the shared expert: every tier (the 128-row tier runs it in
-# 64-row blocks, ``kernel.SHARED_MAX_BM``; 8 ranks, epr 49, uniform: +9 us in the launch at 768 tokens against 65 us
-# for the stock MXFP8 chain beside it)
+# 64-row blocks, ``kernel.SHARED_MAX_BM``; 8 ranks, epr 16 / 18: +21-27 us per call in the launch at 510-640 tokens)
 SHARED_TOKENS = MAX_TOKENS
 
 

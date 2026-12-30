@@ -4,8 +4,8 @@
 (cosine >= 0.99999 over the output, each row >= 0.9999) for uniform, skewed and all-to-rank-0 routing, MXFP8 and bf16
 rows, unequal and empty ranks, ids that are not routed, 16 and 20 experts per rank, an FP8 shared expert in the
 launch at 16 and 18 experts per rank in every tier the draft layers use (and the 128-row tier); two runs and a CUDA
-graph replay with new inputs are bitwise identical to the eager run; nothing compiles after the warm-up. Skipped with fewer
-than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
+graph replay with new inputs are bitwise identical to the eager run; nothing compiles after the warm-up. Skipped with
+fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
 
 import pytest
 import torch
