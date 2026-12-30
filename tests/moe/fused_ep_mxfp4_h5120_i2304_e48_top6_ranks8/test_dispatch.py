@@ -11,7 +11,7 @@ import torch
 from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
 
 EPR = 49
-OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch")
+OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "fp4_gemm2")
 # every tier edge (both sides) as a token count and as a rows hint
 EDGES = (0, 1, 2, 3, 8, 9, 48, 49, 80, 81, 159, 160, 161, 255, 256, 257, 510, 511, 512, 513, 640, 1023, 1024)
 HINTS = (None, 8, 9, 48, 49, 160, 161, 255, 256, 510, 511, 512, 513, 768, 1024)
@@ -76,7 +76,8 @@ def _call(compiled, ep, m, hint=None, bf16=False):
 
 
 def _option_sets():
-    return [dict(zip(OPTIONS, bits)) for bits in itertools.product((False, True), repeat=len(OPTIONS))]
+    sets = [dict(zip(OPTIONS, bits)) for bits in itertools.product((False, True), repeat=len(OPTIONS))]
+    return [o for o in sets if o["fp4_dispatch"] or not o["fp4_gemm2"]]
 
 
 def test_fp8_return_bm_is_the_128_row_tier():
@@ -143,6 +144,21 @@ def test_mixed_blocks_from_mix_from(compiled):
         assert _call(compiled, ep, m, hint).get("mix", False) == mixed, (m, hint)
         assert "mix" not in _call(compiled, plain, m, hint), (m, hint)
     assert _call(compiled, ep, 1, 511).get("mix") and "mix" not in _call(compiled, ep, 1, 510)
+
+
+@pytest.mark.parametrize("shared_expert", (False, True))
+def test_fp4_gemm2_in_the_mxfp4_row_calls(compiled, shared_expert):
+    # a4g2 exactly in the calls with MXFP4 rows; the 128-row tier's GEMM2 ring then has A4G2_NB2_128 stages
+    on = _pool(shared_expert=shared_expert, fp4_dispatch=True, fp4_gemm2=True)
+    off = _pool(shared_expert=shared_expert, fp4_dispatch=True)
+    for m, hint in itertools.product(EDGES, HINTS):
+        kw, base = _call(compiled, on, m, hint), _call(compiled, off, m, hint)
+        assert kw.get("a4g2", False) == kw.get("a4", False), (m, hint)
+        assert "a4g2" not in base, (m, hint)
+        want_nb2 = host.A4G2_NB2_128 if kw.get("a4g2") and kw["bm"] == 128 else base["nb2"]
+        assert kw["nb2"] == want_nb2, (m, hint)
+        assert {k: v for k, v in kw.items() if k not in ("a4g2", "nb2")} == {
+            k: v for k, v in base.items() if k != "nb2"}, (m, hint)
 
 
 @pytest.mark.parametrize("options", _option_sets(), ids=lambda o: ",".join(k for k, v in o.items() if v) or "default")

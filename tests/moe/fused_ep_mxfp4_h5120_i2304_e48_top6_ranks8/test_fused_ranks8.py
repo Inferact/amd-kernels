@@ -379,8 +379,9 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
     """``ExpertParallel(fp4_dispatch=True)`` (``shared_expert``: with the FP8 shared expert and MXFP8 rows, else MXFP8
     and bf16 rows; ``fp8_return``: and the MXFP8 return; ``fp4_gemm2``: and the MXFP4 activations, FP4 x FP4 GEMM2):
     where the group's hint is above ``FP4_DISPATCH_HINT`` the output against
-    ``reference.ep_reference(mxfp4_dispatch=True, mxfp4_gemm2=fp4_gemm2)`` (cosine >= 0.99999, each row >= 0.9999; with the
-    MXFP8 return its bounds) and the rows the rank sent to itself bit for bit against ``reference.quantize_mxfp4``;
+    ``reference.ep_reference(mxfp4_dispatch=True, mxfp4_gemm2=fp4_gemm2)`` (cosine >= 0.99999, each row >= 0.9999;
+    with the MXFP8 return its bounds) and the rows the rank sent to itself bit for bit against
+    ``reference.quantize_mxfp4``;
     other calls (lower hint, or each rank's own count) the MXFP8 contract; two runs and a graph replay bit for bit;
     nothing compiles after the warm-up."""
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
@@ -415,8 +416,8 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
                 out = ep(*args, w, tw, ids, rows_hint=hint)
                 again = ep(*args, w, tw, ids, rows_hint=hint)
                 torch.cuda.synchronize()
-                tag = (f"rank {rank} fp4_dispatch{' fp4_gemm2' if fp4_gemm2 else ''} case {ci} {kind} counts {counts} hint {hint} "
-                       f"{'bf16' if bf16 else 'mxfp8'}")
+                tag = (f"rank {rank} fp4_dispatch{' fp4_gemm2' if fp4_gemm2 else ''} case {ci} {kind} counts {counts} "
+                       f"hint {hint} {'bf16' if bf16 else 'mxfp8'}")
                 if not torch.equal(out, again):
                     errors.append(f"{tag}: two runs differ")
                 if not m:

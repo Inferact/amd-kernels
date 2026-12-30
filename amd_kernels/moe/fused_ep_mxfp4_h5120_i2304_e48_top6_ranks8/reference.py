@@ -185,8 +185,8 @@ def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, shared_expe
     not routed and contributes zero). ``shared_expert``: the source rank's FP8 shared expert ``(w13, w13_scale, w2,
     w2_scale)`` (module docstring). ``mxfp8_return``: the routed slots of ``ExpertParallel(fp8_return=True)``.
     ``mxfp4_dispatch``: the routed rows of ``ExpertParallel(fp4_dispatch=True)`` (``x_scales`` None: ``x_codes`` are
-    bf16 rows). ``mxfp4_gemm2``: the routed experts' activations of ``ExpertParallel(fp4_gemm2=True)`` (``quantize_mxfp4``
-    of the clamp-SwiGLU output instead of ``quantize_mxfp8``)."""
+    bf16 rows). ``mxfp4_gemm2``: the routed experts' activations of ``ExpertParallel(fp4_gemm2=True)``
+    (``quantize_mxfp4`` of the clamp-SwiGLU output instead of ``quantize_mxfp8``)."""
     if x_scales is None:
         assert mxfp4_dispatch and shared_expert is None, "bf16 rows: the MXFP4 dispatch's reference only"
         x = x_codes.float()

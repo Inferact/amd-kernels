@@ -69,7 +69,8 @@ MXFP4 dispatch (``compile_fused(a4=True)``, the calls of ``ExpertParallel(fp4_di
 directly, MXFP8 rows from their values) and pushes 2560 code bytes and 160 e8m0 bytes per row (5120 and 160 as MXFP8)
 into arena rows of ``H / 2`` bytes; the routed GEMM1 reads them as the FP4 operand of the scaled MFMA (FP4 x FP4, half
 the MFMA cycles of FP8 x FP4) through a ring of 64 bytes per row and K step. The shared expert's GEMM1 reads the MXFP8
-input rows as before, and GEMM1's output (GEMM2's input) stays MXFP8. The ranks decide from the hint alone, so every
+input rows as before, and GEMM1's output (GEMM2's input) stays MXFP8 unless ``fp4_gemm2`` (below). The ranks decide from
+the hint alone, so every
 rank must pass the same hint: the dispatch stores its epoch + 1 into ``CTL_RF4`` of every rank, and workgroup 0 of an
 MXFP4 call traps (``s_trap``) after the arrival wait when some rank's call did not send MXFP4 rows, instead of reading
 rows of the other format. The scale rule and the e2m1 rounding follow ROCm/aiter's MXFP4 quantization
@@ -82,6 +83,14 @@ weight reads; the other experts and the shared expert keep 64-row blocks. The pl
 unit of the GEMM2 operand scratch (``UNITS``), and an item picks its body by its expert's row count. The 64-row bodies
 then take the thread id from an opaque copy (``MIX_TID``), so that neither body set holds hoisted lane offsets over the
 other (with the plain one the launch spills 6-12 VGPRs).
+
+FP4 x FP4 GEMM2 (``compile_fused(a4g2=True)``, the calls with MXFP4 rows of ``ExpertParallel(fp4_gemm2=True)``, also
+a mixed launch's 128-row bodies): GEMM1's epilogue writes the routed experts' clamp-SwiGLU output as MXFP4 with the
+dispatch's rule (e8m0 of ``ceil_pow2(amax / 6)`` per 32 columns, e2m1 nearest even), directly in the FP4 operand order
+(one lane exchange per 32-column pair, then one dword store per lane); the routed GEMM2 then runs FP4 x FP4: a 16-row
+tile's K step is one 1 KB LDS slot and one ``ds_read_b128``, at half the MFMA cycles, and the 128-row tier's GEMM2
+activation ring has ``host.A4G2_NB2_128`` stages in the LDS of 3 MXFP8 ones. The shared expert keeps its MXFP8 bodies.
+The activations never leave the rank, so the option is rank-local.
 
 Limit (uniform routing, ``AKR_EP_TRACE=1`` phases): up to 192 tokens per rank the HBM weight stream binds (87-94 % of
 the measured 7.15 TB/s inside the GEMM loops, 71-77 % over the call: arrival, tail and the first tile leave HBM idle);

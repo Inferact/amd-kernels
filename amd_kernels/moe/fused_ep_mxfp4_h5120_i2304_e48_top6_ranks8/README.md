@@ -38,15 +38,14 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP4 rows, MXFP8 return, rows hint =
-T, graph replay over 40 weight sets, us per call (max over ranks), the mean of two runs per arm; popularity =
-DeepSeek-V4.1-Flash decode expert counts through the placement. Cells: the 128-row tier claiming every queue item
-early / its queues' last `SYNC_TAIL` items late; uniform: the difference.
+8 x MI355X, epr 49 with an EPLB placement, routed + shared expert, MXFP4 rows, MXFP8 return, rows hint = T, graph replay
+over 40 weight sets, us per call (max over ranks), two alternating runs per arm; popularity = DeepSeek-V4.1-Flash decode
+expert counts. Cells: without / with `fp4_gemm2`; uniform: the difference.
 
-| T per rank | 576 | 612 | 666 | 720 | 820 | 1024 |
-|---|---|---|---|---|---|---|
-| popularity | 268.6 / 263.5 | 274.9 / 270.2 | 290.0 / 283.6 | 299.9 / 294.1 | 319.1 / 312.1 | 365.1 / 358.1 |
-| uniform, Δ | - | -8.5 | - | -4.0 | - | -5.3 |
+| T per rank | 336 | 432 | 612 | 720 |
+|---|---|---|---|---|
+| popularity | 208.0 / 202.3 | 228.6 / 221.9 | 268.9 / 257.6 | 293.0 / 281.4 |
+| uniform, Δ | - | -3.2 | -5.5 | - |
 
 ## Tests
 
@@ -54,7 +53,7 @@ early / its queues' last `SYNC_TAIL` items late; uniform: the difference.
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 432,576,612,666,720,820,1024 --fp4-dispatch --fp8-return
+    --shared --hint 1 --epr 49 --tokens 336,432,612,720 --fp4-dispatch --fp8-return --fp4-gemm2
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
