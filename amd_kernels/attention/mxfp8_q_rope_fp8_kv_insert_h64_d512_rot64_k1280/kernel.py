@@ -68,7 +68,6 @@ N = H * D
 K = 1280
 F448 = 448.0
 GRID_MAX = 256  # workgroups of a persistent launch: one per CU
-PRELOAD_HINTS = {"llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}}
 
 
 def _maxnum(a, b):
@@ -361,7 +360,6 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
     )
     # grid_max: workgroups of the launch (GRID_MAX = one per CU, persistent); a larger value gives
     # every work item its own workgroup (a plain grid), which no co-resident kernel holds back
-    # v5: the row-stationary MFMA order with the scale-gather address accumulators
     BS = block_size
     name = (f"mxfp8_q_rope_fp8_kv_insert_h{H}_d{D}_rot{ROT}_k{K}_p{BS}" + ("_top" if top else "")
             + ("" if grid_max == GRID_MAX else f"_g{grid_max}")
@@ -755,7 +753,7 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
             r1_cs_rsrc = _buffer_ops.create_buffer_resource_from_addr(
                 arg_cs, num_records_bytes=fx.Int64(i32_cs_rows) * (ROT * 4)
             )
-            n_rd = N_TILES_A * store_c.slabs  # reads (rows) of a quadrant per lane
+            n_rd = N_TILES_A * store_c.slabs
             pos01, pos11 = [None] * n_rd, [None] * n_rd
             cs01, cs11 = [None] * n_rd, [None] * n_rd
             pos_th = store_c.pos_thunks(r1_pos_rsrc, r1_row, r1_col1, pos01) + store_c.pos_thunks(
@@ -767,7 +765,7 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
             kv_row = KvRowEarly(wg * _N_WAVES + r1_wave, lane_id, kv_scale.bitcast(fx.Float32), arg_kv, arg_pos, arg_cs,
                                 arg_slot, arg_cache, i32_cs_rows, i32_kv_rows, i32_nsl, i64_page_b, BS)
             kv_first, kv_cs = kv_row.first_thunks(), kv_row.cs_thunks()
-            n_pos = len(pos_th) + KvRowEarly.N_FIRST  # loads of step K - 2's extras
+            n_pos = len(pos_th) + KvRowEarly.N_FIRST
 
             def _pos_extra(g, c00, c01):
                 if const_expr(g == 0):
@@ -1107,6 +1105,5 @@ def compile_q_rope_gemm(*, tiles: tuple = (4, 4), block_size: int, top: bool = F
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
 
     launch_gemm.kernel_name = name
-    launch_gemm.sub_split = SUB_SPLIT
     return launch_gemm
 
