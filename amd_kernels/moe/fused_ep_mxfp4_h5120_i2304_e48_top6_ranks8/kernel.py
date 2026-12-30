@@ -51,10 +51,12 @@ dispatch, so with at most ``SHARED_EARLY`` blocks the workgroups that do not dis
 arrival wait (non-temporal weight loads) and the queue skips them; the XCD runs are then split over the routed blocks
 only. In the 128-row tier all of its GEMM1 tiles run there (cached weight loads, its blocks share them; its FP8 GEMM1
 body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies; its GEMM2
-tiles then go to the 8 XCD queues by column tile (column c to queue c mod 8, all shared blocks of a column back to
-back, between the run's GEMM1 and routed GEMM2 tiles), so every FP8 w2 column tile is read on one XCD. A pool with the
-shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
-rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
+tiles run in XCD 0's run, or (``compile_fused(shared_split=True)``) go to the 8 XCD queues by column tile (column c to
+queue c mod 8, all shared blocks of a column back to back, between the run's GEMM1 and routed GEMM2 tiles), so every
+FP8 w2 column tile is read on one XCD: faster under uniform and Zipf routing and the decode popularity, slower when one
+rank receives every route (the benchmark's hot routing). A pool with the shared expert has 7 inbox rows per token
+(``nslot``) in every call, also in a call that does not run it (its routed rows keep their places, row 6 is not read),
+so the ranks need not agree on which calls run it.
 
 MXFP8 return (``compile_fused(retfp8=True)``, the calls of ``ExpertParallel(fp8_return=True)`` in the 128-row tier and
 the 64-row calls from ``host.FP8_RETURN_FROM`` sized tokens): a GEMM2 tile
@@ -1495,12 +1497,13 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False, lat
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False, retfp8=False, a4=False, mix=False, early_claims=False):
+                  shared_expert=False, retfp8=False, a4=False, shared_split=False, mix=False, early_claims=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
     expert; ``retfp8``: the routed rows return as MXFP8; ``a4``: the routed rows go out as MXFP4; ``mix`` (64-row tier,
-    MXFP4 rows): experts with more than 64 rows in 128-row blocks; ``early_claims`` (blocks below ``LATE_CLAIM_BM``
-    rows): every record slot is claimed at once; module docstring)."""
+    MXFP4 rows): experts with more than 64 rows in 128-row blocks; ``shared_split`` (with the shared expert in smaller
+    blocks than the launch's): its GEMM2 tiles over the 8 XCD queues by column tile; ``early_claims`` (blocks below
+    ``LATE_CLAIM_BM`` rows): every record slot is claimed at once; module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
     assert not early_claims or bm < LATE_CLAIM_BM
     r8 = {"retfp8": True} if retfp8 else {}
@@ -1519,6 +1522,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     # with smaller shared blocks than the launch's, every shared GEMM1 tile runs before the arrival wait: the FP8 GEMM1
     # body inside the work loop makes the 128-row routed GEMM1 body spill (scratch reloads in its K loop, +18-27 us)
     early_all = shared_expert and sbm < bm
+    assert not shared_split or early_all
     if shared_expert:
         assert not quant_in and epr < NE_MAX and bm % sbm == 0
         snb1, snb2 = (nb1, nb2) if sbm == bm else (SHARED_NB1, SHARED_NB2)
@@ -1553,7 +1557,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     name = (f"moe_fused_ep{world}x{epr}_{'a4' if a4 else 'a8'}w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
             + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
-            + ("_r8" if retfp8 else "") + ("_mix128" if mix else "") + ("_ec" if early_claims else ""))
+            + ("_r8" if retfp8 else "") + ("_ss" if shared_split else "") + ("_mix128" if mix else "")
+            + ("_ec" if early_claims else ""))
 
     @fx.struct
     class Shared:
@@ -1731,7 +1736,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             if tx < world:
                     _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
 
-        shx = shared_expert and early_all  # shared GEMM2 tiles by column (docstring): -6..-9 us at T 612-720
+        shx = shared_split  # shared GEMM2 tiles by column (docstring): -6..-9 us at T 612-720, +3..+19 hot
 
         def q_sh(y):
             """The shared GEMM2 tiles in XCD ``y``'s queue (``shx``): column tiles y, y + 8, .. of each shared block."""
