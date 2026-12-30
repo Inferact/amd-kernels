@@ -95,7 +95,10 @@ class FfnState:
         self.epoch.add_(1)
 
     def failed(self) -> bool:
-        return bool(self.health[0].item())
+        """After any launch, on its stream. A rank whose wait gives up sets its word in rank 0's ``flags`` before it
+        stores anything that depends on that wait: rank 0 holds no wrong result while both are clear. The other ranks'
+        ``health`` words are set only by the end of the failing rank's launch."""
+        return bool(torch.cat([self.health[:1], self.flags]).any().item())
 
     def failures(self) -> list[str]:
         return given_up_waits(self.health, REGIONS)

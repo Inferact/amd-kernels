@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The full FFN launch (both all-reduces, residual, norm, routed and shared experts) on 8 ranks: against the reference,
 equal on every rank, a replayed graph with a late rank, a wait that expires on one rank."""
+import time
+
 import torch
 import torch.distributed as dist
 
@@ -149,18 +151,27 @@ def _entry(rank, errors):
 
 
 def _expires(rank, errors):
+    """Rank 5 stalls 12 s in the MoE all-reduce (CTA 60's expert), or in the attention's (CTA 1's slice, which rank 1 adds
+    from 12 rows). There rank 0 launches 6 s later: the others give up, its own waits all end in time."""
     dev = torch.device("cuda", rank)
     _, _, w = load(rank, dev)
-    for s in (4, 16):
+    for s, cta, late in ((4, 60, 0), (16, 60, 0), (4, 1, 6), (16, 1, 6)):
         st = FfnState(dev, rank, tp=WORLD, group=dist.group.WORLD)
         part, res = inputs(rank, dev, s, 1)
         st.step_begin()
-        ffn(st, w, part, res, slot=0, key=Build(rows=s, shared=True, tp=WORLD, fault_rank=5, fault_epoch=1,
-                                                fault_slot=0, fault_cta=60, fault_ticks=1_200_000_000))  # 12 s > 10 s
-        torch.cuda.synchronize()
         dist.barrier()
+        if rank == 0:
+            time.sleep(late)
+        ffn(st, w, part, res, slot=0, key=Build(rows=s, shared=True, tp=WORLD, fault_rank=5, fault_epoch=1,
+                                                fault_slot=0, fault_cta=cta, fault_ticks=1_200_000_000))  # 12 s > 10 s
+        at_once = st.failed()  # on the launch's stream, whatever the other ranks still do
+        dist.barrier()
+        if rank == 0:
+            if not at_once or (late and st.failures()):
+                errors.append(f"S={s} CTA {cta}: rank 0 right after its launch: {at_once} {st.failures()[:2]}")
+            st.health[0] = 0  # the flags alone must tell rank 0
         if not st.failed():
-            errors.append(f"rank {rank} S={s}: a stalled peer did not fail this rank")
+            errors.append(f"rank {rank} S={s} CTA {cta}: a stalled peer did not fail this rank")
         dist.barrier()
         st.close()
 
@@ -178,4 +189,4 @@ def test_graph_replay_with_a_late_rank():
 
 
 def test_an_expired_wait_fails_every_rank():
-    run_on_8_gpus(_expires, timeout=90)
+    run_on_8_gpus(_expires, timeout=150)

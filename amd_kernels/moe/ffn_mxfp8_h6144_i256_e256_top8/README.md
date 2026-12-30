@@ -12,7 +12,8 @@ Numerics and tolerances: `reference.py`. Sums run in a fixed order without atomi
 The ranks exchange columns through peer memory: below 12 rows every rank sends its whole partial to every rank; from
 12 rows it sends each 128-column slice to one owner rank, which adds the slice and sends the result to every rank.
 Hand-offs are tagged words (step epoch, slot), so nothing is zeroed between launches. Every wait gives up after 10 s
-and marks all ranks failed instead of hanging. The workgroup roles are in the module docstring of `kernel.py`.
+and marks all ranks failed instead of hanging: rank 0's `flags` before any affected value is sent, the other ranks'
+`health` word by the end of the launch. A device-side check on rank 0 must read both (`failed` does). The workgroup roles are in the module docstring of `kernel.py`.
 
 All ranks must launch the same slots with the same rows in the same order, one launch at a time on a device.
 
