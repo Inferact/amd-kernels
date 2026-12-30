@@ -22,6 +22,7 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
   disagree traps). Validate the model's accuracy before use.
+- `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
 
 ## Entry points
 
@@ -36,13 +37,14 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP8 return, rows hint = T (MXFP4
 rows above 160), graph replay over 40 weight sets, us per call (max over ranks); popularity = DeepSeek-V4.1-Flash
-decode expert counts through the placement. Cells: the 64-row tier (161-512 sized tokens) with the late claim /
-claiming every record slot at once (612: the 128-row tier, which keeps the late claim).
+decode expert counts through the placement. Cells: without / with `early_claims` (the 64-row tier, 161-512 sized
+tokens; 612: the 128-row tier, unchanged); zipf 1.2: the in-repo benchmark, shared expert, MXFP4 rows.
 
 | T per rank | 160 | 240 | 336 | 432 | 512 | 612 |
 |---|---|---|---|---|---|---|
 | popularity | 176.6 / 175.7 | 192.8 / 191.5 | 220.8 / 219.3 | 247.6 / 246.1 | 271.5 / 270.7 | 276.1 / 276.0 |
 | uniform | - | 196.4 / 194.5 | - | 224.3 / 221.3 | - | - |
+| zipf 1.2 | - | 297.0 / 298.1 | - | 394.2 / 401.6 | - | - |
 
 ## Tests
 
@@ -50,7 +52,7 @@ claiming every record slot at once (612: the 128-row tier, which keeps the late 
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 160,240,336,432,512,612 --fp4-dispatch --fp8-return
+    --shared --hint 1 --epr 49 --tokens 160,240,336,432,512,612 --fp4-dispatch --fp8-return --early-claims
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
