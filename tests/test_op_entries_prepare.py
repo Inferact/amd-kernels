@@ -175,6 +175,12 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     assert "no early claims" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, early_claims=True)
     ep.host.EARLY_CLAIMS = True
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, early_claims=True)[2] == {"epr": 48, "early_claims": True}
+    assert "no mixed blocks" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, mixed_blocks=True)
+    ep.host.MIXED_BLOCKS = True
+    assert "without fp4_dispatch" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, mixed_blocks=True)
+    ep.host.FP4_DISPATCH_HINT = 160
+    mx = {"epr": 48, "fp4_dispatch": True, "mixed_blocks": True}
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, fp4_dispatch=True, mixed_blocks=True)[2] == mx
 
     class Weights(SimpleNamespace):
         from_row_major = classmethod(lambda cls, *a: cls(form="row_major"))
