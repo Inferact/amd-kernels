@@ -55,7 +55,8 @@ def _mxfp8_return(bm: int, n_tokens: int) -> bool:
     ``fp8_return``; the combine reads MXFP8 only when every rank's call does)."""
     return bm >= FP8_RETURN_BM or (bm == 64 and n_tokens >= FP8_RETURN_FROM)
 
-# 64-row MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us decode popularity, +3 uniform
+# with mixed_blocks, 64-row MXFP4 calls run mixed blocks from here (8 ranks, epr 49): -5..-12 us under the decode
+# popularity at 336-512 tokens per rank, -60..-180 hot; +2..+11 uniform / Zipf 1.2 at 288-432 (hence an option)
 MIX_FROM = 511
 
 
@@ -94,6 +95,7 @@ def _shared_fits(m: int, rows_hint=None) -> bool:
 
 
 EARLY_CLAIMS = True  # ExpertParallel(early_claims=True): the 64-row tier claims every record slot at once
+MIXED_BLOCKS = True  # ExpertParallel(mixed_blocks=True): 64-row MXFP4 calls from MIX_FROM run mixed blocks
 
 
 def _fp8_w13_layout(w13: torch.Tensor) -> torch.Tensor:
@@ -245,17 +247,21 @@ class ExpertParallel:
     the same ``rows_hint`` to a call: ranks on both sides of the bound would read each other's rows in the wrong
     format, so such a call traps on the device. ``early_claims`` (rank-local): the 64-row tier's calls claim every
     record slot at once instead of once the route's rows are acknowledged (``compile_fused(early_claims=True)``; the
-    same outputs): faster under uniform routing, slower under skewed routing."""
+    same outputs): faster under uniform routing, slower under skewed routing. ``mixed_blocks`` (with ``fp4_dispatch``,
+    the same on every rank): the 64-row tier's MXFP4-row calls from ``MIX_FROM`` sized tokens run the routed experts
+    with more than 64 rows in 128-row blocks (``compile_fused(mix=True)``; the same outputs): faster under the model's
+    decode expert popularity, slower under uniform routing."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
                  shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
-                 early_claims: bool = False):
+                 early_claims: bool = False, mixed_blocks: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
         self.shared_expert = shared_expert
         self.fp8_return = fp8_return
         self.fp4_dispatch = fp4_dispatch
         self.early_claims = early_claims
+        self.mixed_blocks = mixed_blocks
         self.nslot = TOPK + int(shared_expert)
         self.layout = pool_layout(world, epr, self.nslot)
         ptr, handle = _alloc_pool(self.layout["total" if fp8_return else "slots8"], device)
@@ -295,7 +301,8 @@ class ExpertParallel:
                 a4 = self.fp4_dispatch and _fp4_call(hint)
                 s = sized_tokens(m, hint)
                 first.setdefault((config_for(s), self.shared_expert and self.runs_shared_expert(w, m, hint), a4,
-                                  _mix_call(s, a4), self.fp8_return and _mxfp8_return(config_for(s)[0], s)), (m, hint))
+                                  self.mixed_blocks and _mix_call(s, a4),
+                                  self.fp8_return and _mxfp8_return(config_for(s)[0], s)), (m, hint))
         for m, hint in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
@@ -342,7 +349,7 @@ class ExpertParallel:
         if self.fp4_dispatch and _fp4_call(rows_hint):
             assert bm >= 64
             kwargs["a4"] = True
-            if _mix_call(sized, True):
+            if self.mixed_blocks and _mix_call(sized, True):
                 kwargs["mix"] = True
         if self.early_claims and bm == 64:
             kwargs["early_claims"] = True
