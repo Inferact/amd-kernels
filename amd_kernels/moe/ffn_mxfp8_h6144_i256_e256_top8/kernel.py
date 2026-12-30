@@ -29,7 +29,6 @@ from amd_kernels.common.mono.plan import (
     HEALTH_WORDS,
     LDS_BYTES,
     THREADS,
-    WAVES,
     KernelAbi,
     key_tuple,
     pair_layout,
@@ -44,8 +43,10 @@ from . import stages as st
 
 _SOURCES = source_digest("common/mono", "moe/ffn_mxfp8_h6144_i256_e256_top8")
 # timeline points: 0 start, 1 router parts pushed, 2 quant, 3 partials polled, 4 route pushed, 5 route table,
-# 6 ug done, 7 INTER in LDS, 8 first down task, 9 down done, 10 slice done, 11 shared gate / up done, 12 final reduced
-TL_POINTS = 16
+# 6 ug done, 7 INTER in LDS, 8 first down task, 9 down done, 10 slice done, 11 shared gate / up done, 12 final reduced,
+# 13 partial sent, 14 attention sum, 15 squares, 16 router rows in LDS, 17 router product, 18 route words in LDS,
+# 19 down product
+TL_POINTS = 20
 SLOTS = 256  # launches a step
 R0, T0, SH0 = st.SLICES, 176, 192  # the router's, the routes' and the shared expert's first CTA
 HEALTH_AT = PEER_HEAD  # a peer buffer: the ranks' flags, this rank's health words, the regions
@@ -157,7 +158,6 @@ def build(key: Build):
         expert: fx.Array[fx.Int32, st.max_u(s) + sh, 16]
         kof: fx.Array[fx.Int32, (st.max_u(s) + sh) * s, 16]
         hl: fx.Array[fx.Float32, s * 128 if tp > 1 else 1, 16]
-        scan: fx.Array[fx.Int32, WAVES, 16]
         tls: fx.Array[fx.Int64, TL_POINTS, 16]
 
     assert lds_bytes(Lds) + lds_bytes(Stage) <= LDS_BYTES, lds_bytes(Lds) + lds_bytes(Stage)
@@ -217,7 +217,6 @@ def build(key: Build):
             "eslot": lds.eslot.ptr,
             "expert": lds.expert.ptr,
             "kof": lds.kof.ptr,
-            "scan": lds.scan.ptr,
             "xl": early.xl.ptr,
             "xq": quant.xq.ptr,
             "xs": quant.xs.ptr,
@@ -232,6 +231,7 @@ def build(key: Build):
                 c[region] = preg(own, play[region][0], region)
         on, tls = key.timeline, lds.tls.ptr
         stamp_begin(on, tls, tid, TL_POINTS)
+        c["mark"] = lambda k: stamp(on, tls, tid, k)
         if const_expr(tp > 1):  # noqa: SIM102 (a build switch, then a traced condition)
             if bid < st.SLICES:
                 to = peer_bases(peers, tp)

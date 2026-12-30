@@ -29,29 +29,29 @@ Callers use `amd_kernels.moe.ffn_launch` (`ffn_launch_common`). This package hol
 
 ## Performance
 8 x MI355X, FlyDSL 0.5.5, AITER 0.1.29.post1 + ROCm/aiter#8550 and #7622, random weights in GLM-5.4's shapes, graph
-replay of 24 calls over 2 weight copies (1.2 GB each), slowest rank's median us a call, mean of two runs (at 12 rows
-this kernel took 88.5 and 85.9 us; elsewhere the two are within 0.8 us). `separate`: the launches vLLM runs in its
-place, without the shared expert, which this kernel includes. It ends with the next layer's RMSNorm; `+ norm` is this
-kernel and a separate RMSNorm launch, so the same outputs.
+replay of 24 calls over 2 weight copies (1.2 GB each), slowest rank's median us a call, mean of two runs (within 0.5 us
+of each other for this kernel). `separate`: the launches vLLM runs in its place, without the shared expert, which this
+kernel includes. It ends with the next layer's RMSNorm; `+ norm` is this kernel and a separate RMSNorm launch, so the
+same outputs.
 
 | rows | separate us | this kernel us | speedup | + norm us | speedup |
 |---|---|---|---|---|---|
-| 1 | 59.9 | 33.9 | 1.77x | 36.1 | 1.66x |
-| 2 | 67.3 | 37.7 | 1.79x | 39.9 | 1.69x |
-| 3 | 70.7 | 43.9 | 1.61x | 46.3 | 1.53x |
-| 4 | 75.3 | 46.6 | 1.62x | 48.9 | 1.54x |
-| 5 | 79.1 | 56.7 | 1.40x | 59.2 | 1.34x |
-| 6 | 83.1 | 61.4 | 1.35x | 63.8 | 1.30x |
-| 7 | 87.3 | 64.3 | 1.36x | 66.7 | 1.31x |
-| 8 | 89.2 | 68.2 | 1.31x | 70.7 | 1.26x |
-| 9 | 93.1 | 72.4 | 1.29x | 74.9 | 1.24x |
-| 10 | 100.1 | 76.6 | 1.31x | 78.9 | 1.27x |
-| 11 | 107.0 | 82.0 | 1.31x | 84.4 | 1.27x |
-| 12 | 113.8 | 87.2 | 1.31x | 89.6 | 1.27x |
-| 13 | 117.3 | 88.3 | 1.33x | 90.9 | 1.29x |
-| 14 | 120.2 | 90.8 | 1.32x | 93.2 | 1.29x |
-| 15 | 122.1 | 92.4 | 1.32x | 95.1 | 1.28x |
-| 16 | 124.2 | 95.2 | 1.30x | 97.6 | 1.27x |
+| 1 | 60.9 | 29.9 | 2.04x | 31.8 | 1.92x |
+| 2 | 67.5 | 33.2 | 2.04x | 35.3 | 1.92x |
+| 3 | 70.6 | 38.2 | 1.85x | 40.3 | 1.75x |
+| 4 | 75.4 | 42.5 | 1.77x | 44.8 | 1.68x |
+| 5 | 79.5 | 52.8 | 1.50x | 55.0 | 1.44x |
+| 6 | 83.2 | 57.9 | 1.44x | 60.2 | 1.38x |
+| 7 | 87.6 | 62.1 | 1.41x | 64.5 | 1.36x |
+| 8 | 89.4 | 65.7 | 1.36x | 68.2 | 1.31x |
+| 9 | 93.5 | 69.2 | 1.35x | 71.7 | 1.30x |
+| 10 | 100.2 | 73.8 | 1.36x | 76.4 | 1.31x |
+| 11 | 107.2 | 79.2 | 1.35x | 81.8 | 1.31x |
+| 12 | 114.0 | 84.3 | 1.35x | 86.9 | 1.31x |
+| 13 | 117.5 | 85.8 | 1.37x | 88.5 | 1.33x |
+| 14 | 120.5 | 87.5 | 1.38x | 90.3 | 1.33x |
+| 15 | 122.3 | 90.1 | 1.36x | 92.8 | 1.32x |
+| 16 | 124.4 | 91.8 | 1.35x | 94.4 | 1.32x |
 
 ## Tests
 ```bash

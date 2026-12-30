@@ -36,7 +36,6 @@ from amd_kernels.common.mono.ops import (
     ballot,
     bf16_pair,
     bf16_round,
-    block_excl_scan,
     butterfly,
     fp8_pack4,
     hw_exp2,
@@ -53,6 +52,7 @@ from amd_kernels.common.mono.ops import (
     unlikely,
 )
 from amd_kernels.common.mono.plan import THREADS, WAVES
+from amd_kernels.common.mono.sync import Addr
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
@@ -73,17 +73,19 @@ UG_UNIT = 6  # 128-K steps whose weights are loaded together; a wave has two suc
 UG_UNITS = W13_STEPS // 2 // UG_UNIT  # 4 a wave (half of K)
 W2_STEPS = RI // 128  # 2
 DOWN_ROWS = H // 256  # 24 output rows a workgroup: a 16-row tile and half of another
-DOWN_BATCH = 2  # a wave's experts whose w2 is in flight together
+DOWN_BATCH = 1  # a wave's experts whose w2 is in flight together
 XQ = H // 4 + 4  # words a quantized x row: + 16 B, so 16 rows do not share LDS banks
 XSC = H // 32  # 192 e8m0, a word each
 IQ = RI // 4 + 4  # words an INTER row in LDS
 PICKS = TOPK + 1  # a token's picks, the shared expert's last
 SLICES = H // 128  # 48
 TWO_HOP_ROWS = 12  # from this many rows the smaller traffic is worth a second hop
+# copies of the squares, of the route: many CTAs re-reading one line queue behind each other, and hold up its writers
+MSQ_COPIES = ROUTE_COPIES = 8
 SLICE_LANES = 32  # threads a token: four columns each
 PEER_REGIONS = ("ar", "final")
 SUM_REGIONS = ("arsum", "outsum")  # (two hops) the settled words of ``ar`` and ``final``
-REGIONS = ("rpart", "route", "inter", "isc", "msq", "xt", "xqt", "xst") + PEER_REGIONS + SUM_REGIONS
+REGIONS = ("rpart", "route", "routes", "inter", "isc", "msq", "xt", "xqt", "xst") + PEER_REGIONS + SUM_REGIONS
 RED = WAVES * 64 * 4  # words of a tile's eight partial sums
 W13_BYTES, W2_BYTES = 2 * RI * H, H * RI
 
@@ -103,9 +105,10 @@ def region_pairs(s):
     return {
         "rpart": R_PARTS * s * E,
         "route": s * 2 * TOPK,
+        "routes": (ROUTE_COPIES - 1) * s * 2 * TOPK,  # the other copies
         "inter": s * PICKS * (RI // 4),
         "isc": s * PICKS * UG_GROUPS,
-        "msq": s * SLICES,
+        "msq": MSQ_COPIES * s * SLICES,
         "xt": s * H // 2,
         "xqt": s * H // 4,
         "xst": s * XSC,
@@ -151,6 +154,15 @@ def _cat8(lo, hi):
     return fx.Vector.from_elements([lo[i] for i in range(4)] + [hi[i] for i in range(4)], fx.Int32)
 
 
+@traced
+def gate(c, region, i):
+    """One thread waits for pair ``i``, the workgroup behind it. A bulk wait that starts microseconds early re-reads all
+    of its words in every workgroup until they land, and slows the hand-offs before it."""
+    if c["tid"] == 0:
+        c["poll"]([(c[region], i, 1)])
+    gpu.barrier()
+
+
 # ---------------------------------------------------------------- router
 def router_loads(c, i):
     """Task i = row group * R_PARTS + K part: this wave's 128-wide chunk of 16 gate rows, a lane 64 contiguous bytes
@@ -178,16 +190,41 @@ def router_rows(c, q0):
 
 @traced
 def router_rows_polled(c, q0):
-    """``router_rows`` from the slices' tagged rows."""
+    """``router_rows`` from the slices' stream rows and squares: the task normalizes its own columns, so the router does
+    not wait for the slices' own norm."""
     s, tid = c["S"], c["tid"]
     n = s * RK // 4
     ix = [fx.min(tid + THREADS * j, n - 1) for j in range(-(-n // THREADS))]
+    wn = [_f4(_load2(c["post_norm"], q0 * (RK // 2) + v % (RK // 4) * 2)) for v in ix]
+    t, i = fx.min(tid // SLICE_LANES, s - 1), tid % SLICE_LANES
     got = c["poll"]([(c["xt"], v // (RK // 4) * (H // 2) + q0 * (RK // 2) + v % (RK // 4) * 2, 2) for v in ix])
-    for v, g in zip(ix, got):
-        at = c["xl"] + (v // (RK // 4) * (XR // 2) + v % (RK // 4) * 2)
-        fx.ptr_store(g[0], at)
-        fx.ptr_store(g[1], at + 1)
+    inv = _rcp_rms(c, poll_msq(c, t, i), i)
+    if (tid < s * SLICE_LANES) & (i == 0):
+        fx.ptr_store(inv, c["red"] + t)
     gpu.barrier()
+    for v, g, m in zip(ix, got, wn):
+        at = c["xl"] + (v // (RK // 4) * (XR // 2) + v % (RK // 4) * 2)
+        inv, h = fx.ptr_load(c["red"] + v // (RK // 4)), _f4(g)
+        x = _pair_words([bf16_round(h[d] * inv * m[d]) for d in range(4)])
+        fx.ptr_store(x[0], at)
+        fx.ptr_store(x[1], at + 1)
+    gpu.barrier()
+
+
+@traced
+def poll_msq(c, t, i):
+    """Token t's squares from this CTA's copy, a pair for each of the first threads i of ``SLICE_LANES``."""
+    a = b = fx.Int32(0)
+    if (c["tid"] < c["S"] * SLICE_LANES) & (i < SLICES // 2):
+        got = c["poll"]([(c["msq"], (fx.block_idx.x % MSQ_COPIES * c["S"] + t) * SLICES + i * 2, 2)])[0]
+        a, b = got[0], got[1]
+    return [a, b]
+
+
+def _rcp_rms(c, m, i):
+    """1 / rms of a token's row from its slices' squares ``m`` (``poll_msq``), the same bits wherever it is computed."""
+    ms = butterfly((i < SLICES // 2).select(f32_of(m[0]) + f32_of(m[1]), fx.Float32(0.0)), (16, 8, 4, 2, 1))
+    return hw_rsq(ms * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
 
 
 @traced
@@ -199,6 +236,7 @@ def stage_router(c, i, ops):
         router_rows_polled(c, q0)
     else:
         router_rows(c, q0)
+    c["mark"](16)
     live = wave < RK // RCH
     kk = fx.min(wave, RK // RCH - 1) * RCH + lane // 16 * 8
     t = fx.min(lane % 16, s - 1)
@@ -209,6 +247,7 @@ def stage_router(c, i, ops):
         acc = mfma_bf16(ops[q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc)
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
+    c["mark"](17)
     if tid < s * (ROWS // 2):
         t, r = tid // (ROWS // 2), tid % (ROWS // 2) * 2
         vals = [i32_of(row_sum(red, r + d, t)) for d in range(2)]
@@ -221,6 +260,8 @@ def route_parts(c, t):
     """Token t's partials -> LDS ``vals[part][expert]``, wave q part q."""
     lane, wave, s = c["lane"], c["wave"], c["S"]
     at = (wave * s + t) * E + 4 * lane
+    # before the wait, not after it: a round trip less
+    c["bias_v"] = [f32_of(_load1(c["bias"], lane + 64 * i)) for i in range(E // 64)]
     got = c["poll"]([(c["rpart"], at, 2), (c["rpart"], at + 2, 2)])
     for d in range_constexpr(4):
         fx.ptr_store(f32_of(got[d // 2][d % 2]), c["vals"] + (wave * E + 4 * lane + d))
@@ -245,20 +286,24 @@ def _route_out(c, t, sel, rank, me, ms):
     mul = fx.Float32(c["route_scale"]) / total
     if sel:
         at = t * 2 * TOPK + rank
-        c["put"](c["route"], at, fx.min(fx.max(me, 0), fx.Int32(E - 1)))
+        me = fx.min(fx.max(me, 0), fx.Int32(E - 1))
+        c["put"](c["route"], at, me)
         c["put"](c["route"], at + TOPK, ms * mul)
+        for q in range_constexpr(ROUTE_COPIES - 1):
+            c["put"](c["routes"], q * c["S"] * 2 * TOPK + at, me)
+            c["put"](c["routes"], q * c["S"] * 2 * TOPK + at + TOPK, ms * mul)
 
 
 @traced
 def stage_route(c, t):
     """Token t (wave 0, experts lane + 64 i): logits = the parts in part order, sigmoid + bias, the top 8 by (choice
-    descending, lower expert first). The 8th largest lane maximum bounds the 8th largest choice from below: the choices
-    at or above it (at most 32 when finite) are compacted and each ranked against the others. More than 64 candidates
-    cannot be ranked so (a warm-up's NaN row): the exact 8th choice by a bit search first."""
-    lane, wave, red = c["lane"], c["wave"], c["red"]
+    descending, lower expert first). The least of eight disjoint groups' maxima bounds the 8th largest choice from
+    below: the choices at or above it (about 17 for choices in random order) are compacted and each ranked against the
+    others. More than 64 candidates cannot be ranked so (a warm-up's NaN row): the exact 8th choice by a bit search
+    first."""
+    lane, wave, red, bias = c["lane"], c["wave"], c["red"], c["bias_v"]
     if wave == 0:
         per = E // 64
-        bias = [f32_of(_load1(c["bias"], lane + 64 * i)) for i in range(per)]
         keys, sigs = [], []
         for i in range_constexpr(per):
             lg = fx.ptr_load(c["vals"] + (lane + 64 * i))
@@ -278,10 +323,10 @@ def stage_route(c, t):
         lm = keys[0]
         for i in range_constexpr(1, per):
             lm = (keys[i] > lm).select(keys[i], lm)
-        th = fx.Uint32(0)
-        for bit in range_constexpr(31, -1, -1):
-            cand = th | fx.Uint32(1 << bit)
-            th = (popcount(ballot(lm >= cand)) >= TOPK).select(cand, th)
+        # eight groups of 8 lanes: each has a choice at or above the least of the groups' maxima
+        flip = fx.Int32(-2147483648)  # as signed words: the lane swaps return Int32
+        lm = butterfly(butterfly(fx.Int32(lm) ^ flip, (4, 2, 1), fx.max), (32, 16, 8), fx.min)
+        th = fx.Uint32(uniform(lm) ^ flip)
         n_c = count_ge(th)
         if unlikely(n_c > 64):
             # ties at the 8th choice: only the lowest experts among them can win
@@ -350,6 +395,16 @@ def _f4(w):
     return [f32_of(w[d // 2] << 16) if d % 2 == 0 else f32_of(w[d // 2] & fx.Int32(-65536)) for d in range(4)]
 
 
+@traced
+def _live_sum(c, region, t, pair, live):
+    """``_peer_sum`` in the live threads, 0 in the others: those would re-read the last token's words all the while."""
+    a0 = a1 = a2 = a3 = fx.Float32(0.0)
+    if live:
+        v = _peer_sum(c, region, t, pair)
+        a0, a1, a2, a3 = v[0], v[1], v[2], v[3]
+    return [a0, a1, a2, a3]
+
+
 def _peer_sum(c, region, t, pair):
     """Four columns of every rank's partial, summed in rank order (the same words and order on every rank)."""
     got = c["poll"]([(c[region], (p * c["S"] + t) * (H // 2) + pair, 2) for p in range(c["tp"])])
@@ -389,39 +444,47 @@ def settle(c, region, sums, peers, t, pair, live, base):
         words = _pair_words([base[d] + tot[d] for d in range(4)])
         for p in range_constexpr(c["tp"]):
             c["put_words"](peers[p], t * (H // 2) + pair, words)
-    return c["poll"]([(c[sums], t * (H // 2) + pair, 2)])[0]
+    a = b = fx.Int32(0)
+    if live:
+        got = c["poll"]([(c[sums], t * (H // 2) + pair, 2)])[0]
+        a, b = got[0], got[1]
+    return [a, b]
 
 
 @traced
 def stage_slice(c, j, peers, sums):
-    """Columns 128 j ..: h = bf16(residual + sum of the ranks' attention partials), kept in LDS for ``stage_final``;
-    x = bf16(h * weight / rms(h)) -> XT; x's MXFP8 -> XQT, XST. The squares meet through MSQ, a word a slice."""
+    """Columns 128 j ..: h = bf16(residual + sum of the ranks' attention partials) -> XT, and kept in LDS for
+    ``stage_final``; x = bf16(h * weight / rms(h)), its MXFP8 -> XQT, XST. The squares meet through MSQ, a word a
+    slice."""
+    s = c["S"]
     t, i, live, pair = _slice_item(c, j)
     part = _load2(c["x"], t * (H // 2) + pair)
     res = _f4(_load2(c["residual"], t * (H // 2) + pair))
     wn = _f4(_load2(c["post_norm"], pair))
     if live:
         push(c, peers, t, pair, [part[0], part[1]])
+    c["mark"](13)
     if const_expr(two_hop(c["S"])):
         h = _f4(settle(c, "ar", "arsum", sums, t, pair, live, res))
     else:
-        tot = _peer_sum(c, "ar", t, pair)
+        tot = _live_sum(c, "ar", t, pair, live)
         h = [bf16_round(res[d] + tot[d]) for d in range(4)]
+    c["mark"](14)
     sq = butterfly(h[0] * h[0] + h[1] * h[1] + h[2] * h[2] + h[3] * h[3], (16, 8, 4, 2, 1))
     if live:
         for d in range_constexpr(4):
             fx.ptr_store(h[d], c["hl"] + (t * 128 + 4 * i + d))
         if i == 0:
-            c["put"](c["msq"], t * SLICES + j, sq)
-    m = c["poll"]([(c["msq"], t * SLICES + fx.min(i, SLICES // 2 - 1) * 2, 2)])[0]
-    ms = butterfly((i < SLICES // 2).select(f32_of(m[0]) + f32_of(m[1]), fx.Float32(0.0)), (16, 8, 4, 2, 1))
-    inv = hw_rsq(ms * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
+            for q in range_constexpr(MSQ_COPIES):
+                c["put"](c["msq"], (q * s + t) * SLICES + j, sq)
+        c["put_words"](c["xt"], t * (H // 2) + pair, _pair_words(h))
+    inv = _rcp_rms(c, poll_msq(c, t, i), i)
+    c["mark"](15)
     x = [bf16_round(h[d] * inv * wn[d]) for d in range(4)]
     amax = fx.max(fx.max(abs(x[0]), abs(x[1])), fx.max(abs(x[2]), abs(x[3])))
     code = code_ceil(butterfly(amax, (4, 2, 1), fx.max) * fx.Float32(1.0 / 448.0))
     r = rcp_pow2(code)
     if live:
-        c["put_words"](c["xt"], t * (H // 2) + pair, _pair_words(x))
         c["put_words"](c["xqt"], t * (H // 4) + j * 32 + i, [fp8_pack4(*[clamp_fp8(v * r) for v in x])])
         if i % 8 == 0:
             c["put"](c["xst"], t * XSC + j * 4 + i // 8, code)
@@ -438,7 +501,7 @@ def stage_final(c, j):
         if live:
             bo.buffer_store(fx.Vector.from_elements([got[0], got[1]], fx.Int32), rsrc(c["out"]), t * (H // 2) + pair)
     else:
-        tot = _peer_sum(c, "final", t, pair)
+        tot = _live_sum(c, "final", t, pair, live)
         if live:
             v = [fx.ptr_load(c["hl"] + (t * 128 + 4 * i + d)) + tot[d] for d in range(4)]
             w = fx.Vector.from_elements(_pair_words(v), fx.Int32)
@@ -453,6 +516,7 @@ def load_quant(c):
     n, ns = s * (H // 8), s * (XSC // 2)
     ix = [fx.min(tid + THREADS * j, n - 1) for j in range(-(-n // THREADS))]
     iy = [fx.min(tid + THREADS * j, ns - 1) for j in range(-(-ns // THREADS))]
+    gate(c, "xst", (s - 1) * XSC + fx.block_idx.x % SLICES * 4)
     got = c["poll"]([(c["xst"], v * 2, 2) for v in iy] + [(c["xqt"], v * 2, 2) for v in ix])
     for v, g in zip(iy, got):
         fx.ptr_store(g[0], c["xs"] + v * 2)
@@ -513,7 +577,9 @@ def load_route(c):
     n, npk, nk = s * 2 * TOPK, s * TOPK, max_u(s) * s
     assert n <= THREADS and E <= THREADS
     if tid < n // 2:
-        got = c["poll"]([(c["route"], 2 * tid, 2)])
+        q = fx.block_idx.x % ROUTE_COPIES  # copy 0 lies in ``route``, the others follow each other in ``routes``
+        a = (q == 0).select(c["route"].value, c["routes"].value + fx.Int64((q - 1) * (n * 8)))
+        got = c["poll"]([(Addr("route", c["route"].space, a), 2 * tid, 2)])
         fx.ptr_store(got[0][0], c["route_l"] + 2 * tid)
         fx.ptr_store(got[0][1], c["route_l"] + (2 * tid + 1))
     if tid < E:
@@ -522,23 +588,26 @@ def load_route(c):
         if tid + THREADS * i < nk:
             fx.ptr_store(fx.Int32(-1), c["kof"] + (sh * s + tid + THREADS * i))
     gpu.barrier()
+    c["mark"](18)
     j = fx.min(tid, npk - 1)
     # after a failed wait the words are garbage: the clamp keeps every address in range
     e = fx.max(fx.min(fx.ptr_load(c["route_l"] + (j // TOPK * 2 * TOPK + j % TOPK)), E - 1), 0)
     if tid < npk:
         fx.ptr_store(fx.Int32(1), c["eslot"] + e)
     gpu.barrier()
-    f = (tid < E).select(fx.ptr_load(c["eslot"] + fx.min(tid, E - 1)), fx.Int32(0))
-    off, tot = block_excl_scan(f, lane, wave, c["scan"])
-    gpu.barrier()
-    if f == 1:
-        fx.ptr_store(off + sh, c["eslot"] + tid)
-        fx.ptr_store(tid, c["expert"] + (off + sh))
-    gpu.barrier()
+    # each wave holds the picked experts as four masks: a slot is a count of bits, no scan through LDS
+    at, tot = fx.Int32(sh), fx.Int32(sh)
+    for i in range_constexpr(E // 64):
+        hit = fx.ptr_load(c["eslot"] + (lane + 64 * i)) != 0
+        m = ballot(hit)
+        if hit & (wave == 0):
+            fx.ptr_store(lane + 64 * i, c["expert"] + (tot + lanes_below(m, lane)))
+        at = at + (e // 64 > i).select(popcount(m), (e // 64 == i).select(lanes_below(m, e % 64), fx.Int32(0)))
+        tot = tot + popcount(m)
     if tid < npk:
-        fx.ptr_store(tid % TOPK, c["kof"] + (fx.ptr_load(c["eslot"] + e) * s + tid // TOPK))
+        fx.ptr_store(tid % TOPK, c["kof"] + (at * s + tid // TOPK))
     gpu.barrier()
-    return uniform(tot) + sh
+    return uniform(tot)
 
 
 # ---------------------------------------------------------------- gate / up
@@ -725,6 +794,7 @@ def stage_down(c, bid, nt, ops):
     for p in range_constexpr(2):
         fx.ptr_store(tot[p], red + (p * RED + (wave * 64 + lane) * 4))
     gpu.barrier()
+    c["mark"](19)
     n = DOWN_ROWS // 4
     if tid < s * n:
         tt, row = tid // n, bid * DOWN_ROWS + tid % n * 4
