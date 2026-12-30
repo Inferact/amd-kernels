@@ -5,12 +5,13 @@
 rows, unequal and empty ranks, ids that are not routed, 48, 49, 56 and 63 experts per rank, an FP8 shared expert in
 the launch at 49 and 62 experts per rank in every tier (64-row shared blocks in the 128-row tier; and, under a lower
 token bound, the routed experts alone above it, also on some ranks only; bf16 rows rejected); the MXFP8 return
-(``fp8_return``) against its contract, also where the ranks run different tiers; the MXFP4 dispatch (``fp4_dispatch``,
-with the shared expert and MXFP8 rows, also with the MXFP8 return, and without it on bf16 rows) against its contract
-and its arena rows bit for bit against ``reference.quantize_mxfp4``; the register MXFP8 return epilogue and the
-one-record item decode (``reg_epilogue``, ``record_decode``) bit for bit against the same pool without them, also with
-only some ranks using them; two runs and a CUDA graph replay with new inputs
-are bitwise identical to the eager run; nothing compiles after the warm-up. Skipped with fewer than 8 GPUs
+(``fp8_return``, with the shared expert, and the routed experts alone on MXFP8 and bf16 rows) against its contract,
+also where the ranks run different tiers; the MXFP4 dispatch (``fp4_dispatch``, with the shared expert and MXFP8 rows,
+also with the MXFP8 return, and without it on bf16 rows) against its contract and its arena rows bit for bit against
+``reference.quantize_mxfp4``; the register MXFP8 return epilogue and the one-record item decode (``reg_epilogue``,
+``record_decode``) bit for bit against the same pool without them, also with only some ranks using them; the mixed
+blocks and the tile-major order bit for bit against the calls without them; two runs and a CUDA graph replay with new
+inputs are bitwise identical to the eager run; nothing compiles after the warm-up. Skipped with fewer than 8 GPUs
 (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
 
 import ctypes
@@ -260,20 +261,21 @@ def test_shared_expert_pool_rejects_bf16():
         ep(torch.zeros((4, 5120), dtype=torch.bfloat16), None, None, None, None)
 
 
-def fp8_return_worker(rank, errors, cases, graph_counts):
-    """``ExpertParallel(fp8_return=True)`` with the FP8 shared expert: where every rank runs the 128-row tier, the
-    output against ``reference.ep_reference(mxfp8_return=True)`` (cosine >= 0.99995, each row >= 0.9995); where the
-    ranks' tiers differ, and below the tier, the call returns bf16: the bf16 contract; two runs and a graph replay bit
-    for bit; nothing compiles after the warm-up."""
+def fp8_return_worker(rank, errors, cases, graph_counts, shared_expert=True, bf16=False):
+    """``ExpertParallel(fp8_return=True)`` (``shared_expert``: with the FP8 shared expert, else the routed experts
+    alone; ``bf16``: on bf16 rows, else MXFP8): where every rank runs the 128-row tier, the output against
+    ``reference.ep_reference(mxfp8_return=True)`` (cosine >= 0.99995, each row >= 0.9995); where the ranks' tiers
+    differ, and below the tier, the call returns bf16: the bf16 contract; two runs and a graph replay bit for bit;
+    nothing compiles after the warm-up."""
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
     from flydsl.compiler.jit_function import MlirCompiler
 
     dev = torch.device("cuda", torch.cuda.current_device())
     epr = 49
     raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
-    shared = wl.make_fp8_shared(500 + rank, dev)
+    shared = wl.make_fp8_shared(500 + rank, dev) if shared_expert else None
     w = ExpertWeights.from_row_major(*raws[rank], shared_expert=shared)
-    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, shared_expert=True, fp8_return=True)
+    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, shared_expert=shared_expert, fp8_return=True)
     ep.warm_up(w)
     orig = MlirCompiler.compile
 
@@ -285,11 +287,12 @@ def fp8_return_worker(rank, errors, cases, graph_counts):
         for ci, (kind, counts, hinted) in enumerate(cases):
             m = counts[rank]
             ids, tw = wl.make_routes(max(m, 1), WORLD, kind, 41 * ci + rank, dev, epr)
-            _, codes, scales = wl.make_tokens(max(m, 1), 97 * ci + rank, dev)
-            ids, tw, codes, scales = ids[:m], tw[:m], codes[:m], scales[:m]
+            x, codes, scales = wl.make_tokens(max(m, 1), 97 * ci + rank, dev)
+            ids, tw, x, codes, scales = ids[:m], tw[:m], x[:m], codes[:m], scales[:m]
             hint = max(counts) if hinted else None
-            out = ep(codes, scales, w, tw, ids, rows_hint=hint)
-            again = ep(codes, scales, w, tw, ids, rows_hint=hint)
+            args = (x, None) if bf16 else (codes, scales)  # the dispatch quantizes bf16 rows to (codes, scales)
+            out = ep(*args, w, tw, ids, rows_hint=hint)
+            again = ep(*args, w, tw, ids, rows_hint=hint)
             torch.cuda.synchronize()
             tag = f"rank {rank} fp8_return case {ci} {kind} counts {counts}"
             if not torch.equal(out, again):
@@ -332,11 +335,29 @@ def fp8_return_worker(rank, errors, cases, graph_counts):
 
 def test_ranks8_fp8_return():
     # the 128-row tier with the group's hint (uniform, all-to-rank-0, skewed, 1024 tokens), the ranks' own counts
-    # (tiers differ: the call returns bf16), and a call below the tier
+    # (tiers differ: the call returns bf16), a call below the tier, and the 64-row tier sized for 512 tokens (MXFP8
+    # return) and for 510 (bf16 return)
     cases = [("uniform", [768] * WORLD, True), ("hot", [600, 0, 5, 300, 64, 1, 128, 33], True),
              ("skew", [1024] * WORLD, True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
-             ("skew", [600, 3, 64, 0, 200, 448, 17, 96], False), ("uniform", [96] * WORLD, True)]
+             ("skew", [600, 3, 64, 0, 200, 448, 17, 96], False), ("uniform", [96] * WORLD, True),
+             ("skew", [432] * WORLD, True), ("uniform", [255] * WORLD, True)]
     run_on_8_gpus(fp8_return_worker, cases, [768, 600, 0, 7, 200, 48, 513, 96], timeout=1800)
+
+
+# the 128-row tier, the 64-row tier sized for 512 tokens (MXFP8 return without MXFP4 rows), ranks in different tiers
+FP8_RETURN_ROUTED = [("uniform", [768] * WORLD, True), ("hot", [600, 0, 5, 300, 64, 1, 128, 33], True),
+                     ("skew", [432] * WORLD, True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
+                     ("uniform", [96] * WORLD, True)]
+
+
+def test_ranks8_fp8_return_routed():
+    # a pool without the shared expert: the routed experts' MXFP8 return on MXFP8 rows
+    run_on_8_gpus(fp8_return_worker, FP8_RETURN_ROUTED, [768, 600, 0, 7, 200, 48, 513, 96], False, timeout=1800)
+
+
+def test_ranks8_fp8_return_bf16():
+    # bf16 rows (quantized in the dispatch), the routed experts' MXFP8 return
+    run_on_8_gpus(fp8_return_worker, FP8_RETURN_ROUTED, [768, 600, 0, 7, 200, 48, 513, 96], False, True, timeout=1800)
 
 
 def _own_arena_rows(ep, m):
@@ -360,8 +381,9 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
     """``ExpertParallel(fp4_dispatch=True)`` (``shared_expert``: with the FP8 shared expert and MXFP8 rows, else MXFP8
     and bf16 rows; ``fp8_return``: and the MXFP8 return; ``fp4_gemm2``: and the MXFP4 activations, FP4 x FP4 GEMM2):
     where the group's hint is above ``FP4_DISPATCH_HINT`` the output against
-    ``reference.ep_reference(mxfp4_dispatch=True, mxfp4_gemm2=fp4_gemm2)`` (cosine >= 0.99999, each row >= 0.9999; with the
-    MXFP8 return its bounds) and the rows the rank sent to itself bit for bit against ``reference.quantize_mxfp4``;
+    ``reference.ep_reference(mxfp4_dispatch=True, mxfp4_gemm2=fp4_gemm2)`` (cosine >= 0.99999, each row >= 0.9999;
+    with the MXFP8 return its bounds) and the rows the rank sent to itself bit for bit against
+    ``reference.quantize_mxfp4``;
     other calls (lower hint, or each rank's own count) the MXFP8 contract; two runs and a graph replay bit for bit;
     nothing compiles after the warm-up."""
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
@@ -396,8 +418,8 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
                 out = ep(*args, w, tw, ids, rows_hint=hint)
                 again = ep(*args, w, tw, ids, rows_hint=hint)
                 torch.cuda.synchronize()
-                tag = (f"rank {rank} fp4_dispatch{' fp4_gemm2' if fp4_gemm2 else ''} case {ci} {kind} counts {counts} hint {hint} "
-                       f"{'bf16' if bf16 else 'mxfp8'}")
+                tag = (f"rank {rank} fp4_dispatch{' fp4_gemm2' if fp4_gemm2 else ''} case {ci} {kind} counts {counts} "
+                       f"hint {hint} {'bf16' if bf16 else 'mxfp8'}")
                 if not torch.equal(out, again):
                     errors.append(f"{tag}: two runs differ")
                 if not m:
@@ -564,7 +586,6 @@ def options_worker(rank, errors, cases, graph_counts, served):
         MlirCompiler.compile = orig
 
 
-
 def test_ranks8_reg_epilogue_record_decode():
     # the served decode path
     run_on_8_gpus(options_worker, FP4_CASES, FP4_GRAPH, True, timeout=1800)
@@ -572,3 +593,67 @@ def test_ranks8_reg_epilogue_record_decode():
 
 def test_ranks8_record_decode_bf16():
     run_on_8_gpus(options_worker, FP4_CASES[:7] + FP4_CASES[8:], FP4_GRAPH, False, timeout=1800)
+
+
+def threshold_worker(rank, errors, cases, name, keyword, options):
+    """``host.<name>`` as it is against ``host.<name>`` above every sized token count, bit for bit (``options``:
+    ``ExpertParallel`` keywords; MXFP8 rows, the group's largest count as the hint): the threshold only reorders work
+    or regroups rows (the same records, each row's K order and the combine's slot order). The recorded
+    ``compile_fused`` keywords must show ``keyword`` on, then off, in every case."""
+    from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    epr = 49
+    raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
+    shared = wl.make_fp8_shared(500 + rank, dev) if options.get("shared_expert") else None
+    w = ExpertWeights.from_row_major(*raws[rank], shared_expert=shared)
+    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, **options)
+    orig_compile, orig_value = host.compile_fused, getattr(host, name)
+    seen = []
+
+    def recording(**kw):
+        seen.append(bool(kw.get(keyword)))
+        return orig_compile(**kw)
+
+    host.compile_fused = recording
+    try:
+        for ci, (kind, counts) in enumerate(cases):
+            m, hint = counts[rank], max(counts)
+            ids, tw = wl.make_routes(max(m, 1), WORLD, kind, 47 * ci + rank, dev, epr)
+            _, codes, scales = wl.make_tokens(max(m, 1), 83 * ci + rank, dev)
+            ids, tw, codes, scales = ids[:m], tw[:m], codes[:m], scales[:m]
+            outs = []
+            for value in (orig_value, host.MAX_TOKENS + 1):
+                setattr(host, name, value)
+                outs.append(ep(codes, scales, w, tw, ids, rows_hint=hint).clone())
+            torch.cuda.synchronize()
+            tag = f"rank {rank} {name} case {ci} {kind} counts {counts}"
+            if seen[-2:] != [True, False]:
+                errors.append(f"{tag}: compile_fused {keyword} {seen[-2:]}, want [True, False]")
+            if not torch.equal(outs[0], outs[1]):
+                errors.append(f"{tag}: differs from the call without it")
+    finally:
+        host.compile_fused = orig_compile
+        setattr(host, name, orig_value)
+
+
+def test_ranks8_mixed_blocks_bitwise():
+    # 64-row calls sized for 511-512 tokens on every rank (several 64-row blocks per hot expert), with the shared expert
+    cases = [("skew", [432] * WORLD), ("hot", [511, 0, 5, 300, 64, 1, 128, 33]), ("uniform", [512] * WORLD)]
+    run_on_8_gpus(threshold_worker, cases, "MIX_FROM", "mix", {"shared_expert": True, "fp4_dispatch": True},
+                  timeout=1800)
+
+
+TILE_MAJOR_CASES = [("skew", [432] * WORLD), ("hot", [600, 0, 5, 300, 64, 1, 128, 33]), ("skew", [1024] * WORLD)]
+
+
+def test_ranks8_tile_major_bitwise():
+    # tile-major against block-major XCD runs (TILE_MAJOR_FROM above every sized count): the default pool (MXFP8 rows,
+    # bf16 return) on 64-row calls sized for 512 tokens and on the 128-row tier
+    run_on_8_gpus(threshold_worker, TILE_MAJOR_CASES, "TILE_MAJOR_FROM", "tile_major", {}, timeout=1800)
+
+
+def test_ranks8_tile_major_bitwise_served():
+    # the same with the shared expert, the MXFP8 return (the 128-row tier's late retire), MXFP4 rows and fp4_gemm2
+    served = {"shared_expert": True, "fp8_return": True, "fp4_dispatch": True, "fp4_gemm2": True}
+    run_on_8_gpus(threshold_worker, TILE_MAJOR_CASES, "TILE_MAJOR_FROM", "tile_major", served, timeout=1800)

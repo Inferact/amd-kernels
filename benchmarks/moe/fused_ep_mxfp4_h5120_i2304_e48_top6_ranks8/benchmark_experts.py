@@ -8,7 +8,10 @@ back; us per call = max over the ranks; the rounds run A B ... B A over the rout
 on rank 0, every route on the token's own rank) and then over per-rank token counts (``--imb``: one rank with T, the
 others T / 8; or T (r + 1) / 8). The weights (0.9 GB per rank) are shared by all calls and exceed the last-level cache.
 ``--shared``: a pool with the FP8 shared expert (MXFP8 rows); every case runs as two arms, the routed experts alone
-(``w.routed()``) and with the shared expert in the launch (where ``runs_shared_expert`` holds).
+(``w.routed()``) and with the shared expert in the launch (where ``runs_shared_expert`` holds). ``--epr``: local experts
+per rank; ``--fp8-return`` / ``--fp4-dispatch``: an ``ExpertParallel(fp8_return=True)`` /
+``(fp4_dispatch=True)`` pool (the MXFP4 dispatch needs a rows hint above ``host.FP4_DISPATCH_HINT``: ``--hint``);
+``--fp4-gemm2``: and ``fp4_gemm2``.
 """
 import argparse
 import json
@@ -20,7 +23,7 @@ import torch.distributed as dist
 EPR, TOPK, H, I = 48, 6, 5120, 2304
 
 
-def make_weights(rank, dev, shared=False):
+def make_weights(rank, dev, shared=False, epr=EPR):
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import ExpertWeights
 
     g = torch.Generator(device=dev).manual_seed(9000 + rank)
@@ -33,14 +36,14 @@ def make_weights(rank, dev, shared=False):
         return torch.where((c & 0x7F) == 0x7F, c ^ 1, c).view(torch.float8_e4m3fn)
 
     se = (fp8((2 * I, H)), rnd(110, 116, (2 * I // 32, H // 32)), fp8((H, I)), rnd(110, 116, (H // 32, I // 32)))
-    return ExpertWeights.from_row_major(rnd(0, 256, (EPR, 2 * I, H // 2)), rnd(120, 125, (EPR, 2 * I, H // 32)),
-                                        rnd(0, 256, (EPR, H, I // 2)), rnd(120, 125, (EPR, H, I // 32)),
+    return ExpertWeights.from_row_major(rnd(0, 256, (epr, 2 * I, H // 2)), rnd(120, 125, (epr, 2 * I, H // 32)),
+                                        rnd(0, 256, (epr, H, I // 2)), rnd(120, 125, (epr, H, I // 32)),
                                         shared_expert=se if shared else None)
 
 
-def make_inputs(n_tokens, route, rank, world, dev, n, seed):
+def make_inputs(n_tokens, route, rank, world, dev, n, seed, epr=EPR):
     """``n`` distinct (tokens, route weights, ids): ``uniform`` | ``zipf`` | ``hot`` | ``local``."""
-    experts = EPR * world
+    experts = epr * world
     xs, ws, ids = [], [], []
     for i in range(n):
         g = torch.Generator(device=dev).manual_seed(seed + 1000 * rank + i)
@@ -53,10 +56,10 @@ def make_inputs(n_tokens, route, rank, world, dev, n, seed):
             u = torch.rand(n_tokens, experts, device=dev, generator=g).clamp_(1e-9, 1 - 1e-9)
             s = logp - torch.log(-torch.log(u))
         elif route == "hot":
-            s[:, EPR:] -= 1e4
+            s[:, epr:] -= 1e4
         elif route == "local":
-            s[:, : rank * EPR] -= 1e4
-            s[:, (rank + 1) * EPR:] -= 1e4
+            s[:, : rank * epr] -= 1e4
+            s[:, (rank + 1) * epr:] -= 1e4
         v, idx = torch.topk(s, TOPK, dim=-1)
         xs.append(x)
         ws.append(torch.softmax(v, -1).contiguous())
@@ -98,6 +101,10 @@ def main():
     parser.add_argument("--mxfp8", action="store_true", help="MXFP8 rows instead of bf16")
     parser.add_argument("--hint", type=float, default=0, help="rows_hint = hint x the rank's token count")
     parser.add_argument("--shared", action="store_true", help="FP8 shared expert pool: routed / routed + shared arms")
+    parser.add_argument("--epr", type=int, default=EPR, help="local experts per rank")
+    parser.add_argument("--fp8-return", action="store_true", help="ExpertParallel(fp8_return=True)")
+    parser.add_argument("--fp4-dispatch", action="store_true", help="ExpertParallel(fp4_dispatch=True)")
+    parser.add_argument("--fp4-gemm2", action="store_true", help="ExpertParallel(fp4_gemm2=True), with --fp4-dispatch")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     rank, world, local = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
@@ -107,8 +114,9 @@ def main():
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import ExpertParallel
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8.reference import quantize_mxfp8
 
-    w = make_weights(rank, dev, args.shared)
-    ep = ExpertParallel(rank, world, dist.group.WORLD, dev, shared_expert=args.shared)
+    w = make_weights(rank, dev, args.shared, args.epr)
+    ep = ExpertParallel(rank, world, dist.group.WORLD, dev, epr=args.epr, shared_expert=args.shared,
+                        fp8_return=args.fp8_return, fp4_dispatch=args.fp4_dispatch, fp4_gemm2=args.fp4_gemm2)
     args.mxfp8 = args.mxfp8 or args.shared
     scenarios = [(str(t), [t] * world) for t in map(int, args.tokens.split(",")) if t]
     for t in [int(v) for v in args.imb_tokens.split(",") if v]:
@@ -131,7 +139,7 @@ def main():
                 wc = w if arm == "shared" else w.routed()
             else:
                 route_kind = route
-            xs, ws, ids = make_inputs(counts[rank], route_kind, rank, world, dev, args.ninputs, 5000)
+            xs, ws, ids = make_inputs(counts[rank], route_kind, rank, world, dev, args.ninputs, 5000, args.epr)
             if args.mxfp8:
                 q = [quantize_mxfp8(x) for x in xs]
 

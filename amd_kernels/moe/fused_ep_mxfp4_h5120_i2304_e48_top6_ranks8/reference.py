@@ -19,7 +19,8 @@ saturating) of ``act * 2^(127 - e8m0)``; ``slot = bf16(w_route * (q @ w2[e].T))`
 slots in slot order, fp32)``. The kernels accumulate in another order, so a bf16 slot or a code of ``act`` may differ
 near a rounding tie (4 % of the slots differ in one bf16 ulp): the tests bound the cosine over the output >= 0.99999
 (each row >= 0.9999) and check two runs, and a graph replay, bit for bit. ``ExpertParallel(fp8_return=True)`` returns
-the routed slots of the 128-row tier as MXFP8 (``ep_reference(mxfp8_return=True)``: each bf16 slot quantized as
+the routed slots of the 128-row tier, and of the 64-row calls from ``host.FP8_RETURN_FROM`` sized tokens, as MXFP8
+(``ep_reference(mxfp8_return=True)``: each bf16 slot quantized as
 ``quantize_mxfp8`` and back before the sum; a slot near an MXFP8 rounding tie may differ in one e4m3 code: the tests
 bound the cosine >= 0.99995, each row >= 0.9995). ``ExpertParallel(fp4_dispatch=True)`` sends the routed rows of
 its calls above ``host.FP4_DISPATCH_HINT`` as MXFP4 (``ep_reference(mxfp4_dispatch=True)``: the routed experts take
@@ -184,8 +185,8 @@ def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, shared_expe
     not routed and contributes zero). ``shared_expert``: the source rank's FP8 shared expert ``(w13, w13_scale, w2,
     w2_scale)`` (module docstring). ``mxfp8_return``: the routed slots of ``ExpertParallel(fp8_return=True)``.
     ``mxfp4_dispatch``: the routed rows of ``ExpertParallel(fp4_dispatch=True)`` (``x_scales`` None: ``x_codes`` are
-    bf16 rows). ``mxfp4_gemm2``: the routed experts' activations of ``ExpertParallel(fp4_gemm2=True)`` (``quantize_mxfp4``
-    of the clamp-SwiGLU output instead of ``quantize_mxfp8``)."""
+    bf16 rows). ``mxfp4_gemm2``: the routed experts' activations of ``ExpertParallel(fp4_gemm2=True)``
+    (``quantize_mxfp4`` of the clamp-SwiGLU output instead of ``quantize_mxfp8``)."""
     if x_scales is None:
         assert mxfp4_dispatch and shared_expert is None, "bf16 rows: the MXFP4 dispatch's reference only"
         x = x_codes.float()

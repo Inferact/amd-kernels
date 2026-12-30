@@ -32,7 +32,9 @@ of an XCD whose queue ran dry); a workgroup whose own queue is empty takes from 
 Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started workgroup
 never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox, and retires once they completed (with the
-MXFP8 return in the 128-row tier the workgroup's next routed GEMM2 tile waits for them after its K loop, ``DRET_BM``);
+MXFP8 return in the 128-row tier the workgroup's next routed GEMM2 tile waits for them after its K loop, ``DRET_BM``:
+a wave's vector memory operations complete in issue order, so the loop's ``s_waitcnt vmcnt`` for its weight loads
+already covers them; any other item, and the end of the work loop, retires the pending tile first);
 the last block adds 1 to this rank's finish counter on every rank. Once every rank's finish counter arrived, the combine
 reduces the tokens (in the 8-wave tiers spread over every thread of the launch): the six slots in slot order, one bf16
 rounding, no atomics into outputs. The last workgroup to retire resets the counters (a two-level ticket). A call ends
@@ -63,7 +65,8 @@ back, between the run's GEMM1 and routed GEMM2 tiles), so every FP8 w2 column ti
 shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
 rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
 
-MXFP8 return (``compile_fused(retfp8=True)``, the 128-row tier of ``ExpertParallel(fp8_return=True)``): a GEMM2 tile
+MXFP8 return (``compile_fused(retfp8=True)``, the calls of ``ExpertParallel(fp8_return=True)`` in the 128-row tier and
+the 64-row calls from ``host.FP8_RETURN_FROM`` sized tokens): a GEMM2 tile
 quantizes its route-weighted bf16 rows to MXFP8 (e4m3 with one e8m0 per 32 columns, from four lanes' amax) and returns
 8 code bytes per lane into the ``slots8`` inbox of the token's rank (the e8m0 bytes of 128 columns from the first lane
 of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch stores its epoch + 1 into ``CTL_RF8`` of
@@ -81,11 +84,28 @@ MXFP4 dispatch (``compile_fused(a4=True)``, the calls of ``ExpertParallel(fp4_di
 directly, MXFP8 rows from their values) and pushes 2560 code bytes and 160 e8m0 bytes per row (5120 and 160 as MXFP8)
 into arena rows of ``H / 2`` bytes; the routed GEMM1 reads them as the FP4 operand of the scaled MFMA (FP4 x FP4, half
 the MFMA cycles of FP8 x FP4) through a ring of 64 bytes per row and K step. The shared expert's GEMM1 reads the MXFP8
-input rows as before, and GEMM1's output (GEMM2's input) stays MXFP8. The ranks decide from the hint alone, so every
+input rows as before, and GEMM1's output (GEMM2's input) stays MXFP8 unless ``fp4_gemm2`` (below). The ranks decide from
+the hint alone, so every
 rank must pass the same hint: the dispatch stores its epoch + 1 into ``CTL_RF4`` of every rank, and workgroup 0 of an
 MXFP4 call traps (``s_trap``) after the arrival wait when some rank's call did not send MXFP4 rows, instead of reading
 rows of the other format. The scale rule and the e2m1 rounding follow ROCm/aiter's MXFP4 quantization
 (``per_1x32_mx_quant``), the one its MegaMoE a4w4 dispatch uses.
+
+Mixed blocks (``compile_fused(mix=True)``, the 64-row tier's calls with MXFP4 rows from ``host.MIX_FROM`` sized
+tokens): a GEMM1 item costs about the same full or partial (its K loop is latency-bound), so a routed expert with more
+than 64 rows gets 128-row blocks, run by the 128-row tier's tile bodies (``MIX_CFG``), and pays half the items and
+weight reads; the other experts and the shared expert keep 64-row blocks. The plan stores each expert's first 16-row
+unit of the GEMM2 operand scratch (``UNITS``), and an item picks its body by its expert's row count. The 64-row bodies
+then take the thread id from an opaque copy (``MIX_TID``), so that neither body set holds hoisted lane offsets over the
+other (with the plain one the launch spills 6-12 VGPRs).
+
+FP4 x FP4 GEMM2 (``compile_fused(a4g2=True)``, the calls with MXFP4 rows of ``ExpertParallel(fp4_gemm2=True)``, also
+a mixed launch's 128-row bodies): GEMM1's epilogue writes the routed experts' clamp-SwiGLU output as MXFP4 with the
+dispatch's rule (e8m0 of ``ceil_pow2(amax / 6)`` per 32 columns, e2m1 nearest even), directly in the FP4 operand order
+(one lane exchange per 32-column pair, then one dword store per lane); the routed GEMM2 then runs FP4 x FP4: a 16-row
+tile's K step is one 1 KB LDS slot and one ``ds_read_b128``, at half the MFMA cycles, and the 128-row tier's GEMM2
+activation ring has ``host.A4G2_NB2_128`` stages in the LDS of 3 MXFP8 ones. The shared expert keeps its MXFP8 bodies.
+The activations never leave the rank, so the option is rank-local.
 
 Limit (uniform routing, ``AKR_EP_TRACE=1`` phases): up to 192 tokens per rank the HBM weight stream binds (87-94 % of
 the measured 7.15 TB/s inside the GEMM loops, 71-77 % over the call: arrival, tail and the first tile leave HBM idle);
@@ -134,10 +154,7 @@ LOC_ARR_G, LOC_ARR = 2048, 80  # the dispatch's group counters (16 words apart) 
 RETIRE_GROUPS = 16
 PF_WIN = 2  # 8-wave tiers, arrival wait: K steps of weight prefetch loads in flight per wave
 PF_STEPS = 8  # K steps of the first GEMM1 tile the prefetch may read
-DRET_BM = 128  # MXFP8 return, launches of blocks of this many rows: a routed GEMM2 tile does not wait for its return
-# stores; the workgroup's next routed GEMM2 tile waits for them after its K loop (whose load waits cover them, in-order
-# vmcnt) and retires it, or the workgroup does before any other item and at the end of its work loop. 8 ranks, epr 49,
-# MXFP4 rows: -2.3 / -3.2 us per call at 612 / 720 tokens; the 64-row tier (mixed blocks) +0.1..+0.5 at 336 / 432
+DRET_BM = 128  # the late retire (module docstring) from this bm: 612 / 720 tokens -2.3 / -3.2 us; bm 64: +0.1..+0.5
 W_CM, WHOT_CM = 2, 0  # cache policy of a single-block / multi-block expert's weight loads (2: nt)
 WS_CM, WSHOT_CM = 2, 0  # cache policy of their weight-scale loads (WS_CM from WS_NT_BM rows)
 WS_NT_BM = 64  # below, single-block experts load weight scales cached (16- / 32-row tiers: 2-4 % faster)
@@ -145,15 +162,11 @@ ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every ran
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
 ROW_SKIP = 128  # tiles of at least this many rows skip the MFMAs of their 16-row tiles without rows (no gain below)
 TILE_TID = 128  # tiles of at least this many rows take the thread id from an opaque copy (removes their spills)
-SYNC_TAIL = 128  # per-XCD queues: the own queue's last items are claimed when the current item ends (8 ranks, epr 49:
-# 128-row tier -4.7..-7.0 us per call at 576-1024 tokens; 64-row tier 64 / 256 / all slower)
+SYNC_TAIL = 128  # per-XCD queues' items claimed late (module docstring); 64 / 256 / all late measured slower (8 ranks)
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
-# a mixed launch (``compile_fused(mix=True)``, 64-row tier, MXFP4 rows): a routed expert with more than 64 rows gets
-# 128-row blocks, run by the 128-row tier's bodies (MIX_CFG); the 64-row bodies then take the opaque thread id (MIX_TID),
-# so that neither body set holds hoisted lane offsets over the other (with the plain one the kernel spills 6-12 VGPRs)
-MIX_CFG = dict(kw=1, pf1=2, ni=2, nb1=3, pf2=3, nb2=3)
-MIX_TID = 64
+MIX_CFG = dict(kw=1, pf1=2, ni=2, nb1=3, pf2=3, nb2=3)  # mixed blocks (module docstring): the 128-row bodies' tiles
+MIX_TID = 64  # mixed blocks: TILE_TID of the 64-row bodies (with the plain thread id the launch spills 6-12 VGPRs)
 UNITS = 1024  # (mixed launch) byte offset in the plan region of LDS: per plan expert its first 16-row unit of the
 # operand scratch (in PLAN_IDS' space: the dispatch is over)
 LATE_CLAIM = 160  # from this many tokens the late claim (module docstring) in tiers of blocks >= LATE_CLAIM_BM rows
@@ -2150,13 +2163,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     else:
                         if const_expr(mix):
                             if big:
-                                g1b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
-                                    ready)
+                                g1b(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S,
+                                    rows, ready)
                             else:
-                                g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
-                                   ready)
+                                g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S,
+                                   rows, ready)
                         else:
-                            g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
+                            g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
+                               ready)
                 else:
                     if sh:
                         g2s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
