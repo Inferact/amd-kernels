@@ -209,12 +209,18 @@ def test_prepare_mxfp8_expert_parallel(monkeypatch):
         from_row_major = classmethod(lambda cls, *a: cls(form="row_major", shape=tuple(a[0].shape)))
         with_shared_expert = lambda self, *a: ("shared", self.form, a)  # noqa: E731
 
-    ep.ExpertWeights = Weights
+    ep.ExpertWeights = lambda *a: Weights(form="shuffled", parts=a)
+    ep.ExpertWeights.from_row_major = Weights.from_row_major
     w = (meta(32, 4096, 6144, dtype=U8), meta(32, 4096, 192, dtype=U8), meta(32, 6144, 2048, dtype=U8),
          meta(32, 6144, 64, dtype=U8))
     assert moe.mxfp8_fused_ep_expert_weights(*w, world=8, top_k=8).form == "row_major"
     s = (4, 5, 6, 7)
     assert moe.mxfp8_fused_ep_expert_weights(*w, world=8, top_k=8, shared_expert=s) == ("shared", "row_major", s)
+    fp8 = [meta(*t.shape, dtype=F8) for t in w]
+    sw = moe.mxfp8_fused_ep_expert_weights(*fp8, world=8, top_k=8, shuffled=True)
+    assert sw.form == "shuffled" and all(t.dtype == U8 for t in sw.parts)
+    sw = moe.mxfp8_fused_ep_expert_weights(*w, world=8, top_k=8, shuffled=True, shared_expert=s)
+    assert sw == ("shared", "shuffled", s)
 
 
 def test_prepare_mxfp8_q_rope_fp8_kv_insert(monkeypatch):

@@ -15,8 +15,8 @@ Numerics, per (token, slot) route of expert e: ``gate, up = x @ w13[e].T`` in fp
 (standard SwiGLU, no clamp); ``act`` is quantized to MXFP8 per 32 columns (same rule); ``slot = bf16(w_route *
 (q @ w2[e].T))``. ``out[t] = bf16(sum over the 8 slots in slot order, fp32)``. The kernels accumulate in another order,
 so a bf16 slot or a code of ``act`` may differ near a rounding tie: the tests bound the cosine (each row >= 0.9999,
-the output >= 0.99999 from 16 rows, >= 0.99996 below) and check two runs and a graph replay bit for bit. The optional shared expert (MXFP8, the
-same shapes and numerics, weight 1) is a ninth slot summed after the routed ones.
+the output >= 0.99999 from 16 rows, >= 0.99996 below) and check two runs and a graph replay bit for bit. The optional shared
+expert (MXFP8, the same shapes and numerics, weight 1) is a ninth slot summed after the routed ones.
 """
 
 import torch
@@ -100,7 +100,7 @@ def ep_reference(x_codes, x_scales, weights, topk_weights, topk_ids, shared_expe
 def w13_layout(w: torch.Tensor) -> torch.Tensor:
     """``[E, 2I, H]`` u8 -> ``[E, I/16, 2 (gate, up), H/64, chunk 4, nlane 16, 16 B]``: per 16-column tile the gate
     and up 16-row x 128-K fragments (2 KB each: two 64-K halves of 4 x 16-byte chunks per lane, in the lane order of
-    ``v_mfma_scale_f32_16x16x128_f8f6f4``). Same bytes as ``moe/mxfp8_h6144_i2048_e32_top8.layout.w13_layout``."""
+    ``v_mfma_scale_f32_16x16x128_f8f6f4``)."""
     e = w.shape[0]
     assert tuple(w.shape[1:]) == (2 * I, H) and w.dtype == torch.uint8
     return w.view(e, 2, I // 16, 16, H // 64, 4, 16).permute(0, 2, 1, 4, 5, 3, 6).contiguous()
@@ -123,7 +123,7 @@ def w13_scale_layout(s: torch.Tensor) -> torch.Tensor:
 
 def w2_scale_layout(s: torch.Tensor) -> torch.Tensor:
     """``[E, H, I/32]`` u8 -> ``[E, H/32, I/256, kblock 4, nlane 16, khalf 2, rowhalf 2]`` (byte ``2 * (k % 2) + n16 %
-    2``). Same bytes as ``moe/mxfp8_h6144_i2048_e32_top8.layout.w2_scale_layout``."""
+    2``)."""
     e = s.shape[0]
     assert tuple(s.shape[1:]) == (H, I // 32) and s.dtype == torch.uint8
     return s.view(e, H // 32, 2, 16, I // 256, 2, 4).permute(0, 1, 4, 6, 3, 5, 2).contiguous()

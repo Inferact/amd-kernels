@@ -6,14 +6,9 @@
 persistent launch per rank (MXFP8 x MXFP8 on the gfx950 scaled MFMA, H 6144, I 2048, ``epr`` local experts, top 8:
 GLM-5.4 expert parallel).
 
-Derived from ``moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`` (the protocol, the scheduling and the shared-expert
-path unchanged): the routed experts use the 8-dword FP8 weight operands its shared expert uses (2 KB per 16 columns and
-K step, weights and 1x32 e8m0 scales in ``reference``'s layouts, one expert slot each), standard SwiGLU without the
-clamp, and the shared expert is MXFP8 like the routed ones.
-
-The tile bodies, quantization and counter handshakes are those of ``moe/mxfp4_h5120_i2304_e48_top6/kernel.py``; the
-symmetric-heap protocol (expert-owner row push, remote per-expert record counters, source arrival flags, combine by
-peer writes) follows ROCm/aiter#7788 (``mega_moe_small_m.py``) with the changes below.
+Weights are 8-dword MFMA operands (2 KB per 16 columns and K step) with 1x32 e8m0 scales, in ``reference``'s layouts,
+one slot per expert; SwiGLU without a clamp. The symmetric-heap protocol (expert-owner row push, remote per-expert
+record counters, source arrival flags, combine by peer writes) follows ROCm/aiter#7788 (``mega_moe_small_m.py``).
 
 Memory (per rank: a hipMalloc pool mapped on every peer by IPC, ``pool_layout``, and uncached control words): a receive
 arena with one fp8 row (+ e8m0 scales) per (source rank, token), written once per destination rank that owns an expert
@@ -25,45 +20,40 @@ One call, per rank: workgroups ``[0, nd)`` dispatch their tokens (the last wave 
 waves quantize and push rows; from ``LATE_CLAIM`` tokens it claims a route's slot only once every pushing wave saw that
 route's rows acknowledged, so an expert's slot order follows arrival); the last of them stores the rank's arrival flag
 into every rank's control words (a two-level local ticket, no remote atomic contention). All ``nw`` workgroups then wait
-for the flags of all ranks (in the 8-wave tiers waves 1-7 meanwhile read the weights of the workgroup's first GEMM1 tile
+for the flags of all ranks (in the 64-row tier waves 1-7 meanwhile read the weights of the workgroup's first GEMM1 tile
 into the caches), scan the experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop
 work items: GEMM1 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles, its
-weight loads are in flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y`` owns
+weight loads are in flight meanwhile). In the 64-row tier, when some expert has several blocks, XCD ``y`` owns
 the run of blocks ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2 serves an
 expert's weights to all of its blocks; a workgroup whose own queue is empty takes from the queue with the most items
 left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
 workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
-finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 8-wave
-tiers spread over every thread of the launch): the eight slots in slot order, one bf16 rounding, no atomics into
+finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 64-row
+tier spread over every thread of the launch): the eight slots in slot order, one bf16 rounding, no atomics into
 outputs. The last workgroup to retire resets the counters (a two-level ticket). A call ends only after every rank's GEMM2
 finished, so no rank starts the next call's dispatch while a peer still reads its arena; a call needs no fences (every
 cross-rank store is a system-scope write-through store whose completion is waited for before its flag).
 
-Shared expert (``compile_fused(shared_expert=True)``, MXFP8 input, every tier): the weights hold the layer's FP8 e4m3
-shared expert after the local experts (``host.fp8_shared_layout``: two expert slots of weights, one of 1x32 e8m0
-scales), which the launch runs on the rank's ``m`` own rows with weight 1. The plan counts it as its first expert, with
-``m`` rows in blocks of the launch's rows up to ``SHARED_MAX_BM`` (64 in the 128-row tier: the 128-row FP8 bodies
-spill; its blocks then come first in the GEMM2 operand scratch), so its tiles are ordinary queue items and its blocks
-come first in the queues (an FP8 item takes about twice a routed item's time). Its items run a second copy of the two
-tile bodies with 8-dword FP8 weight operands: GEMM1 reads the rank's own input rows (no dispatch, no records), GEMM2
-returns to inbox row 6 of the own pool, which the combine adds after the routed slots (one rounding). Its rows need no
-dispatch, so with at most ``SHARED_EARLY`` blocks the workgroups that do not dispatch run its GEMM1 tiles before the
-arrival wait (non-temporal weight loads) and the queue skips them; the XCD runs are then split over the routed blocks
-only. In the 128-row tier all of its GEMM1 tiles run there (cached weight loads, its blocks share them; its FP8 GEMM1
-body inside the work loop would make the routed 128-row GEMM1 body spill), and the same split applies. A pool with the
-shared expert has 7 inbox rows per token (``nslot``) in every call, also in a call that does not run it (its routed
-rows keep their places, row 6 is not read), so the ranks need not agree on which calls run it.
+Shared expert (``compile_fused(shared_expert=True)``, MXFP8 input, every tier): the weights hold the layer's MXFP8
+shared expert after the local experts (``host.fp8_shared_layout``: one more expert slot), which the launch runs on the
+rank's ``m`` own rows with weight 1. The plan counts it as its first expert, with ``m`` rows, so its tiles are ordinary
+queue items and come first in the queues. They run a second copy of the two tile bodies: GEMM1 reads the rank's own
+input rows (no dispatch, no records), GEMM2 returns to inbox row ``TOPK`` of the own pool, which the combine adds after
+the routed slots (one rounding). Its rows need no dispatch, so with at most ``SHARED_EARLY`` blocks the workgroups that
+do not dispatch run its GEMM1 tiles before the arrival wait (non-temporal weight loads) and the queue skips them; the
+XCD runs are then split over the routed blocks only. A pool with the shared expert has ``TOPK + 1`` inbox rows per token
+(``nslot``) in every call, also in a call that does not run it (its routed rows keep their places, row ``TOPK`` is not
+read), so the ranks need not agree on which calls run it.
 """
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import arith, llvm, scf
+from flydsl._mlir.dialects import arith, llvm
 from flydsl.compiler.mlir_utils import convert_to_mlir_attr
 from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.rocdl.experimental import sched_vgpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -71,14 +61,12 @@ from amd_kernels.common import buffer_ops
 from amd_kernels.warm_up import launcher
 
 H, I, E, TOPK = 6144, 2048, 32, 8  # E: the default local expert count (EPLB: any count up to NE_MAX per rank)
+BM_MAX = 64  # rows of the largest block
 NE_MAX = 63  # the plan's wave scan and the counters hold up to 63 experts
 KT1, KT2 = H // 128, I // 128  # 128-K MFMA steps of GEMM1 / GEMM2
 SC1 = 16  # cache policy bit: device-scope (write-through) stores
 SYS = 0x11  # sc0 | sc1: system-coherent loads / write-through stores
 READY_STRIDE = 256  # bytes between two blocks' counters (ready count, then consumer count)
-TRACE = False  # True: phase timestamps of every workgroup (benchmark_timeline.py sets it before the first compile)
-TRACE_WORDS = 32  # i32 words per workgroup, from word 4096 of the local state: 16 i64 timestamps and sums
-SPIN_TRAP = 0  # > 0 (debug builds): s_trap after that many polls of the dispatch's ack wait; 0: no bound
 TM = 1024  # tokens per rank the arenas hold
 CNT_STRIDE = 256  # bytes between two expert counters: one remote atomic stream per memory channel
 CTL_CNT = 0  # control words (uncached memory the peers write): per call parity 64 expert counters,
@@ -93,25 +81,21 @@ XCDS = 8
 LOC_RETIRE_G = 1024  # the retire counters of RETIRE_GROUPS workgroup groups, 16 words apart
 LOC_ARR_G, LOC_ARR = 2048, 80  # the dispatch's group counters (16 words apart) and its final counter
 RETIRE_GROUPS = 16
-PF_WIN = 2  # 8-wave tiers, arrival wait: K steps of weight prefetch loads in flight per wave
+PF_WIN = 2  # 64-row tier, arrival wait: K steps of weight prefetch loads in flight per wave
 PF_STEPS = 8  # K steps of the first GEMM1 tile the prefetch may read
 W_CM, WHOT_CM = 2, 0  # cache policy of a single-block / multi-block expert's weight loads (2: nt)
 WS_CM, WSHOT_CM = 2, 0  # cache policy of their weight-scale loads (WS_CM from WS_NT_BM rows)
-WS_NT_BM = 64  # below, single-block experts load weight scales cached (16- / 32-row tiers: 2-4 % faster)
+WS_NT_BM = 64  # below, single-block experts load weight scales cached
 ARRV = 528  # byte offset in the plan region of LDS: 1 once wave 0 saw every rank's rows
 NEXP = 768  # byte offset in the plan region of LDS: inclusive count of the experts that have rows
-ROW_SKIP = 128  # tiles of at least this many rows skip the MFMAs of their 16-row tiles without rows (no gain below)
-TILE_TID = 128  # tiles of at least this many rows take the thread id from an opaque copy (removes their spills)
+TILE_TID = 64  # tiles of at least this many rows take the thread id from an opaque copy (fewer VGPR spills)
 SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are claimed when the current item ends
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
+LOC_WORDS = 4096
 LATE_CLAIM = 160  # from this many tokens per rank a route's record slot is claimed once its rows are acknowledged
-SHARED_MAX_BM = 64  # the shared expert's largest block: its 128-row FP8 bodies spill (the 128-row tier runs it in
-# 64-row blocks, the 64-row tier's FP8 bodies with that tier's ring stages SHARED_NB1 / SHARED_NB2)
-SHARED_NB1, SHARED_NB2 = 4, 6  # GEMM1 / GEMM2 ring stages of its 64-row bodies in a launch of larger blocks
-SHARED_PF1, SHARED_PF2 = 1, 3  # K-step prefetch of its GEMM1 / GEMM2 bodies: deeper GEMM1 / shallower GEMM2 spill
-SHARED_TILE_TID = 64  # TILE_TID of its bodies (the 64-row tier spills without)
-SHARED_EARLY = 4  # up to this many shared blocks run GEMM1 before the arrival wait (2 and 8 measured slower)
+SHARED_PF1, SHARED_PF2 = 1, 3  # K-step prefetch of the shared expert's GEMM1 / GEMM2 bodies
+SHARED_EARLY = 4  # up to this many shared blocks run GEMM1 before the arrival wait
 
 
 def pool_layout(world: int, epr: int = E, nslot: int = TOPK) -> dict:
@@ -132,7 +116,7 @@ def max_blocks(world: int, block_m: int, epr: int = E) -> int:
 
 def scratch_sizes(world: int, epr: int = E, shared_expert: bool = False) -> tuple[int, int]:
     """(GEMM2 operand rows, block counters) of a rank's scratch; ``shared_expert``: and the shared expert's blocks."""
-    return (max_blocks(world, 128, epr) * 128 + (TM + 128) * int(shared_expert),
+    return (max_blocks(world, BM_MAX, epr) * BM_MAX + (TM + BM_MAX) * int(shared_expert),
             max_blocks(world, 16, epr) + 1 + TM // 16 * int(shared_expert))
 
 
@@ -142,51 +126,17 @@ def _raw(x):
 
 _ALU_CROSSES = 0x406  # sched_barrier mask: VALU, SALU, transcendental may cross (VMEM, LDS, MFMA keep source order)
 
-# bm 128 pins each MFMA result quad q to v[128 + 4q] (GEMM1 32 quads, GEMM2 16), inside the empty-tile skip branch
-# only: unpinned, the accumulators interleave with the operand ring in the 256 VGPRs of two waves per SIMD and
-# spill; a pin on the accumulator before the branch or on the merged value after it splits the K loop's branches.
-# gfx950, FlyDSL 0.5.5, bm 128 spilled VGPRs / scratch bytes per lane: 2 / 12 (MXFP8 rows) and 3 / 16 (bf16 rows)
-# with this pin, 7 / 32 unpinned; pinned before / after the branch 0-3 spills, but 1129 -> ~4280 branches and
-# 0.4-1.1 % slower. All bm 128 MFMAs write v[128:256).
-PIN_VGPR_BM, PIN_VGPR_BASE = 128, 128
 
-
-def _pin_at(bm, q):
-    """The first register of accumulator quad ``q`` in a ``bm``-row tile (None: not pinned)."""
-    return PIN_VGPR_BASE + 4 * q if bm == PIN_VGPR_BM else None
-
-
-def _mfma(a, b, acc, sa, sb, byte, *, w_first, live=None, tile=0, bm=0, w8=False, vgpr=None):
-    """Scaled 16x16x128 MFMA, FP4 (``w8``: FP8, 8-dword operand) weights x FP8 activations. ``w_first``: the weights
-    are operand A (output ``[weight column, row]``); ``byte`` picks the weight scale's byte (op_sel). ``live``: a
-    wave-uniform count of the block's 16-row tiles that hold rows; in a tile of ``bm >= ROW_SKIP`` rows the MFMA of row
-    tile ``tile`` is skipped by a scalar branch when ``tile >= live`` (its accumulator then holds values that no store
-    reads). ``vgpr``: the result is pinned to ``v[vgpr:vgpr+4]``, inside the skip branch."""
-    assert w_first or not w8
+def _mfma(a, b, acc, sa, sb, byte):
+    """Scaled 16x16x128 MFMA of 8-dword e4m3 operands: weights ``a``, activations ``b`` (output ``[weight column,
+    row]``); ``byte`` picks the weight scale's byte (op_sel)."""
     c = Vec.filled(4, 0.0, fx.Float32) if acc is None else acc
-    cbsz, blgp = (0 if w8 else 4, 0) if w_first else (0, 4)
-    op_a, op_b = (byte, 0) if w_first else (0, byte)
-    ty = T.vec(4, T.f32)
-
-    def mfma():
-        fx.rocdl.sched_barrier(_ALU_CROSSES)
-        r = fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
-            ty, [_raw(a), _raw(b), _raw(c), cbsz, blgp, op_a, _raw(sa), op_b, _raw(sb)],
-        )
-        if vgpr is not None:
-            r = sched_vgpr(_raw(r), regnum=vgpr)
-        fx.rocdl.sched_barrier(_ALU_CROSSES)
-        return r
-
-    if not (bm >= ROW_SKIP and live is not None and tile > 0):
-        return mfma()
-    run = arith.cmpi(arith.CmpIPredicate.ugt, _raw(fx.Int32(live)), _raw(fx.Int32(tile)))
-    op = scf.IfOp(run, [ty], has_else=True)
-    with ir.InsertionPoint(op.then_block):
-        scf.YieldOp([_raw(mfma())])
-    with ir.InsertionPoint(op.else_block):
-        scf.YieldOp([_raw(c)])
-    return op.results[0]
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    r = fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+        T.vec(4, T.f32), [_raw(a), _raw(b), _raw(c), 0, 0, byte, _raw(sa), 0, _raw(sb)],
+    )
+    fx.rocdl.sched_barrier(_ALU_CROSSES)
+    return r
 
 
 def _hold(xs):
@@ -200,11 +150,11 @@ def _vcopy(x):
     return fx.Int32(llvm.inline_asm(T.i32, [_raw(fx.Int32(x))], "v_mov_b32 $0, $1", "=v,v", has_side_effects=True))
 
 
-def _tile_tid(bm, lim=TILE_TID):
-    """The thread id; in a tile of ``bm >= lim`` rows an opaque copy, so LLVM rebuilds the lane-dependent offsets
+def _tile_tid(bm):
+    """The thread id; in a tile of ``bm >= TILE_TID`` rows an opaque copy, so LLVM rebuilds the lane-dependent offsets
     of a tile body in each tile instead of hoisting them out of the work loop and holding them in registers (or
     scratch)."""
-    return fx.thread_idx.x if bm < lim else _vcopy(fx.thread_idx.x)
+    return fx.thread_idx.x if bm < TILE_TID else _vcopy(fx.thread_idx.x)
 
 
 def _lds_ptr(base, off):
@@ -212,9 +162,8 @@ def _lds_ptr(base, off):
 
 
 def _load8(rsrc, off, soff, plane=64):
-    """K [16 q, 16 q + 16) and [64 + 16 q, 80 + 16 q) of a 128-K step (lane group q) as one 8-dword MFMA operand: the
-    FP8 operand layout of the scaled MFMA, which pairs with the FP4 operand's K [32 q, 32 q + 32). ``plane``: bytes
-    between the two 16-byte halves."""
+    """K [16 q, 16 q + 16) and [64 + 16 q, 80 + 16 q) of a 128-K step (lane group q) as one 8-dword MFMA
+    operand. ``plane``: bytes between the two 16-byte halves."""
     lo = Vec(buffer_ops.buffer_load(rsrc, off, vec_width=4, dtype=fx.Int32, soffset_bytes=soff))
     hi = Vec(buffer_ops.buffer_load(rsrc, off + plane // 4, vec_width=4, dtype=fx.Int32, soffset_bytes=soff))
     return Vec.from_elements([lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32)
@@ -226,10 +175,8 @@ def _kload(rsrc, idx, off_bytes, cm, width):
     return buffer_ops.buffer_load(rsrc, idx + off_bytes // 4, vec_width=width, dtype=fx.Int32, cache_modifier=cm)
 
 
-def _wload(rsrc, idx, off_bytes, cm, w8):
-    """A K-loop weight operand: 4 dwords of FP4, or (``w8``) 8 dwords of FP8 from two 16-byte halves 1 KB apart."""
-    if not w8:
-        return _kload(rsrc, idx, off_bytes, cm, 4)
+def _wload(rsrc, idx, off_bytes, cm):
+    """A K-loop weight operand: 8 dwords from two 16-byte halves 1 KB apart."""
     lo = Vec(_kload(rsrc, idx, off_bytes, cm, 4))
     hi = Vec(_kload(rsrc, idx + 256, off_bytes, cm, 4))
     return Vec.from_elements([lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32)
@@ -244,22 +191,11 @@ def _dma(rsrc, lds_addr, voff, soff):
                                            aux=convert_to_mlir_attr(0))
 
 
-def _lds_load8(base, lo_off, hi_off, hi_base=None):
-    """Two 16-byte LDS reads as one 8-dword MFMA operand (the high one from ``hi_base`` if given)."""
+def _lds_load8(base, lo_off, hi_off):
+    """Two 16-byte LDS reads as one 8-dword MFMA operand."""
     lo = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, lo_off), alignment=16))
-    hi = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base if hi_base is None else hi_base, hi_off), alignment=16))
+    hi = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, hi_off), alignment=16))
     return Vec.from_elements([lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32)
-
-
-def _step_lanes(lanes, k, addrs):
-    """Opaque copies of the lane-dependent LDS addresses ``addrs`` for the reads of K step ``k``, made once per step
-    (kept in ``lanes``); used in tiles of ``bm >= ROW_SKIP`` rows. Their MFMA skip branches split the K loop into many
-    blocks, and an address that LLVM computes once and shares between the steps of a ring stage is not folded into
-    the offset field of a read in another block: one register per read offset stays live over the K loop (spilled).
-    A read at a step's copy plus a constant keeps the constant in its offset field."""
-    if k not in lanes:
-        lanes[k] = [_vcopy(a) for a in addrs]
-    return lanes[k]
 
 
 _NNAN = None
@@ -357,8 +293,6 @@ def _signal(addr):
         _atomic_agent(llvm.AtomicBinOp.add, addr, 1)
 
 
-
-
 def _sel(vals, idx):
     """``vals[idx]`` of a list of i64 values (the ranks' addresses) by a select chain."""
     r = vals[0]
@@ -419,39 +353,36 @@ def _retire_fin_for(world):
 
 @functools.cache
 def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=False, fp8=False, early=False):
-    """The GEMM1 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, rx, rxs, meta, W, WS, Q, S, rows,
-    ready)`` of block ``mb`` (16-row units from ``ub``; rows ``j0``, ``j0 + js``, .. of ``expert``'s route records,
-    those below ``cnt`` valid, in the first ``live`` 16-row tiles), column tile ``nb`` (``base`` its LDS), and its
-    columns per tile and LDS bytes. ``rx`` / ``rxs`` / ``meta``: addresses of
-    the receive rows, scales and route records. ``nbuf`` > 0: the activation rows of the block stream through an
+    """The GEMM1 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, rx, rxs, meta, W, WS, Q, S, rows, ready)`` of block ``mb`` (16-row units from ``ub``; rows ``j0``, ``j0 + js``, .. of ``expert``'s route records,
+    those below ``cnt`` valid), column tile ``nb`` (``base`` its LDS), and its columns per tile and LDS bytes. ``rx`` /
+    ``rxs`` / ``meta``: addresses of the receive rows, scales and route records. ``nbuf`` > 0: the activation rows of the block stream through an
     ``nbuf``-stage LDS ring by async DMA (gathered by arena row, written in MFMA fragment order) and every wave
     reads them from there (``kw`` 1). ``nwv`` waves per workgroup (8: two waves per SIMD, ``bm`` >= 64). The stores
     are write-through and counted at ``ready``. ``shared``: a launch with the shared expert (``WS`` holds one more
-    expert); ``fp8``: the shared expert's body (FP8 weights in slots ``expert``, ``expert + 1``; row ``j`` is row ``j``
-    of ``rx`` / ``rxs``, no records); ``early``: it runs before the arrival wait (non-temporal weight loads: cached ones
+    expert); ``fp8``: the shared expert's body (row ``j`` is row ``j`` of ``rx`` /
+    ``rxs``, no records); ``early``: it runs before the arrival wait (non-temporal weight loads: cached ones
     would evict what the wait prefetches)."""
-    assert kw in (1, 2, 4) and bm in (16, 32, 64, 128) and ni in (2, 4) and (nbuf == 0 or kw == 1 and bm >= 32)
+    assert kw in (1, 2, 4) and bm in (16, 32, 64) and ni in (2, 4) and (nbuf == 0 or kw == 1 and bm >= 32)
     assert nwv == 4 or bm >= 64 and nbuf > 0 and kw == 1
     nw = nwv // kw
     tn, kt, mr = nw * 16 * ni, KT1 // kw, bm // 16
     assert kt % 2 == 0 and I % tn == 0  # one weight-scale word covers two K steps
     sag = 4 if kt % 4 == 0 else 2  # K steps per activation-scale load
     nacc = mr * ni * 2
-    apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
     pitch = bm * 128  # one ring stage: bm rows x one 128-K step
-    sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 160 B)
+    sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 192 B)
     lds = max(4 * nacc * 64 * 16 if kw > 1 else 0, nbuf * pitch + (sc_rounds * nwv * 1024 if nbuf else 0), 16)
     arena = world * TM
-    wst = 2048  # weight bytes per 16 columns and K step (FP8)
-    tid_lim = SHARED_TILE_TID  # every body has 8-dword FP8 weight operands (the 64-row tier spills more without)
+    wst = 2048  # weight bytes per 16 columns and K step
     st_kw = {"cache_modifier": SC1}
 
     @flyc.jit
-    def tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, rx, rxs, meta, W, WS, Q, S, rows, ready):
-        tx = _tile_tid(bm, tid_lim)
+    def tile(base, mb, ub, nb, expert, j0, js, cnt, multi, rx, rxs, meta, W, WS, Q, S, rows, ready):
+        tx = _tile_tid(bm)
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
         nk, kk = wave % nw, wave // nw
+
         def run(wcm, scm):
             col = nb * tn + nk * 16 * ni
             ar = buffer_ops.create_buffer_resource_from_addr(rx, num_records_bytes=arena * H)
@@ -494,13 +425,8 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
                 sw = l16 // 2 % 8
                 frag_lo = l16 * 128 + (q16 ^ sw) * 16
                 frag_hi = l16 * 128 + ((q16 + 4) ^ sw) * 16
-                lanes = {}
 
-                def k_lanes(k):  # bm >= ROW_SKIP: the bases of step k's fragment (low, high half) and scale reads
-                    return _step_lanes(lanes, k, [base + frag_lo, base + frag_hi,
-                                                  base + nbuf * pitch + l16 * (H // 32)])
-
-                # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B, row n // 10 (rows past the tile
+                # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B, row n // 12 (rows past the tile
                 # read a valid row and land in the padding)
                 sc_src = []
                 for q in range_constexpr(sc_rounds):
@@ -511,13 +437,8 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
                     sc_src.append(t_r * (H // 32) + (n % (H // 32 // 16)) * 16)
 
                 def issue(t):
-                    if const_expr(bm >= ROW_SKIP):  # the stage's slots from a copy of the wave's base (_step_lanes)
-                        dst = _vcopy(base + wave * 1024)
-                        for j in range_constexpr(2 * mr // nwv):
-                            _dma(ar, dst + (t % nbuf) * pitch + nwv * j * 1024, dma_src[j], t * 128)
-                    else:
-                        for j in range_constexpr(2 * mr // nwv):
-                            _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], t * 128)
+                    for j in range_constexpr(2 * mr // nwv):
+                        _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], t * 128)
                     if const_expr(t == 0):
                         for q in range_constexpr(sc_rounds):
                             _dma(sr, base + nbuf * pitch + (q * nwv + wave) * 1024, sc_src[q], 0)
@@ -527,28 +448,21 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
             sbv = [None]  # the weight scales of 2 K steps: one load per column tile
 
             def load_vec(k):
-                if const_expr(nbuf):
-                    aa = None
-                else:
-                    aa = [_load8(ar, ad[mi], k * 128) for mi in range_constexpr(mr)]
-                sa = None
+                aa = sa = None
                 if const_expr(not nbuf):
+                    aa = [_load8(ar, ad[mi], k * 128) for mi in range_constexpr(mr)]
                     if const_expr(k % sag == 0):
                         for mi in range_constexpr(mr):
                             sav[mi] = Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=sag, dtype=fx.Int32,
                                                                  soffset_bytes=k * 4))
                     sa = [(fx.Int32(sav[mi][k % sag]) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
-                bb = [[_wload(wr, wd[j][gu], k * wst, wcm, True)
+                bb = [[_wload(wr, wd[j][gu], k * wst, wcm)
                        for gu in range_constexpr(2)] for j in range_constexpr(ni)]
                 if const_expr(k % 2 == 0):
                     sbv[0] = [_kload(ws, swd[j], (k // 2) * 256, scm, 1) for j in range_constexpr(ni)]
                 return aa, sa, bb, sbv[0]
 
             def lds_sa(k):
-                if const_expr(bm >= ROW_SKIP):
-                    sa = k_lanes(k)[2]
-                    return [(fx.Int32(llvm.load(T.i32, _lds_ptr(sa, mi * 16 * (H // 32) + k * 4), alignment=4))
-                             >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
                 return [(fx.Int32(llvm.load(T.i32, _lds_ptr(base, nbuf * pitch + (mi * 16 + l16) * (H // 32) + k * 4),
                                             alignment=4)) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
 
@@ -559,7 +473,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
                 for j in range_constexpr(ni):
                     for gu in range_constexpr(2):
                         def load_b(j=j, gu=gu):
-                            bb[j][gu] = _wload(wr, wd[j][gu], k * wst, wcm, True)
+                            bb[j][gu] = _wload(wr, wd[j][gu], k * wst, wcm)
                         pcs.append(load_b)
                 if const_expr(k % 2 == 0):
                     def load_sb():
@@ -572,13 +486,9 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
                 return pcs, finish
 
             acc = [[[None] * 2 for _ in range(ni)] for _ in range(mr)]
-            if const_expr(apipe):
+            if const_expr(nbuf):
 
                 def lds_frag(k, mi):
-                    if const_expr(bm >= ROW_SKIP):
-                        lo, hi, _ = k_lanes(k)
-                        off = (k % nbuf) * pitch + mi * 2048
-                        return _lds_load8(lo, off, off, hi)
                     st = base + (k % nbuf) * pitch
                     return _lds_load8(st, mi * 2048 + frag_lo, mi * 2048 + frag_hi)
 
@@ -614,36 +524,22 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
                                     pcs.pop(0)()
                                 n_mfma += 1
                                 acc[mi][j][gu] = _mfma(bb[j][gu], cur, acc[mi][j][gu], sb[j], sa[mi],
-                                                       (k % 2) * 2 + gu, w_first=True, live=live, tile=mi, bm=bm,
-                                                       w8=True, vgpr=_pin_at(bm, (mi * ni + j) * 2 + gu))
+                                                       (k % 2) * 2 + gu)
                     for _ in range_constexpr(len(pcs)):
                         pcs.pop(0)()
                     if finish is not None:
                         ring.append(finish())
             else:
-                if const_expr(nbuf):
-                    for t in range_constexpr(nbuf - 1):
-                        issue(t)
                 ring = [load_vec(k) for k in range_constexpr(pf)]
                 for k in range_constexpr(kt):
-                    if const_expr(nbuf):
-                        fx.rocdl.wait_asyncmark(min(nbuf - 2, kt - 1 - k))
-                        fx.gpu.barrier()
                     if const_expr(k + pf < kt):
                         ring.append(load_vec(k + pf))
                     aa, sa, bb, sb = ring.pop(0)
-                    if const_expr(nbuf):
-                        sa = lds_sa(k)
-                        st = base + (k % nbuf) * pitch
-                        aa = [_lds_load8(st, mi * 2048 + frag_lo, mi * 2048 + frag_hi) for mi in range_constexpr(mr)]
-                        if const_expr(k + nbuf - 1 < kt):
-                            issue(k + nbuf - 1)
                     for mi in range_constexpr(mr):
                         for j in range_constexpr(ni):
                             for gu in range_constexpr(2):
                                 acc[mi][j][gu] = _mfma(bb[j][gu], aa[mi], acc[mi][j][gu], sb[j], sa[mi],
-                                                       (k % 2) * 2 + gu, w_first=True, live=live, tile=mi, bm=bm,
-                                                       w8=True, vgpr=_pin_at(bm, (mi * ni + j) * 2 + gu))
+                                                       (k % 2) * 2 + gu)
             flat = _hold([acc[mi][j][gu] for mi in range(mr) for j in range(ni) for gu in range(2)])
             if const_expr(kw > 1):
                 for j in range_constexpr(nacc):
@@ -657,7 +553,7 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
                         other = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(
                             base, (((nk + k * nw) * nacc + j) * 64 + lane) * 16), alignment=16))
                         vals[j] = vals[j] + other
-                etx = _tile_tid(bm, tid_lim)  # lane offsets of the epilogue, not held over the K loop
+                etx = _tile_tid(bm)  # lane offsets of the epilogue, not held over the K loop
                 el16, eq16 = etx % 16, etx % 64 // 16
                 ecol = nb * tn + etx // 64 % nw * 16 * ni
                 for mi in range_constexpr(mr):
@@ -705,17 +601,16 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
 
 @functools.cache
 def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK):
-    """The GEMM2 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, Q, QS, W, WS, pools, rows,
+    """The GEMM2 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, meta, Q, QS, W, WS, pools, rows,
     ready, done, nblk, ctls, me)`` of block ``mb`` (as in ``_gemm1_tile``) and column tile ``nb``, and its LDS bytes.
     ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its weight loads are in flight.
     The route-weighted bf16 rows go through an LDS tile to 16-byte write-through stores of whole rows into row
     ``slot`` of token ``token`` in the combine inbox of the row's source rank (``pools`` the ranks' pool addresses).
     ``multi``: the expert has several blocks (``hot``: its weights are read from the cache). ``nwv`` waves per
     workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256). ``shared``: a launch with the shared expert (``WS``
-    holds one more expert); ``nslot``: inbox rows per token; ``fp8``: the shared expert's body (FP8 weights in slots
-    ``expert``, ``expert + 1``; row ``j`` is the rank's token ``j`` with weight 1, returned to inbox row ``TOPK`` of
-    the own pool)."""
-    assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
+    holds one more expert); ``nslot``: inbox rows per token; ``fp8``: the shared expert's body (row ``j`` is the rank's
+    token ``j`` with weight 1, returned to inbox row ``TOPK`` of the own pool)."""
+    assert tn in (128, 256, 512) and bm in (16, 32, 64) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
     tpr = tn // 8  # threads of an output row, 16 bytes each
@@ -724,17 +619,15 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
     sc_bytes = (bm * (I // 32) + 1023) // 1024 * 1024  # the block's activation scale tile, staged in LDS
     row_b = tn * 2 + 16  # bytes per row of the bf16 output tile: the pad rotates the 16 rows of a store over the banks
     lds = max(nbuf * pitch + (sc_bytes if nbuf else 0), bm * row_b, 16)
-    apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
     arena = world * TM
     slots_off = pool_layout(world, epr)["slots"]
-    wst = 2048  # weight bytes per 16 columns and K step (FP8)
-    tid_lim = SHARED_TILE_TID  # every body has 8-dword FP8 weight operands (the 64-row tier spills more without)
+    wst = 2048  # weight bytes per 16 columns and K step
     retire = _retire_fin_for(world)
 
     @flyc.jit
-    def tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, A, AS, W, WS, pools, rows, ready, done, nblk,
+    def tile(base, mb, ub, nb, expert, j0, js, cnt, multi, meta, A, AS, W, WS, pools, rows, ready, done, nblk,
              ctls, me):
-        tx = _tile_tid(bm, tid_lim)
+        tx = _tile_tid(bm)
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
 
@@ -756,19 +649,10 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                 # DMA slot d of a stage: row tile d // 2, half d % 2; this wave issues d = wave + nwv j
                 dma_src = [((ub + (wave + nwv * j) // 2) * (KT2 * 2048) + ((wave + nwv * j) % 2) * 1024
                             + lane * 16) for j in range_constexpr(2 * mr // nwv)]
-                lanes = {}
-
-                def k_lanes(k):  # bm >= ROW_SKIP: the bases of step k's fragment and scale reads
-                    return _step_lanes(lanes, k, [base + lane * 16, base + nbuf * pitch + l16 * 4])
 
                 def issue(t):
-                    if const_expr(bm >= ROW_SKIP):  # the stage's slots from a copy of the wave's base (_step_lanes)
-                        dst = _vcopy(base + wave * 1024)
-                        for j in range_constexpr(2 * mr // nwv):
-                            _dma(ar, dst + (t % nbuf) * pitch + nwv * j * 1024, dma_src[j], t * 2048)
-                    else:
-                        for j in range_constexpr(2 * mr // nwv):
-                            _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], t * 2048)
+                    for j in range_constexpr(2 * mr // nwv):
+                        _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], t * 2048)
                     if const_expr(t == 0):
                         for q in range_constexpr((sc_bytes // 1024 + nwv - 1) // nwv):
                             if const_expr((q + 1) * nwv <= sc_bytes // 1024):
@@ -783,7 +667,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
             sbv = [None]  # the weight scales of 2 K steps: one load per column tile
 
             def load_w(k):
-                bb = [_wload(wr, wd[j], k * wst, wcm, True) for j in range_constexpr(ni)]
+                bb = [_wload(wr, wd[j], k * wst, wcm) for j in range_constexpr(ni)]
                 if const_expr(k % 2 == 0):
                     sbv[0] = [_kload(sw, swd[j], (k // 2) * 256, scm, 1) for j in range_constexpr(ni)]
                 return bb, sbv[0]
@@ -798,10 +682,6 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                 return aa, sa
 
             def lds_sa(k):
-                if const_expr(bm >= ROW_SKIP):
-                    sa = k_lanes(k)[1]
-                    return [(fx.Int32(llvm.load(T.i32, _lds_ptr(sa, (mi * KT2 + k) * 64), alignment=4)) >> (q16 * 8))
-                            & 255 for mi in range_constexpr(mr)]
                 return [(fx.Int32(llvm.load(T.i32, _lds_ptr(base, nbuf * pitch + ((mi * KT2 + k) * 16 + l16) * 4),
                                             alignment=4)) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
 
@@ -834,21 +714,15 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
             aring = [load_a(k) for k in range_constexpr(pf)]
 
             def lds_frag(k, mi):
-                if const_expr(bm >= ROW_SKIP):
-                    off = (k % nbuf) * pitch + mi * 2048
-                    return _lds_load8(k_lanes(k)[0], off, off + 1024)
                 st = base + (k % nbuf) * pitch
                 return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
 
-            if const_expr(apipe):
+            if const_expr(nbuf):
                 fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1))
                 fx.gpu.barrier()
                 nxt = lds_frag(0, 0)
                 issue(nbuf - 1)
             for k in range_constexpr(KT2):
-                if const_expr(nbuf and not apipe):
-                    fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 1 - k))
-                    fx.gpu.barrier()
                 if const_expr(k + pf < KT2):
                     wring.append(load_w(k + pf))
                     aring.append(load_a(k + pf))
@@ -856,7 +730,6 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                 aa, sa = aring.pop(0)
                 if const_expr(nbuf):
                     sa = lds_sa(k)
-                if const_expr(apipe):
                     for mi in range_constexpr(mr):
                         cur = nxt
                         # the next row tile's fragment is read while this one's MFMAs run; the last one reads step
@@ -871,19 +744,11 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                             if const_expr(k + nbuf < KT2):
                                 issue(k + nbuf)
                         for j in range_constexpr(ni):
-                            acc[mi][j] = _mfma(bb[j], cur, acc[mi][j], sb[j], sa[mi], (k % 2) * 2 + j % 2,
-                                               w_first=True, live=live, tile=mi, bm=bm, w8=True,
-                                               vgpr=_pin_at(bm, mi * ni + j))
+                            acc[mi][j] = _mfma(bb[j], cur, acc[mi][j], sb[j], sa[mi], (k % 2) * 2 + j % 2)
                 else:
-                    if const_expr(nbuf):
-                        aa = [lds_frag(k, mi) for mi in range_constexpr(mr)]
-                        if const_expr(k + nbuf - 1 < KT2):
-                            issue(k + nbuf - 1)
                     for mi in range_constexpr(mr):
                         for j in range_constexpr(ni):
-                            acc[mi][j] = _mfma(bb[j], aa[mi], acc[mi][j], sb[j], sa[mi],
-                                               (k % 2) * 2 + j % 2, w_first=True, live=live, tile=mi, bm=bm,
-                                               w8=True, vgpr=_pin_at(bm, mi * ni + j))
+                            acc[mi][j] = _mfma(bb[j], aa[mi], acc[mi][j], sb[j], sa[mi], (k % 2) * 2 + j % 2)
             flat = _hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
             fx.gpu.barrier()
             for mi in range_constexpr(mr):
@@ -923,12 +788,12 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
     return tile, lds
 
 
-REDUCE_SPLIT = 4  # workgroups per token in the combine: one 8-column chunk per thread, 160 threads
+REDUCE_SPLIT = 4  # workgroups per token in the combine: one 8-column chunk per thread, 192 threads
 
 
 @functools.cache
 def _reduce_tile(*, world, epr, nslot=TOPK, shared=False):
-    """The combine body ``tile(token, split, TID, slots, OUT, m)``: columns ``split * 1280`` .. of the bf16 inbox rows
+    """The combine body ``tile(token, split, TID, slots, OUT, m)``: columns ``split * 1536`` .. of the bf16 inbox rows
     of ``token`` summed in slot order in FP32 and rounded once to ``OUT[token]``; a slot whose expert id is outside
     [0, epr * world) counts as zero. ``nslot``: inbox rows per token; ``shared``: the shared expert's inbox row ``TOPK``
     is always added, last."""
@@ -968,7 +833,7 @@ def _reduce_tile(*, world, epr, nslot=TOPK, shared=False):
 
 @functools.cache
 def _reduce_wide(*, world, epr, nt, nw, nslot=TOPK, shared=False):
-    """The combine of all tokens ``run(bid, TID, slots, OUT, m)`` spread over every thread of the launch (8-wave tiers):
+    """The combine of all tokens ``run(bid, TID, slots, OUT, m)`` spread over every thread of the launch (64-row tier):
     the same sums as ``_reduce_tile`` (slot order, FP32, one rounding), one 8-column chunk per thread and pass, its
     inbox loads in flight before the sum, a wave's 64 chunks in one token."""
     cols = 8
@@ -1023,18 +888,6 @@ def _xcc_id():
                                      has_side_effects=True).result)
 
 
-def _rt():
-    """The 100 MHz constant clock (``s_memrealtime``), i64."""
-    return fx.Int64(llvm.InlineAsmOp(T.i64, [], "s_memrealtime $0\ns_waitcnt lgkmcnt(0)", "=s", has_side_effects=True).result)
-
-
-@flyc.jit
-def _trace(loc, bid, event):
-    if const_expr(TRACE):
-        if fx.thread_idx.x == 0:
-            fx.generic_store(_gptr(loc + (4096 + bid * TRACE_WORDS + event * 2) * 4, fx.Int64, 8), _rt())
-
-
 def _plan_u(plan, off):
     """A word of the plan region of LDS, the same in every lane."""
     return fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(llvm.load(T.i32, _lds_ptr(plan, off), alignment=4)))))
@@ -1067,8 +920,8 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
     record slot on the owner of every route of the workgroup's tokens through a remote counter and writes the record
     there (its atomics do not hold up the others); the other waves send each token's fp8 row and e8m0 scales to
     the arena row ``me * TM + token`` of every distinct rank that owns one of its experts (a thread owns 16 columns,
-    two threads one scale group, eight threads one scale word). The workgroup then adds 1 to the ``arrive`` word of
-    every rank."""
+    two threads one scale group, eight threads one scale word). The last workgroup to finish stores this rank's arrival
+    flag into every rank's control words."""
     layout = pool_layout(world, epr)
     pw = nt - 64  # threads that send rows
     chunks = H // 16
@@ -1224,7 +1077,6 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                     kp = ((k > j) & (ej >= 0) & (ej < epr * world) & (ej // epr == dk)).select(fx.Int32(j), kp)
                 slot_a = vk.select(tt * TOPK + kp, fx.Int32(0))
                 pend = vk
-                polls = fx.Int32(0)
                 while fx.rocdl.ballot(T.i64, pend) != 0:
                     na = fx.Int32(llvm.load(T.i32, _lds_ptr(base, ACKED + slot_a * 4), alignment=4, volatile_=True))
                     rdy = pend & (na == pw // 64)
@@ -1233,11 +1085,6 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                     pend = pend & ~rdy
                     if fx.rocdl.ballot(T.i64, pend) != 0:
                         fx.rocdl.s_sleep(1)
-                        if const_expr(SPIN_TRAP > 0):
-                            # a miscount of the acks (passes, stores per pass) traps instead of hanging
-                            polls = polls + 1
-                            if polls >= SPIN_TRAP:
-                                llvm.inline_asm(None, [], "s_trap 2", "", has_side_effects=True)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
         if tx == 0:
@@ -1265,8 +1112,8 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
                   shared_expert=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
-    (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
-    expert, module docstring)."""
+    (``nslot``: inbox rows per token of the pool, ``TOPK + 1`` in a pool with the shared expert; ``shared_expert``: and
+    the shared expert, module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
     nt = 64 * nwv
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot,
@@ -1275,21 +1122,13 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
                            shared=shared_expert, nslot=nslot)
     c2 = H // tn2
-    # the shared expert's block rows: the launch's, at most SHARED_MAX_BM (a 128-row launch runs 64-row shared blocks)
-    sbm = min(bm, SHARED_MAX_BM)
-    # with smaller shared blocks than the launch's, every shared GEMM1 tile runs before the arrival wait: the FP8 GEMM1
-    # body inside the work loop makes the 128-row routed GEMM1 body spill (scratch reloads in its K loop, +18-27 us)
-    early_all = shared_expert and sbm < bm
     if shared_expert:
-        assert not quant_in and epr < NE_MAX and bm % sbm == 0
-        snb1, snb2 = (nb1, nb2) if sbm == bm else (SHARED_NB1, SHARED_NB2)
-        sh1 = dict(world=world, epr=epr, kw=kw, pf=SHARED_PF1, bm=sbm, ni=ni, nbuf=snb1, nwv=nwv, hot=hot, shared=True,
+        assert not quant_in and epr < NE_MAX
+        sh1 = dict(world=world, epr=epr, kw=kw, pf=SHARED_PF1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot, shared=True,
                    fp8=True)
         g1s, tn1s, lds1s = _gemm1_tile(**sh1)
-        # its early tiles: non-temporal weight loads, cached where every shared block runs early (the blocks of a
-        # column tile run on one XCD and share its weights in L2; 2-4 us faster than non-temporal at 576-768 tokens)
-        g1e = g1s if early_all else _gemm1_tile(**sh1, early=True)[0]
-        g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
+        g1e = _gemm1_tile(**sh1, early=True)[0]
+        g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=SHARED_PF2, nbuf=nb2, signal=c1, hot=hot,
                                  nwv=nwv, shared=True, fp8=True, nslot=nslot)
         assert tn1s == tn1 and lds1s <= lds1 and lds2s <= lds2
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in)
@@ -1300,10 +1139,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     lds = max(lds1, lds2)
     xs = bm >= 64  # one work queue per XCD (when an expert has several blocks)
     pf_on = nwv == 8  # weight prefetch during the arrival wait
-    late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
     name = (f"moe_fused_ep{world}x{epr}_a8w8_h6144_i2048_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
-            + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else ""))
+            + ("_shared" if shared_expert else f"_s{nslot}" if nslot > TOPK else ""))
 
     @fx.struct
     class Shared:
@@ -1333,17 +1171,15 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         done = loc + LOC_DONE * 4
         ep = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(LOC[LOC_EP]))))
         par = ep & 1
-        _trace(loc, bid, 0)
         if bid < nd:
             dispatch(plan, bid, me, m, ep, par, X, XS, TID, TW, pools, ctls, loc)
-        _trace(loc, bid, 1)
         if const_expr(shared_expert):
-            ns = (m + (sbm - 1)) // sbm  # the shared expert's blocks (sbm rows), the plan's first
-            # with at most SHARED_EARLY of them (every one when early_all), workgroup nd + j (j < nw - nd, then
-            # j + nw - nd, ...) runs a GEMM1 tile of column group g = j / (8 npre)
-            # (8 column tiles, the last group cw <= 8): column tile 8 g + w % cw of block w / cw, w = j % (8 npre). A
-            # full group's XCD runs every block of its column tiles, a partial group's blocks spread over the XCDs.
-            npre = ns if early_all else (ns <= SHARED_EARLY).select(ns, fx.Int32(0))
+            ns = (m + (bm - 1)) // bm  # the shared expert's blocks, the plan's first
+            # with at most SHARED_EARLY of them, workgroup nd + j (j < nw - nd, then j + nw - nd, ...) runs a GEMM1 tile
+            # of column group g = j / (8 npre) (8 column tiles, the last group cw <= 8): column tile 8 g + w % cw of
+            # block w / cw, w = j % (8 npre). A full group's XCD runs every block of its column tiles, a partial
+            # group's blocks spread over the XCDs.
+            npre = (ns <= SHARED_EARLY).select(ns, fx.Int32(0))
             jp = bid - nd
             while (jp >= 0) & (jp < npre * c1):
                 grp = jp // (XCDS * npre)
@@ -1352,12 +1188,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 cw = (cw < XCDS).select(cw, fx.Int32(XCDS))
                 sbp = wp // cw
                 nbp = grp * XCDS + wp % cw
-                nrp = (m - sbp + ns - 1) // ns
-                nrp = (nrp < fx.Int32(sbm)).select(nrp, fx.Int32(sbm))
-                g1e(base, sbp, sbp * (sbm // 16), nbp, fx.Int32(epr), sbp, ns, m, ns > 1, _uniform((nrp + 15) // 16),
-                    _tensor_addr(X), _tensor_addr(XS), pool + layout["meta"], W13, WS13, Q, S, rows, ready)
+                g1e(base, sbp, sbp * (bm // 16), nbp, fx.Int32(epr), sbp, ns, m, ns > 1, _tensor_addr(X),
+                    _tensor_addr(XS), pool + layout["meta"], W13, WS13, Q, S, rows, ready)
                 fx.gpu.barrier()
                 jp = jp + (nw - nd)
+
         def pop():
             """Thread 0: the next work item. Items [0, nw) come from the queue of this XCD (``8 k + xcd``), the later
             ones from one global queue: the first wave of pops does not contend on one word, and a workgroup that
@@ -1399,12 +1234,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 pc = pfi - pe * c1
                 pe_ok = pe < epr
                 if const_expr(shared_expert):
-                    pe = pe - (m + (sbm - 1)) // sbm  # the shared blocks first
+                    pe = pe - (m + (bm - 1)) // bm  # the shared blocks first
                     pe_ok = (pe >= 0) & (pe < epr)
                 wpf = buffer_ops.create_buffer_resource(
                     W13, max_size=False, num_records_bytes=2 * I * H,
                     base_byte_offset=fx.Int64(pe_ok.select(pe, fx.Int32(0))) * (2 * I * H))
-                lines = 2 * tn1 * H // (KT1 * 64)  # 64-byte lines of the tile per K step (FP8: 2 KB per 16 columns)
+                lines = 2 * tn1 * H // (KT1 * 64)  # 64-byte lines of the tile per K step (2 KB per 16 columns)
                 npass = -(-lines // (64 * (nwv - 1)))
                 pline = [(wave - 1) * 64 + lane + j * 64 * (nwv - 1) for j in range_constexpr(npass)]
                 poff = [(pc * (2 * tn1 * H) + (pline[j] // 32) * (KT1 * 2048) + (pline[j] % 32) * 64) // 4
@@ -1424,7 +1259,6 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                         T.i32, _lds_ptr(plan, ARRV), alignment=4, volatile_=True)))))
                 llvm.StoreOp(_raw(pacc), _lds_ptr(base, tx * 4), alignment=4)
         fx.gpu.barrier()
-        _trace(loc, bid, 2)
         if wave == 0:
             if const_expr(shared_expert):
                 # plan expert 0 is the shared expert (the rank's own rows), plan expert e + 1 is local expert e
@@ -1434,8 +1268,6 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             else:
                 c = (lane < epr).select(_load_sys(ctl + CTL_CNT + (par * 64 + lane) * CNT_STRIDE), fx.Int32(0))
             blocks = (c + (bm - 1)) // bm
-            if const_expr(shared_expert and sbm != bm):
-                blocks = (lane == 0).select((c + (sbm - 1)) // sbm, blocks)  # the shared expert's blocks have sbm rows
             end = _wave_incl_scan(blocks)
             if const_expr(xs):
                 llvm.StoreOp(_raw(_wave_incl_scan((c > 0).select(fx.Int32(1), fx.Int32(0)))),
@@ -1457,11 +1289,10 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         meta = pool + layout["meta"]
         rx = pool + layout["rx"]
         rxs = pool + layout["rxs"]
-        _trace(loc, bid, 3)
 
         if (nblk == 0) & (bid == 0):
             if tx < world:
-                    _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
+                _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
 
         def q_size(y):
             """Items of XCD ``y``'s queue: the GEMM1 tiles, then the GEMM2 tiles, of its run of consecutive blocks (an
@@ -1470,23 +1301,21 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
 
         def q_lo(y):
             if const_expr(shared_expert):
-                # the shared blocks whose GEMM1 ran early (queue-first, in run 0) do not count in the split (with every
-                # shared block early, XCD 0 runs all of their GEMM2 tiles and shares their weights in its L2; splitting
-                # them over the runs measured 0.4-3.9 us slower at 576-768 tokens)
+                # the shared blocks whose GEMM1 ran early (queue-first, in run 0) do not count in the split
                 return (y * (nblk - npre)) // XCDS + (fx.Int32(y) > 0).select(npre, fx.Int32(0))
             return (y * nblk) // XCDS
 
         def q_addr(y):
             return loc + (LOC_QH + 16 * y) * 4
 
-        def next_item(q, popped, cur=None, recheck=False):
+        def next_item(q, popped, cur=None):
             """Thread 0: item ``q`` of the own XCD's queue (``q << 3 | xcd``), else one of the other queue with the most
-            items left, else -1. ``recheck`` (64-row tier): claim ``q`` again when the current item ``cur``
-            was one of the own queue's last."""
+            items left, else -1. ``popped`` (in the work loop): ``q`` is claimed again when the current item ``cur`` was
+            one of the own queue's last."""
             res = fx.Int32(-1)
             if tx == 0:
                 if xm:
-                    if const_expr(recheck):
+                    if const_expr(popped):
                         # the current item was one of the own queue's last: its early claim went to a scratch word
                         if (cur >= 0) & (cur >= _plan_u(plan, TAIL_LIM)):
                             q = _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
@@ -1500,8 +1329,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                             best = (c > best).select(c, best)
                         if best > 0:
                             # one steal attempt, deliberately: when it loses the race (qs >= the queue's size) the
-                            # workgroup retires even if another queue still has items; their owners drain them, at
-                            # the cost of some tail imbalance (a retry over the next candidates is not measured)
+                            # workgroup retires even if another queue still has items; their owners drain them
                             ys = best & (XCDS - 1)
                             qs = _atomic_agent(llvm.AtomicBinOp.add, q_addr(ys), 1)
                             res = (qs < q_size(ys)).select((qs << 3) | ys, fx.Int32(-1))
@@ -1521,24 +1349,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             it0 = next_item(first, False)
             if tx == 0:
                 llvm.StoreOp(_raw(it0), _lds_ptr(plan, 512), alignment=4)
-                if const_expr(late_pop):
-                    lim = xm.select(xcd + XCDS * (q_size(xcd) - SYNC_TAIL), fx.Int32(0x7FFFFFFF))
-                    llvm.StoreOp(_raw(lim), _lds_ptr(plan, TAIL_LIM), alignment=4)
+                lim = xm.select(xcd + XCDS * (q_size(xcd) - SYNC_TAIL), fx.Int32(0x7FFFFFFF))
+                llvm.StoreOp(_raw(lim), _lds_ptr(plan, TAIL_LIM), alignment=4)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
-        def pop_x():
-            """Thread 0: the next index of this XCD's queue (one queue: the next item)."""
-            r = fx.Int32(0)
-            if tx == 0:
-                if xm:
-                    r = _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
-                else:
-                    r = pop()
-            return r
 
         item = plan_word(128)
-        tg1 = fx.Int64(0)
-        tg2 = fx.Int64(0)
         limit = fx.Int32(0x7FFFFFFF) if xs else total
         while (item >= 0) & (item < limit):
             nxt = fx.Int32(0)
@@ -1552,17 +1368,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 per = is1.select(fx.Int32(c1), fx.Int32(c2))
                 mb = jj // per
                 nbt = jj - mb * per
-                if const_expr(not late_pop):
-                    nxt = pop_x()
-                else:
-                    # no branch around the claim: the early claim of one of the own queue's last items goes to a
-                    # scratch word, next_item claims again
-                    if tx == 0:
-                        if xm:
-                            late = item >= _plan_u(plan, TAIL_LIM)
-                            nxt = _atomic_agent(llvm.AtomicBinOp.add, late.select(loc + LOC_QX * 4, qh), 1)
-                        else:
-                            nxt = pop()
+                # no branch around the claim: the early claim of one of the own queue's last items goes to a scratch
+                # word, next_item claims again
+                if tx == 0:
+                    if xm:
+                        late = item >= _plan_u(plan, TAIL_LIM)
+                        nxt = _atomic_agent(llvm.AtomicBinOp.add, late.select(loc + LOC_QX * 4, qh), 1)
+                    else:
+                        nxt = pop()
             else:
                 if tx == 0:
                     nxt = pop()
@@ -1582,72 +1395,49 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             cnt = plan_word(e)
             multi = (plan_word(64 + e) - fb) > 1
             ub = mb * (bm // 16)
-            if const_expr(shared_expert and sbm != bm):
-                # the shared blocks (sbm rows each) come first in the operand scratch, the routed blocks after them
-                ub = (e == 0).select(mb * (sbm // 16), ub - plan_word(64) * ((bm - sbm) // 16))
-            # rows j0, j0 + js, ... below cnt: a prefix of the block's rows
-            nrow = (cnt - j0 + js - 1) // js
-            nrow = (nrow < fx.Int32(bm)).select(nrow, fx.Int32(bm))
-            live = _uniform((nrow + 15) // 16)
-            if const_expr(TRACE):
-                t_a = _rt()
             if const_expr(shared_expert):
                 sh = e == 0
                 e = sh.select(fx.Int32(epr), e - 1)
                 if is1:
                     if sh:
-                        if const_expr(not early_all):  # (else every shared GEMM1 tile ran early)
-                            if mb >= npre:  # the early blocks' GEMM1 ran before the arrival wait
-                                g1s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, _tensor_addr(X), _tensor_addr(XS),
-                                    meta, W13, WS13, Q, S, rows, ready)
+                        if mb >= npre:  # the early blocks' GEMM1 ran before the arrival wait
+                            g1s(base, mb, ub, nbt, e, j0, js, cnt, multi, _tensor_addr(X), _tensor_addr(XS),
+                                meta, W13, WS13, Q, S, rows, ready)
                     else:
-                        g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
+                        g1(base, mb, ub, nbt, e, j0, js, cnt, multi, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
                     if sh:
-                        g2s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
+                        g2s(base, mb, ub, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready,
                             done, nblk, ctls, me)
                     else:
-                        g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
+                        g2(base, mb, ub, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready,
                            done, nblk, ctls, me)
             else:
                 if is1:
-                    g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
+                    g1(base, mb, ub, nbt, e, j0, js, cnt, multi, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
                 else:
-                    g2(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready, done,
+                    g2(base, mb, ub, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready, done,
                        nblk, ctls, me)
             fx.gpu.barrier()
-            if const_expr(TRACE):
-                t_b = _rt()
-                if is1:
-                    tg1 = tg1 + (t_b - t_a)
-                else:
-                    tg2 = tg2 + (t_b - t_a)
             if const_expr(xs):
-                nxt = next_item(nxt, True, cur=item, recheck=late_pop)
+                nxt = next_item(nxt, True, cur=item)
             if tx == 0:
                 llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
             item = plan_word(128)
 
-        _trace(loc, bid, 4)
-        if const_expr(TRACE):
-            if tx == 0:
-                fx.generic_store(_gptr(loc + (4096 + bid * TRACE_WORDS + 16) * 4, fx.Int64, 8), tg1)
-                fx.generic_store(_gptr(loc + (4096 + bid * TRACE_WORDS + 18) * 4, fx.Int64, 8), tg2)
         if tx < world:
             got = _load_sys(ctl + CTL_FIN + tx * 64)
             while (got - (ep + 1)) < 0:
                 fx.rocdl.s_sleep(1)
                 got = _load_sys(ctl + CTL_FIN + tx * 64)
         fx.gpu.barrier()
-        _trace(loc, bid, 5)
         if const_expr(nwv == 8):
             redw(bid, TID, pool + layout["slots"], OUT, m)
         else:
             for t in range(bid, m * REDUCE_SPLIT, fx.Int32(nw)):
                 red(t // REDUCE_SPLIT, t % REDUCE_SPLIT, TID, pool + layout["slots"], OUT, m)
-        _trace(loc, bid, 6)
 
         fx.gpu.barrier()
         if tx == 0:

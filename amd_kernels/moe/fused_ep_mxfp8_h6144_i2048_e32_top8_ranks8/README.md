@@ -16,22 +16,19 @@ returns only after every rank's GEMM2 finished. Option: an MXFP8 shared expert (
 launch on MXFP8 rows, weight 1, its slot added last (`reference.ep_reference(shared_expert=...)`); a pool with it takes
 MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
 
-Adapted from `fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8` (same protocol, scheduling and shared-expert path); the
-routed experts use 8-dword FP8 weight operands (`cbsz 0 / blgp 0` scaled MFMA).
-
 ## Entry points
 
 - `ExpertWeights.from_row_major`: one layer's local experts (row-major e4m3 `[epr, 2I, H]` / `[epr, H, I]` and e8m0
   scales `[epr, 2I, H/32]` / `[epr, H, I/32]`, gate rows before up rows) in the kernel layouts (`shared_expert`: + the
-  MXFP8 shared expert).
+  MXFP8 shared expert). AITER's MXFP8 preshuffled tensors are these layouts already:
+  `mxfp8_fused_ep_expert_weights(shuffled=True)` uses them without a copy.
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
   process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows.
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
 
 `host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count: tiles are sized for twice the rank's tokens,
-32-row blocks from 9 tokens, 8-wave 64-row blocks from 49. FP8 weight fragments take twice the VGPRs of FP4 ones: the
-4-wave tiers run at 300-352 VGPRs (one workgroup per CU), so every tier launches 256 persistent workgroups; there is
-no 128-row tier (its FP8 bodies spill). Ranks with uneven token counts (DP serving) should
+32-row blocks from 9 tokens, 8-wave 64-row blocks from 49. The 4-wave tiers take 290-322 VGPRs, the 8-wave tier 239-246
+(no VGPR spills, 22-133 SGPR spills), one persistent workgroup per CU. Ranks with uneven token counts (DP serving) should
 pass the same `rows_hint` on every rank (the largest count, or the DP-padded count): a rank sizes its tiles from its own
 count but receives about the mean.
 

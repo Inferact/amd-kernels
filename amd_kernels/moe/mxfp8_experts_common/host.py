@@ -72,12 +72,17 @@ def prepare_mxfp8_expert_parallel(rank: int, world: int, group, device, *, hidde
                    lambda: mxfp8_expert_parallel(rank, world, group, device, **kw))
 
 
-def mxfp8_fused_ep_expert_weights(w13, w13_scale, w2, w2_scale, *, world: int, top_k: int, shared_expert=None):
+def mxfp8_fused_ep_expert_weights(w13, w13_scale, w2, w2_scale, *, world: int, top_k: int, shuffled: bool = False,
+                                  shared_expert=None):  # fmt: skip
     """One layer's local experts in the fused EP kernel's layouts, from the row-major checkpoint layouts (e4m3 w13
     ``[experts, 2 I, H]`` gate rows then up rows, w2 ``[experts, H, I]``, e8m0 scales ``[experts, 2 I, H / 32]`` and
-    ``[experts, H, I / 32]``); once, before graph capture. ``shared_expert``: followed by the layer's MXFP8 shared
+    ``[experts, H, I / 32]``); once, before graph capture. With ``shuffled``: from AITER's MXFP8 preshuffled tensors
+    (``aiter.ops.shuffle``, gate/up-interleaved w13), the same bytes, used as they are (uint8 views, no copy).
+    ``shared_expert`` (always row-major): followed by the layer's MXFP8 shared
     expert ``(w13, w13_scale, w2, w2_scale)`` in the same layouts, in new tensors that also hold a copy of the local
     experts (``.routed()`` gives views of them); ``mxfp8_expert_parallel(shared_expert=True)`` runs it."""
     key = (world, w13.shape[2], w13.shape[1] // 2, top_k)
-    w = _FUSED_EP.package(key).ExpertWeights.from_row_major(w13, w13_scale, w2, w2_scale)
+    weights = _FUSED_EP.package(key).ExpertWeights
+    parts = (w13, w13_scale, w2, w2_scale)
+    w = weights(*(t.view(torch.uint8) for t in parts)) if shuffled else weights.from_row_major(*parts)
     return w if shared_expert is None else w.with_shared_expert(*shared_expert)

@@ -12,23 +12,34 @@ import torch.distributed as dist
 from amd_kernels.common import hip_runtime as ops
 from amd_kernels.common.tensor_shim import _run_compiled
 
-from .kernel import CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile_fused, pool_layout, scratch_sizes
+from .kernel import (
+    CTL_BYTES,
+    E,
+    H,
+    I,
+    LOC_WORDS,
+    NE_MAX,
+    READY_STRIDE,
+    TM,
+    TOPK,
+    compile_fused,
+    pool_layout,
+    scratch_sizes,
+)
 
 MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
 BLOCKS = 256  # persistent workgroups, one a CU, their first items queued per XCD (8): fewer CUs never finish
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weights for an expert with several blocks, waves per
-# workgroup, persistent workgroups). FP8 weight operands are 8 dwords per lane, so the 4-wave bodies take 300-352
-# VGPRs (one workgroup per CU): every tier launches at most 256 workgroups, and bm 64 serves every count above the
-# 32-row tier (128-row FP8 bodies spill).
+# workgroup, persistent workgroups). The 4-wave bodies take 290-322 VGPRs and the 8-wave bodies 239-246: one workgroup
+# per CU in every tier.
 DISPATCH = (
-    (2, (16, 4, 4, 2, 0, 256, 3, 0, False, 4, 256)),
-    (8, (16, 4, 4, 2, 0, 256, 3, 0, False, 4, 256)),
     (48, (16, 4, 4, 2, 0, 256, 3, 0, False, 4, 256)),
     (160, (32, 1, 3, 2, 3, 256, 3, 3, True, 4, 256)),
     (MAX_TOKENS, (64, 1, 2, 2, 4, 256, 2, 6, True, 8, 256)),
 )
+assert all(cfg[-1] == BLOCKS for _, cfg in DISPATCH)
 
 
 def sized_tokens(m: int, rows_hint=None) -> int:
@@ -38,9 +49,9 @@ def sized_tokens(m: int, rows_hint=None) -> int:
     that a rank with few or no tokens sizes its tiles for the rows it receives, not for its own."""
     s = max(m, min(2 * m, DISPATCH[-2][0]), min(rows_hint or 0, MAX_TOKENS), 1)
     if m > 8:
-        s = max(s, DISPATCH[3][0])
+        s = max(s, DISPATCH[1][0])
     if m > 48:
-        s = max(s, DISPATCH[3][0] + 1)
+        s = max(s, DISPATCH[1][0] + 1)
     return s
 
 
@@ -48,8 +59,7 @@ def config_for(n_tokens: int):
     return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
 
 
-# tokens per rank (and rows hint) up to which a call runs the shared expert: every tier (blocks of at most
-# ``kernel.SHARED_MAX_BM`` rows)
+# tokens per rank (and rows hint) up to which a call runs the shared expert: every tier
 SHARED_TOKENS = MAX_TOKENS
 
 
@@ -105,10 +115,9 @@ class ExpertWeights:
         return w if shared_expert is None else w.with_shared_expert(*shared_expert)
 
     def with_shared_expert(self, w13, w13_scale, w2, w2_scale) -> "ExpertWeights":
-        """These local experts followed by the FP8 shared expert (``fp8_shared_layout``'s inputs) in new tensors (a copy
+        """These local experts followed by the MXFP8 shared expert (``fp8_shared_layout``'s inputs) in new tensors (a copy
         of the local experts; ``self`` can be freed after). A load holds one layer's local experts twice while it builds
-        them (about 0.94 GiB per GPU at 49 local experts), if the caller frees each layer's old tensors before the next
-        (as the vLLM path does)."""
+        them (about 1.16 GiB per GPU at 32 local experts), if the caller frees each layer's old tensors before the next."""
         assert not self.shared_expert and self.w13.numel() <= (NE_MAX - 1) * 2 * I * H
         parts = (self.w13, self.w13_scale, self.w2, self.w2_scale)
         extra = fp8_shared_layout(w13, w13_scale, w2, w2_scale)
@@ -194,7 +203,7 @@ class ExpertParallel:
         ctls = [ctl_ptr if r == rank else ops.open_mem_handle(h) for r, (_, h) in enumerate(peers)]
         self.pool_addrs = pools + [0] * (8 - world)
         self.ctl_addrs = ctls + [0] * (8 - world)
-        self.loc = torch.zeros(24576, dtype=torch.int32, device=device)
+        self.loc = torch.zeros(LOC_WORDS, dtype=torch.int32, device=device)
         rows, counters = scratch_sizes(world, epr, shared_expert)
         self.ready = torch.zeros(counters * READY_STRIDE // 4, dtype=torch.int32, device=device)
         self.q = torch.empty(rows * I, dtype=torch.uint8, device=device)

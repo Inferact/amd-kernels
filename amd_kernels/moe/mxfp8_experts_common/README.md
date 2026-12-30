@@ -11,7 +11,8 @@ intermediate, top_k):
 ## Entry points
 
 - `mxfp8_expert_parallel`: the fused EP object (one per process); `mxfp8_expert_parallel_blocker` (decide it the same
-  on every rank), `mxfp8_expert_parallel_shapes`, `prepare_mxfp8_expert_parallel`, `mxfp8_fused_ep_expert_weights`.
+  on every rank), `mxfp8_expert_parallel_shapes`, `prepare_mxfp8_expert_parallel`, `mxfp8_fused_ep_expert_weights` (from the
+  row-major checkpoint layouts, or with `shuffled=True` AITER's MXFP8 preshuffled tensors as they are).
 - The blocker declines a GPU without 256 compute units (the launch would never end) and any SwiGLU clamp. It cannot see
   the clamp in the shapes: a caller whose model can set one passes the layer's `clamp_limit`.
 
