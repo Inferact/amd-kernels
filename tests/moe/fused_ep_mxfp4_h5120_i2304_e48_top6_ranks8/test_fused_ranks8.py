@@ -5,9 +5,10 @@
 rows, unequal and empty ranks, ids that are not routed, 48, 49, 56 and 63 experts per rank, an FP8 shared expert in
 the launch at 49 and 62 experts per rank in every tier (64-row shared blocks in the 128-row tier; and, under a lower
 token bound, the routed experts alone above it, also on some ranks only; bf16 rows rejected); the MXFP8 return
-(``fp8_return``) against its contract, also where the ranks run different tiers; two runs and a CUDA graph replay with
-new inputs are bitwise identical to the eager run; nothing compiles after the warm-up. Skipped with fewer than 8 GPUs
-(``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
+(``fp8_return``, with the shared expert, and the routed experts alone on MXFP8 and bf16 rows) against its contract,
+also where the ranks run different tiers; two runs and a CUDA graph replay with new inputs are bitwise identical to
+the eager run; nothing compiles after the warm-up. Skipped with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8
+ranks on the GPUs there are: a plumbing check only)."""
 
 import pytest
 import torch
@@ -246,20 +247,21 @@ def test_shared_expert_pool_rejects_bf16():
         ep(torch.zeros((4, 5120), dtype=torch.bfloat16), None, None, None, None)
 
 
-def fp8_return_worker(rank, errors, cases, graph_counts):
-    """``ExpertParallel(fp8_return=True)`` with the FP8 shared expert: where every rank runs the 128-row tier, the
-    output against ``reference.ep_reference(mxfp8_return=True)`` (cosine >= 0.99995, each row >= 0.9995); where the
-    ranks' tiers differ, and below the tier, the call returns bf16: the bf16 contract; two runs and a graph replay bit
-    for bit; nothing compiles after the warm-up."""
+def fp8_return_worker(rank, errors, cases, graph_counts, shared_expert=True, bf16=False):
+    """``ExpertParallel(fp8_return=True)`` (``shared_expert``: with the FP8 shared expert, else the routed experts
+    alone; ``bf16``: on bf16 rows, else MXFP8): where every rank runs the 128-row tier, the output against
+    ``reference.ep_reference(mxfp8_return=True)`` (cosine >= 0.99995, each row >= 0.9995); where the ranks' tiers
+    differ, and below the tier, the call returns bf16: the bf16 contract; two runs and a graph replay bit for bit;
+    nothing compiles after the warm-up."""
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
     from flydsl.compiler.jit_function import MlirCompiler
 
     dev = torch.device("cuda", torch.cuda.current_device())
     epr = 49
     raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
-    shared = wl.make_fp8_shared(500 + rank, dev)
+    shared = wl.make_fp8_shared(500 + rank, dev) if shared_expert else None
     w = ExpertWeights.from_row_major(*raws[rank], shared_expert=shared)
-    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, shared_expert=True, fp8_return=True)
+    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, shared_expert=shared_expert, fp8_return=True)
     ep.warm_up(w)
     orig = MlirCompiler.compile
 
@@ -271,11 +273,12 @@ def fp8_return_worker(rank, errors, cases, graph_counts):
         for ci, (kind, counts, hinted) in enumerate(cases):
             m = counts[rank]
             ids, tw = wl.make_routes(max(m, 1), WORLD, kind, 41 * ci + rank, dev, epr)
-            _, codes, scales = wl.make_tokens(max(m, 1), 97 * ci + rank, dev)
-            ids, tw, codes, scales = ids[:m], tw[:m], codes[:m], scales[:m]
+            x, codes, scales = wl.make_tokens(max(m, 1), 97 * ci + rank, dev)
+            ids, tw, x, codes, scales = ids[:m], tw[:m], x[:m], codes[:m], scales[:m]
             hint = max(counts) if hinted else None
-            out = ep(codes, scales, w, tw, ids, rows_hint=hint)
-            again = ep(codes, scales, w, tw, ids, rows_hint=hint)
+            args = (x, None) if bf16 else (codes, scales)  # the dispatch quantizes bf16 rows to (codes, scales)
+            out = ep(*args, w, tw, ids, rows_hint=hint)
+            again = ep(*args, w, tw, ids, rows_hint=hint)
             torch.cuda.synchronize()
             tag = f"rank {rank} fp8_return case {ci} {kind} counts {counts}"
             if not torch.equal(out, again):
@@ -322,3 +325,17 @@ def test_ranks8_fp8_return():
              ("skew", [1024] * WORLD, True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
              ("skew", [600, 3, 64, 0, 200, 448, 17, 96], False), ("uniform", [96] * WORLD, True)]
     run_on_8_gpus(fp8_return_worker, cases, [768, 600, 0, 7, 200, 48, 513, 96], timeout=1800)
+
+
+FP8_RETURN_ROUTED = [("uniform", [768] * WORLD, True), ("hot", [600, 0, 5, 300, 64, 1, 128, 33], True),
+                     ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False), ("uniform", [96] * WORLD, True)]
+
+
+def test_ranks8_fp8_return_routed():
+    # a pool without the shared expert: the routed experts' MXFP8 return on MXFP8 rows
+    run_on_8_gpus(fp8_return_worker, FP8_RETURN_ROUTED, [768, 600, 0, 7, 200, 48, 513, 96], False, timeout=1800)
+
+
+def test_ranks8_fp8_return_bf16():
+    # bf16 rows (quantized in the dispatch), the routed experts' MXFP8 return
+    run_on_8_gpus(fp8_return_worker, FP8_RETURN_ROUTED, [768, 600, 0, 7, 200, 48, 513, 96], False, True, timeout=1800)

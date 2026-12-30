@@ -56,6 +56,10 @@ of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch sto
 every rank, and every workgroup reads all ranks' words after the arrival wait: the rows go back as MXFP8 only when
 every rank's call returns MXFP8 (one decision for the whole call, the same on every rank), else as bf16, so the ranks
 may run different tiers.
+
+Limit (uniform routing, ``AKR_EP_TRACE=1`` phases): up to 192 tokens per rank the HBM weight stream binds (87-94 % of
+the measured 7.15 TB/s inside the GEMM loops, 71-77 % over the call: arrival, tail and the first tile leave HBM idle);
+from 384 tokens the return grows, most of it overlapping the GEMM2 weight stream.
 """
 import functools
 
