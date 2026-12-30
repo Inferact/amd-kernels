@@ -30,6 +30,7 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   accumulators and stored as whole rows. `record_decode` (the same calls, 64- and 128-row tiers): a work item's expert
   comes from one LDS record. Both rank-local, bitwise equal to the default.
 - `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
+- `mixed_blocks` (with `fp4_dispatch`, 64-row tier from `host.MIX_FROM`): experts above 64 rows in 128-row blocks.
 
 ## Entry points
 
