@@ -26,23 +26,29 @@ MXFP8 rows only and at most 62 (`NE_MAX - 1`) local experts.
   process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows.
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
 
-`host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count: tiles are sized for twice the rank's tokens,
-32-row blocks from 9 tokens, 8-wave 64-row blocks from 49. The 4-wave tiers take 290-322 VGPRs, the 8-wave tier 239-246
-(no VGPR spills, 22-133 SGPR spills), one persistent workgroup per CU. Ranks with uneven token counts (DP serving) should
-pass the same `rows_hint` on every rank (the largest count, or the DP-padded count): a rank sizes its tiles from its own
-count but receives about the mean.
+`host.sized_tokens` picks the tile tier: 16-row blocks, 32-row from 9 own rows, 8-wave 64-row from 49 (4-wave tiers
+290-322 VGPRs, 8-wave 239-246, no VGPR spills, 22-133 SGPR spills), one persistent workgroup per CU. Ranks with uneven
+counts pass the same `rows_hint` (the largest count): a rank receives about the mean, not its own count.
 
 ## Performance
 
-8 x MI355X, FlyDSL 0.5.5, MXFP8 rows (bf16 hidden states quantized in the launch), CUDA-graph replay of 16 distinct
-calls, us per call (max over ranks), median of ABBA rounds; `uniform` routing, and the GLM-5.4 DEP8 c16 per-rank spread
-(19:0:3:7:0:4:8:17 scaled to a mean of T, idle ranks included).
+8 x MI355X, FlyDSL 0.5.5, bf16 rows, CUDA-graph replay of 8-16 distinct calls, us per call (slowest rank), median of ABBA
+rounds. c16 spread: 19:0:3:7:0:4:8:17 scaled to a mean of T (GLM-5.4 DEP8, idle ranks included), uniform routing.
 
 | T per rank | 4 | 8 | 16 | 24 | 32 | 64 | 96 |
 |---|---|---|---|---|---|---|---|
 | uniform | 157.0 | 187.1 | 200.9 | 203.1 | 204.6 | 222.1 | 227.8 |
 | c16 spread | 155.4 | 191.3 | 203.7 | 219.2 | 218.9 | 297.2 | 395.0 |
 | c16 spread, `rows_hint` = max count | 155.5 | 191.4 | 203.7 | 218.8 | 218.7 | 235.0 | 257.9 |
+
+| rows on every rank | 128 | 160 | 161 | 256 | 384 | 512 |
+|---|---|---|---|---|---|---|
+| uniform | 238.8 | 244.0 | 244.9 | 319.0 | 356.0 | 464.3 |
+| zipf 1.2 | 307.1 | 351.4 | 352.7 | 447.7 | 593.3 | 743.9 |
+| hot (every route on one rank) | 650.3 | 780.2 | 782.9 | 1153.4 | 1646.0 | 2136.9 |
+
+The entry serves up to `host.MAX_ROWS` = 512 rows per rank. Up to there the call beats the staged path (all-gather, local
+experts, reduce-scatter) by 11-49% with uniform and zipf routing; `hot` above 160 rows takes 13-15% longer than it.
 
 ## Tests
 

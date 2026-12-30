@@ -23,14 +23,15 @@ def mxfp8_expert_parallel_shapes() -> frozenset:
 
 
 def mxfp8_expert_parallel_blocker(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
-                                  experts_per_rank: int = 32, max_tokens: int = 1024,
+                                  experts_per_rank: int = 32, max_tokens: int = 512,
                                   shared_expert: bool = False,
                                   clamp_limit: float | None = None) -> str | None:  # fmt: skip
-    """None when the fused EP MoE serves this layer on one node for up to ``max_tokens`` rows per rank. A collective:
-    decide it the same on every rank (from the global maximum of tokens per rank), or the ranks that run it wait for
-    the ones that do not. ``shared_expert``: also the layer's MXFP8 shared expert (at most ``NE_MAX - 1`` local
-    experts, MXFP8 rows only). ``clamp_limit``: the layer's SwiGLU clamp; the experts compute ``silu(gate) * up``
-    without one, so any limit is declined, and a caller whose model can set one must pass it."""
+    """None when the fused EP MoE serves this layer on one node for up to ``max_tokens`` rows per rank (at most the
+    package's measured ``MAX_ROWS``). A collective: decide it the same on every rank (from the global maximum of
+    tokens per rank), or the ranks that run it wait for the ones that do not. ``shared_expert``: also the layer's
+    MXFP8 shared expert (at most ``NE_MAX - 1`` local experts, MXFP8 rows only). ``clamp_limit``: the layer's SwiGLU
+    clamp; the experts compute ``silu(gate) * up`` without one, so any limit is declined, and a caller whose model can
+    set one must pass it."""
     key = (world, hidden, inter, top_k)
     reason = _FUSED_EP.blocker(key)
     if reason is not None:
@@ -45,12 +46,12 @@ def mxfp8_expert_parallel_blocker(rank: int, world: int, group, device, *, hidde
         None if clamp_limit is None else f"{_EP_OP}: SwiGLU clamp {clamp_limit} (the experts do not clamp)",
         None if 1 <= experts_per_rank <= ne_max else f"{_EP_OP}: {experts_per_rank} experts per rank outside "
         f"1..{ne_max}",
-        None if max_tokens <= host.MAX_TOKENS else f"{_EP_OP}: {max_tokens} tokens per rank above {host.MAX_TOKENS}",
+        None if max_tokens <= host.MAX_ROWS else f"{_EP_OP}: {max_tokens} tokens per rank above {host.MAX_ROWS}",
     )
 
 
 def mxfp8_expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
-                          experts_per_rank: int = 32, max_tokens: int = 1024, shared_expert: bool = False):  # fmt: skip
+                          experts_per_rank: int = 32, max_tokens: int = 512, shared_expert: bool = False):  # fmt: skip
     """One rank's fused EP MoE (IPC pool, control words, scratch): a collective, created on every rank before graph
     capture, one per process for every layer. ``ep(x, x_scales, w, topk_weights, topk_ids, out=None,
     rows_hint=None)`` runs a layer (``w`` from ``mxfp8_fused_ep_expert_weights``); every rank calls every layer (an
@@ -62,7 +63,7 @@ def mxfp8_expert_parallel(rank: int, world: int, group, device, *, hidden: int, 
 
 
 def prepare_mxfp8_expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
-                                  experts_per_rank: int = 32, max_tokens: int = 1024,
+                                  experts_per_rank: int = 32, max_tokens: int = 512,
                                   shared_expert: bool = False, clamp_limit: float | None = None):  # fmt: skip
     """``mxfp8_expert_parallel``'s object, or the reason the fused EP MoE does not serve this layer (a collective:
     every rank gets the same answer from the same arguments)."""

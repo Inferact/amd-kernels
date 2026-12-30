@@ -183,7 +183,7 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
 def test_prepare_mxfp8_expert_parallel(monkeypatch):
     from amd_kernels.moe.mxfp8_experts_common import host as experts
 
-    ep = SimpleNamespace(host=SimpleNamespace(NE_MAX=63, MAX_TOKENS=1024, BLOCKS=256),
+    ep = SimpleNamespace(host=SimpleNamespace(NE_MAX=63, MAX_ROWS=512, BLOCKS=256),
                          ExpertParallel=lambda *a, **kw: ("ep", a, kw))
     gpu = SimpleNamespace(multi_processor_count=256)
     monkeypatch.setattr(experts._FUSED_EP, "package", lambda key: ep)
@@ -193,7 +193,7 @@ def test_prepare_mxfp8_expert_parallel(monkeypatch):
     assert moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw)[2] == {"epr": 32}
     assert moe.mxfp8_expert_parallel_blocker(0, 8, "g", "d", **kw, experts_per_rank=63) is None
     assert "experts per rank" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=64)
-    assert "tokens per rank" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, max_tokens=2048)
+    assert "tokens per rank" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, max_tokens=513)
     assert "experts per rank" in moe.prepare_mxfp8_expert_parallel(0, 8, "g", "d", **kw, experts_per_rank=63,
                                                                    shared_expert=True)
     sx = {"epr": 62, "shared_expert": True}
