@@ -46,11 +46,11 @@ def _config(m: int) -> tuple[int, int, int]:
 
 
 def _coalesced_config(m: int, ident_pre: bool) -> tuple[int, int] | None:
-    """(splits, waves) of ``kernel_coalesced`` with a carried pre gate above 288 rows, else None (``kernel.py``): the
-    fastest at 289-1024 rows in ``benchmark_seam.py --coalesced KS,WAVES`` (``off``: ``kernel.py``)."""
+    """(splits, waves) of ``kernel_coalesced`` with a carried pre gate above 288 rows, else None (``kernel.py``):
+    ``benchmark_seam.py --coalesced KS,WAVES``, (10, 8) fastest at 289-1024 rows (0.3-2.8 us under (10, 4))."""
     if ident_pre or m <= 288:
         return None
-    return (10, 8) if m <= 384 else (10, 4)
+    return (10, 8) if m <= 1024 else (10, 4)
 
 
 @functools.cache

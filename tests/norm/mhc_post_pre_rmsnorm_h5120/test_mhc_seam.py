@@ -145,7 +145,7 @@ def test_nopost_pre_repeat_large_m(m, aux):
 @pytest.mark.parametrize("aux", (False, True))
 @pytest.mark.parametrize("quant", (False, True))
 @pytest.mark.parametrize("post", (False, True))
-@pytest.mark.parametrize("m", (289, 300, 400, 719, 1000))
+@pytest.mark.parametrize("m", (289, 300, 400, 719, 1000, 1025, 2000))
 def test_coalesced_variants(m, post, quant, aux):
     d = make(m, post=post)
     out = run(d, quant=quant, aux_mean=aux)
@@ -157,7 +157,8 @@ def test_coalesced_variants(m, post, quant, aux):
     assert same(out, run(d, quant=quant, aux_mean=aux))
 
 
-@pytest.mark.parametrize("m,post", ((289, True), (384, True), (400, True), (720, True), (289, False), (384, False)))
+@pytest.mark.parametrize("m,post", ((289, True), (384, True), (400, True), (720, True), (1100, True), (289, False),
+                                    (384, False)))
 def test_coalesced_against_split_layout(m, post, monkeypatch):
     """Against ``kernel.py`` at the same rows (without the post-mix only up to 384 rows, where it repeats): the new
     residual and the MXFP8 scales bitwise, the gates within 3e-6, the layer input within one bf16 ulp (its rstd sums
@@ -174,10 +175,10 @@ def test_coalesced_against_split_layout(m, post, monkeypatch):
 
 
 @pytest.mark.parametrize("post", (False, True))
-@pytest.mark.parametrize("m", (289, 384, 385, 512, 513, 720, 721, 816, 817, 1024))
+@pytest.mark.parametrize("m", (289, 384, 385, 512, 513, 720, 721, 816, 817, 1024, 1025, 2048))
 def test_coalesced_repeat_10(m, post):
-    """Ten repeats bitwise for every (quant, aux_mean) pair, both coalesced configurations and ``_config``'s tier
-    edges above 288 rows."""
+    """Ten repeats bitwise for every (quant, aux_mean) pair, both coalesced configurations (edge 1024 / 1025) and
+    ``_config``'s tier edges above 288 rows."""
     d = make(m, post=post)
     for quant in (False, True):
         for aux in (False, True):
@@ -226,7 +227,7 @@ def test_carried_gate_above_288_rows_runs_the_coalesced_kernel(monkeypatch):
                               comb_mix=torch.empty(m, 16), residual_out=torch.empty(m, 4, H, dtype=torch.bfloat16))
                 host._mhc_post_pre_rmsnorm(torch.empty(m, 4, H, dtype=torch.bfloat16), fn, torch.empty(3),
                                            torch.empty(24), w, **KW, quant=True, **kw)  # fmt: skip
-                want = (("coalesced", 10, 8 if m <= 384 else 4, post) if not ident and m > 288
+                want = (("coalesced", 10, 8 if m <= 1024 else 4, post) if not ident and m > 288
                         else ("split",) + _config(m) + (post, ident))  # fmt: skip
                 assert keys.pop()[: len(want)] == want, (m, post, ident)
 
@@ -247,7 +248,7 @@ def scenario():
 
     MlirCompiler.compile = spy
     bad = []
-    for m in (16, 200, 288, 289, 300, 384, 385, 512, 600, 720, 816, 817, 1024):
+    for m in (16, 200, 288, 289, 300, 384, 385, 512, 600, 720, 816, 817, 1024, 1025, 2048):
         for post in (False, True):
             for pre in (False, True):
                 for aux in (False, True):
