@@ -23,6 +23,9 @@ def world(monkeypatch):
     monkeypatch.setattr(routes, "available", lambda: True)
     size = SimpleNamespace(n=8)
     monkeypatch.setattr(entry.dist, "get_world_size", lambda group: size.n)
+    gpu = SimpleNamespace(gcnArchName="gfx950", multi_processor_count=256)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: gpu)
+    size.gpu = gpu
     return size
 
 
@@ -42,6 +45,8 @@ def weights():
 def test_state_routes_by_shape_and_world(world):
     assert moe.ffn_launch_shapes() == {(6144, 256, 256, 8, 8)}
     assert moe.ffn_launch_state_blocker("cuda", None, 0, **KEY) is None
+    world.gpu.multi_processor_count = 128
+    assert "128 compute units (needs 256)" in moe.prepare_ffn_launch_state("cuda", None, 0, **KEY)
     assert "experts=128" in moe.prepare_ffn_launch_state("cuda", None, 0, **{**KEY, "experts": 128})
     world.n = 4
     assert "world=4" in moe.ffn_launch_state_blocker("cuda", None, 0, **KEY)
@@ -65,6 +70,12 @@ def test_weights_are_checked(state, monkeypatch):
     assert blocker(state, **w) is None
     assert "w_gate" in moe.prepare_ffn_launch_weights(state, **{**w, "w_gate": meta(256, 6144, dtype=torch.float32)})
     assert "shared[2]" in blocker(state, **{**w, "shared": (*w["shared"][:2], meta(6144, 512, dtype=F8), None)})
+    assert "w_gate" in blocker(state, **{**w, "w_gate": meta(6144, 256)})
+    for bias in (torch.zeros(256), None):  # on another device, or missing
+        assert "bias" in blocker(state, **{**w, "bias": bias})
+    assert "1-byte" in blocker(state, **{**w, "w13": meta(256, 512, 6144)})
+    assert "shared[0]" in blocker(state, **{**w, "shared": (meta(6144, 512, dtype=F8), *w["shared"][1:])})
+    assert "3 tensors" in blocker(state, **{**w, "shared": w["shared"][:3]})
     assert "post_norm" in blocker(state, **{**w, "post_norm": meta(6144, dtype=torch.float32)})
     assert "shared expert" in blocker(state, **{**w, "shared": None})
     assert "clamp 7.0" in moe.prepare_ffn_launch_weights(state, **w, clamp_limit=7.0)

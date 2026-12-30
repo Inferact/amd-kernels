@@ -27,6 +27,8 @@ for i, w in enumerate(weights):
 ```
 
 The first `ffn_launch` compiles every row count; make it outside graph capture. Check `state.failed()` after a step.
+A reason holds for one rank only: the ranks must agree (an all-reduce of "served") before any of them launches, or the
+others wait for the one that declined. The state raises on every rank when the ranks cannot map each other's memory.
 
 ## Performance
 

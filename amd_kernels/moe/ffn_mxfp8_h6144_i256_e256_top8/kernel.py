@@ -43,7 +43,7 @@ from . import stages as st
 
 _SOURCES = source_digest("common/mono", "moe/ffn_mxfp8_h6144_i256_e256_top8")
 # timeline points: 0 start, 1 router parts pushed, 2 quant, 3 partials polled, 4 route pushed, 5 route table,
-# 6 ug done, 7 INTER in LDS, 8 first down task, 9 down done, 10 slice done, 11 shared gate / up done, 12 final reduced,
+# 6 ug done, 7 INTER in LDS, 8 and 9 down done, 10 slice done, 11 shared gate / up done, 12 final reduced,
 # 13 partial sent, 14 attention sum, 15 squares, 16 router rows in LDS, 17 router product, 18 route words in LDS,
 # 19 down product
 TL_POINTS = 20
@@ -86,7 +86,7 @@ def scratch_layout(s: int) -> dict:
 
 
 def scratch_bytes() -> int:
-    """This kernel's scratch at every width: another stage's regions start here."""
+    """This kernel's scratch at every width."""
     return -(-max(o + n for o, n in scratch_layout(st.MAX_S).values()) // 256) * 256
 
 

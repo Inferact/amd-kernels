@@ -23,7 +23,7 @@ def load(rank, dev):
 
     g = torch.Generator(device=dev).manual_seed(0)
     gate = (torch.randn(E, H, device=dev, generator=g) * 0.02).to(BF)
-    bias, norm = torch.randn(E, device=dev, generator=g) * 0.05, torch.ones(H, device=dev)
+    bias, norm = torch.randn(E, device=dev, generator=g) * 0.05, torch.rand(H, device=dev, generator=g) * 1.5 + 0.25
     g.manual_seed(1 + rank)
     raw, sraw = [], []
     for rows, k, std in ((2 * RI, H, 0.02), (H, RI, 0.05)):
@@ -70,7 +70,7 @@ def _matches(rank, errors):
     raw, sraw, w = load(rank, dev)
     st = FfnState(dev, rank, tp=WORLD, group=dist.group.WORLD)
     st.scratch.fill_(0xFE)
-    for s in (4, 8, 12, 2, 1, 16):
+    for s in (4, 8, 12, 2, 1, 11, 16):
         for seed in range(3):
             part, res = inputs(rank, dev, s, seed)
             out = torch.full_like(res, float("nan"))

@@ -23,7 +23,12 @@ def ffn_launch_shapes() -> frozenset:
 def ffn_launch_state_blocker(device, group, rank, *, hidden, intermediate, experts, top_k) -> str | None:
     if not routes.available():
         return f"{_STATE.op}: needs gfx950 with FlyDSL"
-    return _STATE.blocker((hidden, intermediate, experts, top_k, dist.get_world_size(group)))
+    key = (hidden, intermediate, experts, top_k, dist.get_world_size(group))
+    reason = _STATE.blocker(key)
+    if reason is not None:
+        return reason
+    cus, needs = torch.cuda.get_device_properties(device).multi_processor_count, _STATE.package(key).host.BLOCKS
+    return None if cus == needs else f"{_STATE.op}: {cus} compute units (needs {needs})"
 
 
 def ffn_launch_state(device, group, rank, *, hidden, intermediate, experts, top_k):
@@ -35,7 +40,8 @@ def ffn_launch_state(device, group, rank, *, hidden, intermediate, experts, top_
 
 
 def prepare_ffn_launch_state(device, group, rank, *, hidden, intermediate, experts, top_k):
-    """The state, or the reason no kernel serves this key."""
+    """The state, or the reason no kernel serves this key on this GPU. Raises on every rank when the ranks cannot map
+    each other's memory."""
     key = {"hidden": hidden, "intermediate": intermediate, "experts": experts, "top_k": top_k}
     return prepare(ffn_launch_state_blocker(device, group, rank, **key),
                    lambda: ffn_launch_state(device, group, rank, **key))
@@ -77,7 +83,8 @@ def ffn_launch_weights(state, *, w_gate, bias, w13, w13s, w2, w2s, shared, post_
 
 
 def prepare_ffn_launch_weights(state, *, w_gate, bias, w13, w13s, w2, w2s, shared, post_norm, clamp_limit=None):
-    """The weights, or the reason the kernel cannot take them."""
+    """The weights, or the reason the kernel cannot take them. The ranks must agree before any of them launches: a rank
+    that declines leaves the others waiting."""
     w = {"w_gate": w_gate, "bias": bias, "w13": w13, "w13s": w13s, "w2": w2, "w2s": w2s, "shared": shared,
          "post_norm": post_norm, "clamp_limit": clamp_limit}
     return prepare(ffn_launch_weights_blocker(state, **w), lambda: ffn_launch_weights(state, **w))

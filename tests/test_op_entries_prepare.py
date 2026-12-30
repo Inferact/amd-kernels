@@ -193,3 +193,19 @@ def test_prepare_mxfp8_q_rope_fp8_kv_insert(monkeypatch):
                                                                         meta(512, 40, dtype=U8), heads=32,
                                                                         rotary_dim=64)
     assert "e4m3" in attention.prepare_mxfp8_q_rope_fp8_kv_insert(meta(32768, 1280), None, heads=64, rotary_dim=64)
+
+
+def test_prepare_ffn_launch_state(monkeypatch):
+    from amd_kernels.moe.ffn_launch_common import host as ffn
+
+    pkg = SimpleNamespace(host=SimpleNamespace(BLOCKS=256), FfnState=lambda *a, **kw: (a, kw))
+    gpu = SimpleNamespace(multi_processor_count=256)
+    monkeypatch.setattr(ffn._STATE, "package", lambda key: pkg)
+    monkeypatch.setattr(ffn.routes, "available", lambda: True)
+    monkeypatch.setattr(ffn.dist, "get_world_size", lambda group: 8)
+    monkeypatch.setattr(ffn.torch.cuda, "get_device_properties", lambda device: gpu)
+    kw = dict(hidden=6144, intermediate=256, experts=256, top_k=8)
+    assert moe.prepare_ffn_launch_state("d", "g", 3, **kw) == (("d", 3), {"tp": 8, "group": "g"})
+    assert "no kernel" in moe.prepare_ffn_launch_state("d", "g", 3, **{**kw, "hidden": 5120})
+    gpu.multi_processor_count = 128
+    assert "128 compute units" in moe.prepare_ffn_launch_state("d", "g", 3, **kw)

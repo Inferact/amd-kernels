@@ -12,7 +12,7 @@ from amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8 import (Build, FfnState, ffn
 from amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8 import kernel as K
 from amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8.reference import E, H, RI, TOPK, quantize_mxfp8
 
-from .checks import analyse
+from .checks import analyse, mailbox
 
 SCALE = 2.5
 WIDTHS = (1, 2, 3, 4, 5, 8, 12, 16)
@@ -118,6 +118,16 @@ def test_same_experts_for_every_token(m):
         out = run(st, m, x)
         check(out, x, m, st)
         assert (out.view(torch.int16) == out[:1].view(torch.int16)).all()
+
+
+@pytest.mark.parametrize("shared", (False, True))
+def test_every_pick_another_expert(m, shared):
+    """16 rows pick 128 experts, the most a launch can hold: a row is the sum of its experts' gate rows."""
+    st = make_state()
+    picks = torch.randperm(E, generator=torch.Generator().manual_seed(1))[:16 * TOPK].view(16, TOPK).cuda()
+    x = (m["w"][0].float()[picks].sum(1) * 2).bfloat16()
+    check(run(st, m, x, shared=m["shared"] if shared else None), x, m, st, shared=shared)
+    assert mailbox(st, 16, "route").view(16, 2, TOPK)[:, 0].unique().numel() == 16 * TOPK
 
 
 @pytest.mark.parametrize("n", (1, 4, 8))

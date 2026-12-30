@@ -106,21 +106,25 @@ class FfnState:
 
 def unsupported_reason(device, *, w_gate, bias, w13, w13s, w2, w2s, shared=None, post_norm=None) -> str | None:
     """None when the device and one layer's weights are what the kernel fixes, else why not. ``shared``: the shared
-    expert's four, in either layout."""
+    expert's four, row-major. AITER's shuffle flattens some shapes, so ``w13`` .. ``w2s`` are checked by size."""
     p = torch.cuda.get_device_properties(device)
     if not p.gcnArchName.startswith("gfx950") or p.multi_processor_count != BLOCKS:
         return f"{p.gcnArchName} with {p.multi_processor_count} compute units (needs gfx950 with {BLOCKS})"
-    want = {"w_gate": (w_gate, E * H * 2, torch.bfloat16), "bias": (bias, E * 4, torch.float32),
+    want = {"w_gate": (w_gate, (E, H), torch.bfloat16), "bias": (bias, (E,), torch.float32),
             "w13": (w13, E * 2 * RI * H, None), "w13s": (w13s, E * 2 * RI * (H // 32), None),
             "w2": (w2, E * H * RI, None), "w2s": (w2s, E * H * (RI // 32), None)}  # fmt: skip
     if shared is not None:
-        sizes = (2 * RI * H, 2 * RI * (H // 32), H * RI, H * (RI // 32))
-        want.update({f"shared[{i}]": (t, n, None) for i, (t, n) in enumerate(zip(shared, sizes))})
+        shapes = ((2 * RI, H), (2 * RI, H // 32), (H, RI), (H, RI // 32))
+        if len(shared) != len(shapes):
+            return f"shared: {len(shared)} tensors (needs {len(shapes)})"
+        want.update({f"shared[{i}]": (t, n, None) for i, (t, n) in enumerate(zip(shared, shapes))})
     if post_norm is not None:
-        want["post_norm"] = (post_norm, H * 2, torch.bfloat16)
-    for name, (t, nbytes, dtype) in want.items():
-        if t.nbytes != nbytes or not t.is_contiguous() or (dtype is not None and t.dtype != dtype):
-            return f"{name}: {tuple(t.shape)} {t.dtype}, {t.nbytes} bytes (needs {nbytes} contiguous bytes of {dtype})"
+        want["post_norm"] = (post_norm, (H,), torch.bfloat16)
+    for name, (t, size, dtype) in want.items():
+        if t is None or (t.numel() if isinstance(size, int) else tuple(t.shape)) != size or not t.is_contiguous() or \
+                (t.dtype != dtype if dtype else t.element_size() != 1) or t.device != w_gate.device:
+            got = None if t is None else f"{tuple(t.shape)} {t.dtype} on {t.device}"
+            return f"{name}: {got} (needs {size} contiguous {dtype or '1-byte'} elements on {w_gate.device})"
     return None
 
 

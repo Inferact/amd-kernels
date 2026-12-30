@@ -11,7 +11,8 @@
 
 One graph an arm of 24 calls on 24 inputs over 2 weight copies (1.2 GB of experts each); the arms alternate and the ranks
 meet before each timing. us a call: the slowest rank's median.
-Run: python3 benchmarks/moe/ffn_mxfp8_h6144_i256_e256_top8/benchmark_ffn.py [rows ...]
+``--same-experts``: the rows of a call are equal, so they all pick the same eight experts.
+Run: python3 benchmarks/moe/ffn_mxfp8_h6144_i256_e256_top8/benchmark_ffn.py [--same-experts] [rows ...]
 """
 import os
 import statistics
@@ -43,7 +44,7 @@ def experts(w13, w13s, w2, w2s):
     return run
 
 
-def worker(rank, port, rows):
+def worker(rank, port, rows, same):
     torch.cuda.set_device(rank)
     torch.set_num_threads(8)
     import aiter  # noqa: F401  (before vllm, as in serving)
@@ -78,6 +79,8 @@ def worker(rank, port, rows):
 
     for m in rows:
         io = [inputs(rank, dev, m, i) for i in range(CALLS)]
+        if same:
+            io = [tuple(t[:1].expand(m, H).contiguous() for t in pair) for pair in io]
         partial, outs = ([torch.empty_like(r) for _, r in io] for _ in range(2))
 
         def separate(i):
@@ -129,5 +132,6 @@ def worker(rank, port, rows):
 
 
 if __name__ == "__main__":
-    mp.spawn(worker, args=(int(os.environ.get("MASTER_PORT", "29681")), [int(v) for v in sys.argv[1:]] or
-                           [1, 2, 4, 8, 12, 16]), nprocs=WORLD)
+    args = [v for v in sys.argv[1:] if v != "--same-experts"]
+    mp.spawn(worker, args=(int(os.environ.get("MASTER_PORT", "29681")), [int(v) for v in args] or
+                           [1, 2, 4, 8, 12, 16], "--same-experts" in sys.argv), nprocs=WORLD)
