@@ -255,8 +255,9 @@ class ExpertParallel:
     format, so such a call traps on the device. ``fp4_gemm2`` (experimental, with ``fp4_dispatch``): those calls also
     quantize the routed experts' activations (GEMM1's output) to MXFP4 and run GEMM2 as FP4 x FP4
     (``reference.ep_reference(mxfp4_gemm2=True)``); the shared expert keeps MXFP8. A rank-local choice (the
-    activations never leave the rank). ``reg_epilogue`` (with ``fp8_return``): the calls that return MXFP8 rows
-    quantize them from the GEMM2 accumulators and store whole rows (``compile_fused(reg_epi=True)``; the same bytes).
+    activations never leave the rank). ``reg_epilogue`` (with ``fp8_return``): the calls with MXFP4 rows that
+    return MXFP8 rows quantize them from the GEMM2 accumulators and store whole rows (``compile_fused(reg_epi=True)``;
+    the same bytes).
     ``record_decode`` (the 64- and 128-row tiers): the work loop decodes an item from one LDS record per expert
     (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default."""
 
@@ -356,7 +357,7 @@ class ExpertParallel:
             kwargs["shared_expert"] = True
         if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
-            if self.reg_epilogue:
+            if self.reg_epilogue and self.fp4_dispatch and _fp4_call(rows_hint):  # MXFP8-row bodies spill: not used
                 kwargs["reg_epi"] = True
         if self.record_decode and bm >= 64:  # measured in these tiers; the 32-row body grows (+8 VGPRs)
             kwargs["dec_rec"] = True

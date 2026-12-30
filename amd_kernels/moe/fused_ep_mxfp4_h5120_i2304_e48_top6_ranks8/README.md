@@ -26,37 +26,34 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 - `fp4_gemm2` (experimental, with `fp4_dispatch`): those calls also write the routed experts' activations (GEMM1's
   output) as MXFP4 and run their GEMM2 as FP4 x FP4 (`reference.ep_reference(mxfp4_gemm2=True)`); the shared expert
   keeps MXFP8. Rank-local. Validate the model's accuracy before use.
-- `reg_epilogue` (with `fp8_return`): the MXFP8 return is quantized from the GEMM2 accumulators and stored as whole
-  rows. `record_decode` (64- and 128-row tiers): a work item's expert comes from one LDS record. Both rank-local,
-  bitwise equal to the default.
+- `reg_epilogue` (with `fp8_return`, in the calls with MXFP4 rows): the MXFP8 return is quantized from the GEMM2
+  accumulators and stored as whole rows. `record_decode` (64- and 128-row tiers): a work item's expert comes from one
+  LDS record. Both rank-local, bitwise equal to the default.
 
 ## Entry points
 
 - `ExpertWeights.from_row_major`: one layer's local experts (and its FP8 shared expert) in the kernel layouts.
-- `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, one per process); calling it runs a
-  layer on the rank's bf16 or MXFP8 rows.
+- `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective); calling it runs a layer.
 - `ExpertParallel.warm_up`: compiles every variant (a collective, before capture).
 - `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.DISPATCH` / `host.sized_tokens` pick the
   tile tier by token count.
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert, MXFP4 rows, MXFP8 return, `fp4_gemm2`, rows hint =
-T, graph replay over 40 weight sets, us per call (max over ranks), two alternating runs per arm; popularity =
-DeepSeek-V4.1-Flash decode expert counts. Cells: block-major XCD runs and every GEMM2 tile retiring at its tail /
-tile-major runs from `host.TILE_MAJOR_FROM` sized tokens and the 128-row tier's late retire (`kernel.DRET_BM`).
+8 x MI355X, epr 49 (EPLB placement), shared expert, MXFP8 return, MXFP4 rows, `fp4_gemm2`, hint = T, us per call (max
+over ranks), popularity routing. Cells: without / with `reg_epilogue` + `record_decode` (72-240: `record_decode` only).
 
-| T per rank | 336 | 432 | 510 | 612 | 720 | 1024 |
+| T per rank | 72 | 240 | 420 | 612 | 720 | 1024 |
 |---|---|---|---|---|---|---|
-| popularity | 203.4 / 202.9 | 223.1 / 221.8 | 239.6 / 237.5 | 258.6 / 254.5 | 282.5 / 276.0 | 344.6 / 333.2 |
+| popularity | 148.0 / 147.8 | 188.8 / 187.7 | 221.9 / 219.6 | 255.4 / 253.4 | 277.4 / 276.4 | 335.2 / 336.1 |
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 336,432,510,612,720,1024 --fp4-dispatch --fp8-return --fp4-gemm2
+torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py \
+    --mxfp8 --shared --hint 1 --epr 49 --tokens 72,240,420,612,720,1024 --fp4-dispatch --fp8-return --fp4-gemm2 \
+    --reg-epilogue --record-decode
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 

@@ -1238,8 +1238,8 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                         lo = Vec.from_elements([v[0] * weight, v[1] * weight], fx.Float32).to(fx.BFloat16)
                         hi = Vec.from_elements([v[2] * weight, v[3] * weight], fx.Float32).to(fx.BFloat16)
                         col = wave * (16 * ni) + j * 16 + q16 * 4
-                        llvm.StoreOp(_raw(Vec.from_elements([lo.bitcast(fx.Int32)[0], hi.bitcast(fx.Int32)[0]], fx.Int32)),
-                                     _lds_ptr(base, (mi * 16 + l16) * row_b + col * 2), alignment=8)
+                        pair = Vec.from_elements([lo.bitcast(fx.Int32)[0], hi.bitcast(fx.Int32)[0]], fx.Int32)
+                        llvm.StoreOp(_raw(pair), _lds_ptr(base, (mi * 16 + l16) * row_b + col * 2), alignment=8)
                 fx.rocdl.s_waitcnt(lgkmcnt=0)
                 fx.gpu.barrier()
                 if const_expr(retfp8):
