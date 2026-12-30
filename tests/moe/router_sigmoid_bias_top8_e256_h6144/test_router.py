@@ -44,7 +44,8 @@ def fill(out):
     """Garbage in every output, so a word the launch fails to write cannot pass."""
     for f in ("topk_weights", "topk_ids", "ids", "weights", "block_experts", "num_valid", "codes", "scales",
               "sorted_scales", "accumulator"):
-        getattr(out, f).view(torch.uint8).fill_(0xA5)
+        if getattr(out, f) is not None:
+            getattr(out, f).view(torch.uint8).fill_(0xA5)
     return out
 
 
