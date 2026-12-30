@@ -168,6 +168,11 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     assert "no early claims" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, early_claims=True)
     ep.host.EARLY_CLAIMS = True
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, early_claims=True)[2] == {"epr": 48, "early_claims": True}
+    assert "no shared GEMM2 split" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_split=True)
+    ep.host.SHARED_SPLIT = True
+    assert "without shared_expert" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_split=True)
+    ssx = {"epr": 48, "shared_expert": True, "shared_split": True}
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_expert=True, shared_split=True)[2] == ssx
 
     class Weights(SimpleNamespace):
         from_row_major = classmethod(lambda cls, *a: cls(form="row_major"))
