@@ -188,7 +188,7 @@ def test_repeats_bitwise(weight, m):
 
 @torch.inference_mode()
 def test_graph_replay(weight):
-    for m in (324, 612, 720):
+    for m in (100, 200, 324, 612, 720):  # every one-round plan, then multi-round launches
         t = make(m, seed=11)
         q = torch.empty(m, H, D, dtype=F8, device="cuda")
         cache = t["cache"].clone()
@@ -208,6 +208,37 @@ def test_graph_replay(weight):
             want_q, want_c = chain(weight, t, "4wave")
             torch.cuda.synchronize()
             assert torch.equal(bits(q), bits(want_q)) and torch.equal(bits(cache), bits(want_c))
+
+
+def launch_keys(rows):
+    """Host only (meta tensors, the launch stubbed): per row count, the compile key of its launch and the size of the
+    RoPE side buffer it passes."""
+    import amd_kernels.common.tensor_shim as shim
+    from amd_kernels.attention.mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280 import host
+
+    meta = lambda *s, dtype=torch.bfloat16: torch.empty(s, dtype=dtype, device="meta")  # noqa: E731
+    seen = {}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(host, "_gemm_exe", lambda *key: key)
+        mp.setattr(shim, "_run_compiled", lambda key, *args: seen.__setitem__("key", (key, args[3].numel())))
+        mp.setattr(torch.cuda, "current_stream", lambda *a: None)
+        out = {}
+        for m in rows:
+            host._mxfp8_q_rope_fp8_kv_insert(
+                meta(m, K, dtype=F8), meta((m + 31) // 32 * 32, K // 32, dtype=torch.uint8), meta(N, K, dtype=F8),
+                meta(N, K // 32, dtype=torch.uint8), meta(m, D), meta(m, H, D, dtype=F8), meta(4, BS, D, dtype=F8),
+                meta(m, dtype=torch.int64), meta(m, dtype=torch.int64), meta(CS_ROWS, 64, dtype=torch.float32),
+                meta(1, dtype=torch.float32), meta(1, dtype=torch.float32))  # fmt: skip
+            out[m] = seen.pop("key")
+    return out
+
+
+def test_one_round_launches_at_most_512_rows():
+    """Host only: launches of 1-512 rows compile the one-round kernel and pass no side buffer; above, the side-buffer
+    kernel and its [rows, 64, 64] buffer."""
+    for m, ((tiles, top, bs, one_round, *_), side) in launch_keys((1, 128, 129, 256, 257, 512, 513, 768, 1024)).items():
+        assert one_round == (m <= 512) and side == (1 if m <= 512 else m * H * 64), (m, one_round, side)
+        assert (tiles, top) == (plan(m).tiles, plan(m).top) and bs == BS
 
 
 def test_plan_covers_the_rows():
@@ -235,7 +266,7 @@ def scenario():
     MlirCompiler.compile = spy
     w = Weight()
     bad = []
-    for m in (8, 300, 600, 700, 1024, 1, 513, 2049):
+    for m in (8, 200, 300, 600, 700, 1024, 1, 513, 2049):
         before = len(late)
         run(w, make(m))
         if len(late) > before:
