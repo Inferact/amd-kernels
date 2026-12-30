@@ -1887,7 +1887,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                                 g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S,
                                    rows, ready)
                         else:
-                            g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
+                            g1(base, mb, ub, nbt, e, j0, js, cnt, multi, live, rx, rxs, meta, W13, WS13, Q, S, rows,
+                               ready)
                 else:
                     if sh:
                         g2s(base, mb, ub, nbt, e, j0, js, cnt, multi, live, meta, Q, S, W2, WS2, pools, rows, ready,
