@@ -2,16 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """``ExpertParallel`` on 8 GPUs: the fused dispatch / experts / combine of every rank's tokens equals ``reference.py``
 (cosine >= 0.99999 over the output, each row >= 0.9999) for uniform, skewed and all-to-rank-0 routing, MXFP8 and bf16
-rows, unequal and empty ranks, ids that are not routed, 48, 49, 56 and 63 experts per rank, an FP8 shared expert in
-the launch at 49 and 62 experts per rank in every tier (64-row shared blocks in the 128-row tier; and, under a lower
-token bound, the routed experts alone above it, also on some ranks only; bf16 rows rejected); the MXFP8 return
-(``fp8_return``, with the shared expert, and the routed experts alone on MXFP8 and bf16 rows) against its contract,
-also where the ranks run different tiers; the MXFP4 dispatch (``fp4_dispatch``, with the shared expert and MXFP8 rows,
-also with the MXFP8 return, and without it on bf16 rows) against its contract and its arena rows bit for bit against
+rows, unequal and empty ranks, ids that are not routed, 48, 49, 56 and 63 experts per rank, an FP8 shared expert in the
+launch at 49 and 62 experts per rank in every tier (64-row shared blocks in the 128-row tier; and, under a lower token
+bound, the routed experts alone above it, also on some ranks only; bf16 rows rejected); the MXFP8 return
+(``fp8_return``, with the shared expert, and the routed experts alone on MXFP8 and bf16 rows) against its contract, also
+where the ranks run different tiers; the MXFP4 dispatch (``fp4_dispatch``, with the shared expert and MXFP8 rows, also
+with the MXFP8 return, and without it on bf16 rows) against its contract and its arena rows bit for bit against
 ``reference.quantize_mxfp4``; two runs and a CUDA graph replay with new inputs are bitwise identical to the eager run;
 nothing compiles after the warm-up; the MXFP8-return and MXFP4-dispatch control words across the epoch's wrap (seeded
-near 2^31 and 2^32). Skipped with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a
-plumbing check only)."""
+near 2^31 and 2^32); early record-slot claims (``early_claims``) bit for bit against the late claim. Skipped with fewer
+than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
 
 import ctypes
 
@@ -649,3 +649,56 @@ def test_ranks8_fp4_dispatch_epoch_wrap():
     # not trap and must match the MXFP4 contract
     run_on_8_gpus(epoch_wrap_worker, (2**31, 2**32), EPOCH_CASES, {"fp8_return": True, "fp4_dispatch": True},
                   timeout=1800)
+
+
+def option_bitwise_worker(rank, errors, cases, attr, keyword, options):
+    """``ExpertParallel.<attr>`` off and on, bit for bit (``options``: the pool's keywords; MXFP8 rows, the group's
+    largest count as the hint): the option only reorders work. The recorded ``compile_fused`` keywords must show
+    ``keyword`` off, then on, in every case."""
+    from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    epr = 49
+    raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
+    shared = wl.make_fp8_shared(500 + rank, dev) if options.get("shared_expert") else None
+    w = ExpertWeights.from_row_major(*raws[rank], shared_expert=shared)
+    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, **options)
+    orig_compile = host.compile_fused
+    seen = []
+
+    def recording(**kw):
+        seen.append(bool(kw.get(keyword)))
+        return orig_compile(**kw)
+
+    host.compile_fused = recording
+    try:
+        for ci, (kind, counts) in enumerate(cases):
+            m, hint = counts[rank], max(counts)
+            ids, tw = wl.make_routes(max(m, 1), WORLD, kind, 61 * ci + rank, dev, epr)
+            _, codes, scales = wl.make_tokens(max(m, 1), 67 * ci + rank, dev)
+            ids, tw, codes, scales = ids[:m], tw[:m], codes[:m], scales[:m]
+            outs = []
+            for on in (False, True):
+                setattr(ep, attr, on)
+                outs.append(ep(codes, scales, w, tw, ids, rows_hint=hint).clone())
+            torch.cuda.synchronize()
+            tag = f"rank {rank} {attr} case {ci} {kind} counts {counts}"
+            if seen[-2:] != [False, True]:
+                errors.append(f"{tag}: compile_fused {keyword} {seen[-2:]}, want [False, True]")
+            if not torch.equal(outs[0], outs[1]):
+                errors.append(f"{tag}: differs from the call without it")
+    finally:
+        host.compile_fused = orig_compile
+
+
+# 64-row calls on every rank (sized 480-512, an idle rank sized by the hint)
+EARLY_CLAIM_CASES = [("skew", [432] * WORLD), ("hot", [300, 0, 5, 161, 64, 1, 128, 33]), ("uniform", [240] * WORLD)]
+
+
+def test_ranks8_early_claims_bitwise():
+    # the 64-row tier with and without early_claims (only the order of an expert's records changes), on the default
+    # pool and with the shared expert and MXFP4 rows
+    run_on_8_gpus(option_bitwise_worker, EARLY_CLAIM_CASES, "early_claims", "early_claims", {}, timeout=1800)
+    run_on_8_gpus(option_bitwise_worker, EARLY_CLAIM_CASES, "early_claims", "early_claims",
+                  {"shared_expert": True, "fp4_dispatch": True}, timeout=1800)
+

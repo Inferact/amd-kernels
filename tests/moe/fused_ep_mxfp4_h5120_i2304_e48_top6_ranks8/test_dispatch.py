@@ -11,7 +11,7 @@ import torch
 from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
 
 EPR = 49
-OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "fp4_gemm2")
+OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "fp4_gemm2", "early_claims")
 # every tier edge (both sides) as a token count and as a rows hint
 EDGES = (0, 1, 2, 3, 8, 9, 48, 49, 80, 81, 159, 160, 161, 255, 256, 257, 510, 511, 512, 513, 640, 1023, 1024)
 HINTS = (None, 8, 9, 48, 49, 160, 161, 255, 256, 510, 511, 512, 513, 768, 1024)
@@ -126,7 +126,7 @@ def test_fp4_dispatch_from_a_hint_above_the_bound(compiled, shared_expert):
 
 
 def test_late_claim_bm_is_the_128_row_tier():
-    # the dispatch claims record slots late only in the 128-row tier; the 64-row tier claims them at once
+    # early_claims applies below the 128-row tier; the late claim starts inside the 64-row tier
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import kernel
 
     assert kernel.LATE_CLAIM_BM == host.DISPATCH[-1][1][0]
@@ -159,6 +159,18 @@ def test_fp4_gemm2_in_the_mxfp4_row_calls(compiled, shared_expert):
         assert kw["nb2"] == want_nb2, (m, hint)
         assert {k: v for k, v in kw.items() if k not in ("a4g2", "nb2")} == {
             k: v for k, v in base.items() if k != "nb2"}, (m, hint)
+
+
+@pytest.mark.parametrize("options", ({}, {"shared_expert": True}, {"shared_expert": True, "fp4_dispatch": True}),
+                         ids=("default", "shared", "shared_fp4"))
+def test_early_claims_in_the_64_row_tier(compiled, options):
+    # early_claims only in the 64-row tier of a pool with the option; every other keyword as without it
+    on, off = _pool(early_claims=True, **options), _pool(**options)
+    for m, hint in itertools.product(EDGES, HINTS):
+        kw, base = _call(compiled, on, m, hint), _call(compiled, off, m, hint)
+        assert kw.get("early_claims", False) == (base["bm"] == 64), (m, hint)
+        assert "early_claims" not in base, (m, hint)
+        assert {k: v for k, v in kw.items() if k != "early_claims"} == base, (m, hint)
 
 
 def _option_ids(options):
