@@ -26,17 +26,17 @@ No dispatch: one compiled kernel serves every row count and width (`host.py`); c
 
 ## Performance
 
-Graph replay over logits tiles larger than the LLC, one MI355X (g51), min of 15 (us), causal windows unless noted. The
+Graph replay over logits tiles larger than the LLC, one MI355X, min of 15 (us), causal windows unless noted. The
 floor is a read-only kernel streaming the same windows (one workgroup per row, nontemporal 16-byte loads); TB/s is
 window bytes over our time.
 
 | rows x keys | ours | floor | TB/s | % of floor |
 |---|---|---|---|---|
-| 5248 x 72K | 286 | 227 | 5.1 | 80% |
-| 1859 x 72K | 119 | 86 | 4.5 | 72% |
-| 1024 x 72K | 67 | 47 | 4.4 | 70% |
-| 256 x 72K | 26 | 13 | 2.8 | 51% |
-| 1859 x 262K | 318 | 294 | 6.1 | 93% |
+| 5248 x 72K | 289 | 240 | 5.1 | 83% |
+| 1859 x 72K | 119 | 85 | 4.5 | 71% |
+| 1024 x 72K | 66 | 47 | 4.4 | 71% |
+| 256 x 72K | 26 | 13 | 2.8 | 50% |
+| 1859 x 262K | 315 | 291 | 6.2 | 92% |
 | 2048 x 72K, several short requests (mean window 6K) | 57 | 26 | 0.9 | 46% |
 
 Short windows and fewer rows than workgroups in flight are latency-bound: the chain of one row (sample, stream,
@@ -45,6 +45,6 @@ select) is not hidden by other rows.
 ## Tests
 
 ```bash
-python3 -m pytest tests/indexer/mxfp4_prefill_topk_d128_h32_top512 -q
+python3 -m pytest tests/indexer/mxfp4_prefill_topk_d128_h32_top512 tests/indexer/mxfp4_indexer_common -q
 python3 benchmarks/indexer/mxfp4_prefill_topk_d128_h32_top512/benchmark_topk.py
 ```

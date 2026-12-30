@@ -24,7 +24,6 @@ of ``indexer/mxfp4_prefill_topk_d128_h32_top2048``, at K = 512 and fused into on
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm  # noqa: F401
 from flydsl.expr import rocdl
 from flydsl.expr.primitive import range_constexpr
 from flydsl.expr.typing import T, as_ir_value
@@ -35,18 +34,24 @@ from amd_kernels.warm_up import launcher
 I, F, I64 = fx.Int32, fx.Float32, fx.Int64
 INT_MIN = -2147483648
 KMAXV = 0x7FFFFFFF
-NUM_REC = 0x7FFFF000
 K = 512
 CAP = 2048  # LDS list entries
 NBIN = 4096
 HSZA = 4608  # histogram words (4096 bins + 64 dummy, padded one word per 64, a multiple of 512)
 HEADB = 4  # exact head blocks of the sample (64 keys each)
 TAILB = 32  # exact tail blocks
-NBMID = 128  # at most this many stratified middle blocks
+NBMID = 128  # stratified middle blocks at most (the width sweep of SDIV)
 NBALL = NBMID + HEADB + TAILB
-SDIV = 40  # the middle sample is about L / SDIV keys, at least 2048
+SDIV = 40  # middle sample L / SDIV keys (>= 2048): keeps 131K-206K-key rows off the fallback (benchmark --case)
 TMID = 1152  # sampled keys above the threshold the stream aims for: between K and CAP
 TA, TC = 2304, 576  # the counted thresholds for a second stream after a miss (more / fewer keys than TMID)
+NT = 512  # threads of the workgroup a row
+V = 4  # 16-byte loads a lane per wave slice of a stream chunk
+NC_ST = 2  # cache modifier of the stream loads (nontemporal)
+POPMAX = 64  # a select bin of at most this many keys is ranked by brute force instead of another round
+assert HSZA > NBIN + 63 + ((NBIN + 63) >> 6), "the padded histogram holds every bin and the 64 dummy bins"
+assert CAP % NT == 0 and HSZA % NT == 0, "the list and the histogram split evenly over the threads"
+assert K <= TC < TMID < TA and TMID <= CAP, "the stream aims inside [K, CAP], the counted retries either side of it"
 
 
 def _update_dpp(old, src, ctrl, row_mask, bank_mask):
@@ -72,7 +77,8 @@ def _popc(mask):
 def _lane_prefix(mask):
     lo = mask.to(I)
     hi = (mask >> I64(32)).to(I)
-    return I(rocdl.mbcnt_hi(T.i32, as_ir_value(hi), as_ir_value(I(rocdl.mbcnt_lo(T.i32, as_ir_value(lo), as_ir_value(I(0)))))))
+    below_lo = I(rocdl.mbcnt_lo(T.i32, as_ir_value(lo), as_ir_value(I(0))))
+    return I(rocdl.mbcnt_hi(T.i32, as_ir_value(hi), as_ir_value(below_lo)))
 
 
 def _key_to_float(key):
@@ -154,8 +160,8 @@ def _blk_reduce(smem, wave, nw, vals, ops):
 
 
 def _sample_row(rsrc, row, ks, ke, ks_al, L, wave, g, l16, nw):
-    """Keys (ordered ints, INT_MIN = absent) and weights of the row sample: the last TAILB and first HEADB blocks of the window at
-    weight 1 and stratified jittered blocks of the middle at the weight of the blocks each stands for."""
+    """Keys (ordered ints, INT_MIN = absent) and weights of the row sample: the last TAILB and first HEADB blocks of
+    the window at weight 1 and stratified jittered blocks of the middle at the weight of the blocks each stands for."""
     span = (ke - ks_al + 63) // 64
     mid_n = fx.max(span - HEADB - TAILB, I(1))
     ns = fx.max(I(2048), L // SDIV)
@@ -240,7 +246,7 @@ def _thresholds(smem, tx, lane, wave, nt, keys, wts, t_mid, t_a, t_c):
 # one launch: threshold, stream into the LDS list, select
 # =====================================================================================================================
 @launcher
-def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
+def compile_topk():
     NW = NT // 64
     CH = NT * 4 * V
     SW = V * 256
@@ -260,7 +266,7 @@ def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
         wsum: fx.Array[fx.Int32, 16]
         ctl: fx.Array[fx.Int32, 16]
 
-    @flyc.kernel(known_block_size=[NT, 1, 1])
+    @flyc.kernel(name="mxfp4_prefill_topk_d128_h32_top512", known_block_size=[NT, 1, 1])
     def ktopk(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_out: fx.Int64, i64_stride: fx.Int64,
               i32_out_stride: fx.Int32, arg_order: fx.Int64):
         tx = fx.thread_idx.x
@@ -270,7 +276,8 @@ def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
         l16 = lane % 16
         row = I(fx.block_idx.x)
         if arg_order != I64(0):
-            row = _uniform(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_order), row, vec_width=1, dtype=I))
+            order_r = buffer_ops.create_buffer_resource_from_addr(arg_order)
+            row = _uniform(buffer_ops.buffer_load(order_r, row, vec_width=1, dtype=I))
         smem = fx.SharedAllocator().allocate(Shared).peek()
         hist_add1 = lambda idx: _hist_add(smem, idx, I(1))
         scan_hist_ = lambda need: _scan_hist(smem, lane, need)
@@ -278,13 +285,16 @@ def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
 
         ks_r = buffer_ops.create_buffer_resource_from_addr(arg_ks)
         ke_r = buffer_ops.create_buffer_resource_from_addr(arg_ke)
-        out_r = buffer_ops.create_buffer_resource_from_addr(arg_out, num_records_bytes=NUM_REC)
+        # 64-bit row bases: a logits or out tile can pass 2 GiB (offsets within a row are 32-bit)
+        out_r = buffer_ops.create_buffer_resource_from_addr(arg_out + I64(row) * I64(i32_out_stride) * 4,
+                                                            num_records_bytes=K * 4)
         ks = _uniform(buffer_ops.buffer_load(ks_r, row, vec_width=1, dtype=I))
         ke = _uniform(buffer_ops.buffer_load(ke_r, row, vec_width=1, dtype=I))
         L = ke - ks
         ks_al = ks & I(-64)
         exact = L <= CAP
-        rsrc = buffer_ops.create_buffer_resource_from_addr(arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4)
+        rsrc = buffer_ops.create_buffer_resource_from_addr(arg_lg + I64(row) * i64_stride * 4,
+                                                           num_records_bytes=i64_stride * 4)
 
         # 1. threshold: thr_mid aims at TMID keys above it; thr_a (TA, lower) and thr_c (TC, higher) are counted
         # exactly in the stream so that a miss can stream again at one known to fit
@@ -315,8 +325,8 @@ def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
                 base = ks_al + I(i) * CH + wave * SW
                 xs = [F(cur[v][k]) for v in range_constexpr(V) for k in range_constexpr(4)]
                 if (I(i) == 0) | (I(i) == nit - 1):
-                    xs = [((base + (q // 4 * 64 + lane) * 4 + q % 4 - ks).bitcast(fx.Uint32) < wlen).select(xs[q], F(float("nan")))
-                          for q in range_constexpr(V * 4)]
+                    xs = [((base + (q // 4 * 64 + lane) * 4 + q % 4 - ks).bitcast(fx.Uint32) < wlen)
+                          .select(xs[q], F(float("nan"))) for q in range_constexpr(V * 4)]
                 if fx.const_expr(counted):
                     for q in range_constexpr(V * 4):
                         na_t = na_t + (xs[q] >= thr_a).select(I(1), I(0))
@@ -461,7 +471,7 @@ def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
             if all_sel:
                 for q in range_constexpr(PER):
                     jq = q * NT + tx
-                    buffer_ops.buffer_store(idxs[q], out_r, row * i32_out_stride + jq, mask=jq < N)
+                    buffer_ops.buffer_store(idxs[q], out_r, jq, mask=jq < N)
             else:
                 mgs, mes = [], []
                 for q in range_constexpr(PER):
@@ -484,7 +494,8 @@ def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
                     fm1 = fx.max(f - 1, I(0))
                     pfx = _readlane(incl_c[0], fx.min(fm1, I(63)))
                     for ch in range_constexpr(1, len(incl_c)):
-                        pfx = (fm1 >= 64 * ch).select(_readlane(incl_c[ch], fx.min(fx.max(fm1 - 64 * ch, I(0)), I(63))), pfx)
+                        lane_ch = fx.min(fx.max(fm1 - 64 * ch, I(0)), I(63))
+                        pfx = (fm1 >= 64 * ch).select(_readlane(incl_c[ch], lane_ch), pfx)
                     pk = (f == 0).select(I(0), pfx)
                     gb = (pk & 0xFFFF) + _lane_prefix(mgs[q])
                     eb = ((pk >> 16) & 0xFFFF) + _lane_prefix(mes[q])
@@ -492,17 +503,17 @@ def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
                     is_eq = keys[q] == kt
                     pos6 = gb + fx.min(eb, need_eq)
                     selv = is_gt | (is_eq & (eb < need_eq))
-                    buffer_ops.buffer_store(idxs[q], out_r, row * i32_out_stride + pos6, mask=selv)
+                    buffer_ops.buffer_store(idxs[q], out_r, pos6, mask=selv)
             for i7 in range_constexpr(K // NT + 1):
                 p7 = need0 + tx + NT * i7
-                buffer_ops.buffer_store(I(-1), out_r, row * i32_out_stride + p7, mask=p7 < K)
+                buffer_ops.buffer_store(I(-1), out_r, p7, mask=p7 < K)
         else:
             VF = 4
             CHF = NCH * VF
 
             def load_f(ci, ok):
-                return [buffer_ops.buffer_load(rsrc, ks_al + ci * CHF + (v * NT + tx) * 4, vec_width=4, dtype=F, cache_modifier=2, mask=ok)
-                        for v in range_constexpr(VF)]
+                return [buffer_ops.buffer_load(rsrc, ks_al + ci * CHF + (v * NT + tx) * 4, vec_width=4, dtype=F,
+                                               cache_modifier=2, mask=ok) for v in range_constexpr(VF)]
 
             def keys_of(vec, ci, v):
                 e0 = ks_al + ci * CHF + (v * NT + tx) * 4
@@ -566,25 +577,27 @@ def compile_topk(NT=512, V=4, NC_ST=2, POPMAX=64):
                     e0, kk = keys_of(state[2 + v], I(ci), v)
                     eqs = [kk[k] == kt for k in range_constexpr(4)]
                     gts = [kk[k] > kt for k in range_constexpr(4)]
-                    ce = eqs[0].select(I(1), I(0)) + eqs[1].select(I(1), I(0)) + eqs[2].select(I(1), I(0)) + eqs[3].select(I(1), I(0))
+                    ce = (eqs[0].select(I(1), I(0)) + eqs[1].select(I(1), I(0)) + eqs[2].select(I(1), I(0))
+                          + eqs[3].select(I(1), I(0)))
                     pe, te = block_scan(ce)
                     sels = []
                     run_e = er + pe
                     for k in range_constexpr(4):
                         sels.append(gts[k] | (eqs[k] & (run_e < need_eq)))
                         run_e = run_e + eqs[k].select(I(1), I(0))
-                    cs4 = sels[0].select(I(1), I(0)) + sels[1].select(I(1), I(0)) + sels[2].select(I(1), I(0)) + sels[3].select(I(1), I(0))
+                    cs4 = (sels[0].select(I(1), I(0)) + sels[1].select(I(1), I(0)) + sels[2].select(I(1), I(0))
+                           + sels[3].select(I(1), I(0)))
                     ps, ts = block_scan(cs4)
                     run_s = sr + ps
                     for k in range_constexpr(4):
-                        buffer_ops.buffer_store(e0 + k - ks, out_r, row * i32_out_stride + run_s, mask=sels[k] & (run_s < K))
+                        buffer_ops.buffer_store(e0 + k - ks, out_r, run_s, mask=sels[k] & (run_s < K))
                         run_s = run_s + sels[k].select(I(1), I(0))
                     sr = sr + ts
                     er = er + te
                 resf = yield [sr, er] + [nxt[v] for v in range_constexpr(VF)]
             for i in range_constexpr(K // NT + 1):
                 p = resf[0] + tx + NT * i
-                buffer_ops.buffer_store(I(-1), out_r, row * i32_out_stride + p, mask=p < K)
+                buffer_ops.buffer_store(I(-1), out_r, p, mask=p < K)
 
     @flyc.jit
     def launch(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_out: fx.Int64, i64_stride: fx.Int64,

@@ -4,6 +4,7 @@
 (``top_k_per_row_prefill``, and ``top_k_per_row_decode`` on rows ``[0, ke)``) as the caller's reference; roofline table.
 
     python3 benchmarks/indexer/mxfp4_prefill_topk_d128_h32_top512/benchmark_topk.py [--cases 0,1,..] [json]
+    python3 benchmarks/indexer/mxfp4_prefill_topk_d128_h32_top512/benchmark_topk.py --case 384,206000,causal [json]
 
 The roofline is the logits window read once (4 bytes per key of every row's window) at the measured HBM read ceilings
 (6.5 TB/s plain loads, 6.9 TB/s nontemporal) and against a read-only kernel streaming the same window
@@ -128,13 +129,18 @@ def aiter_decode_fn(logits, ke, out):
 
 def main():
     args = sys.argv[1:]
-    picked = range(len(CASES))
+    cases = list(CASES)
+    picked = range(len(cases))
     if args[:1] == ["--cases"]:
         picked = [int(i) for i in args[1].split(",")]
         args = args[2:]
+    if args[:1] == ["--case"]:  # one (rows, width, windows) case, e.g. a width sweep at 384 rows
+        rows, width, kind = args[1].split(",")
+        cases, picked = [(int(rows), int(width), kind)], [0]
+        args = args[2:]
     results = []
     print("rows  width    windows   window_GB  aiter_us  aiter_stable_us  aiter_decode_us  ours_us  speedup  read_floor_us  TB/s  %6.5  %6.9  %floor")
-    for rows, width, kind in (CASES[i] for i in picked):
+    for rows, width, kind in (cases[i] for i in picked):
         logits = make_logits("gauss", rows, width)
         ks, ke = make_windows(rows, width, kind)
         window_bytes = float((ke - ks).clamp(min=0).sum()) * 4

@@ -32,6 +32,9 @@ CASES = [
     ("zeros", 6, 30000, "causal"),
     ("gauss", 5, 3000, "causal"),
     ("gauss", 3, 700, "causal"),
+    ("gauss", 1, 50000, "causal"),
+    ("gauss", 4, 262144, "causal"),  # a 1M-token context's compressed keys
+    ("gauss", 3, 400000, "causal"),  # windows past NBMID * 64 * SDIV keys: the middle sample stops growing
 ]
 
 
@@ -153,4 +156,27 @@ def test_cuda_graph_replay():
     out.fill_(-7)
     graph.replay()
     torch.cuda.synchronize()
+    assert torch.equal(out, reference.reference_topk(logits, ks, ke))
+
+
+def test_zero_rows():
+    require_gfx950()
+    logits = torch.zeros(0, 4096, device="cuda")
+    ks = torch.zeros(0, dtype=torch.int32, device="cuda")
+    out = torch.empty(0, K, dtype=torch.int32, device="cuda")
+    assert host.topk_rows(logits, ks, ks.clone(), out) is out
+
+
+def test_tiles_past_2gib():
+    """Rows whose logits and out rows start past 2 GiB from the tile's base (64-bit row bases)."""
+    require_gfx950()
+    rows, width = 3, 20000
+    stride = (1 << 28) + 512  # floats / int32 a row: row 2 starts 2 GiB + 4 KiB in
+    base = torch.empty((rows - 1) * stride + width, device="cuda")
+    logits = base.as_strided((rows, width), (stride, 1))
+    logits.copy_(make_logits("gauss", rows, width))
+    ks, ke = make_windows(rows, width, "causal")
+    out_base = torch.full(((rows - 1) * stride + K,), -7, dtype=torch.int32, device="cuda")
+    out = out_base.as_strided((rows, K), (stride, 1))
+    host.topk_rows(logits, ks, ke, out)
     assert torch.equal(out, reference.reference_topk(logits, ks, ke))

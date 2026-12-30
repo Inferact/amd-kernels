@@ -46,11 +46,13 @@ def _warm_inputs(mode, n, logits, ks, ke, out):
 
 
 @entry("indexer.mxfp4_prefill_topk_d128_h32_top512", mode=_mode, sizes=_sizes, inputs=_warm_inputs)
-def topk_rows(logits: torch.Tensor, ks: torch.Tensor, ke: torch.Tensor, out: torch.Tensor, order: torch.Tensor | None = None) -> torch.Tensor:
-    """Write the window-relative positions of every row's 512 largest logits of ``[ks, ke)`` into ``out`` (int32 [rows, 512]),
-    ascending, ties to the smaller position, -1 filling rows of fewer than 512 keys. ``order`` (int32 [rows], optional) is the
-    order in which the workgroups take the rows, longest window first (``argsort(ke - ks, descending=True)``): it only balances
-    a chunk of requests of different lengths and never changes the result."""
+def topk_rows(logits: torch.Tensor, ks: torch.Tensor, ke: torch.Tensor, out: torch.Tensor,
+              order: torch.Tensor | None = None) -> torch.Tensor:
+    """Write the window-relative positions of every row's 512 largest logits of ``[ks, ke)`` into ``out`` (int32
+    [rows, 512]), ascending, ties to the smaller position, -1 filling rows of fewer than 512 keys. ``order`` (int32
+    [rows], optional) is the order in which the workgroups take the rows, longest window first
+    (``argsort(ke - ks, descending=True)``): it only balances a chunk of requests of different lengths and never changes
+    the result."""
     rows, width = logits.shape
     assert logits.dtype == torch.float32 and logits.stride(1) == 1 and logits.stride(0) % 4 == 0
     assert logits.data_ptr() % 16 == 0
