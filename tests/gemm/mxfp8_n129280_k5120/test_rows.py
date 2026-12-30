@@ -33,6 +33,9 @@ def test_dispatch():
     assert G._select_config(64, N, K, BF16, False).kernel == "staged_ab"
     for m in (65, 432, 1024, 65536):
         assert G._select_config(m, N, K, BF16, False).kernel == "4wave_nt"
+    assert (N, K) not in G.tuned_shapes(torch.float16)  # bf16 rows only: the blocker declines fp16 out
+    rows = G._shape_host(N, K)
+    assert all(rows.select(m, torch.float16, d) is None for m in (1, 64, 65, 65536) for d in (True, False))
 
 
 @pytest.mark.parametrize("m", MS)
