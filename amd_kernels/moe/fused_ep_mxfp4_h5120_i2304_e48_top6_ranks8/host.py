@@ -72,7 +72,9 @@ def _tile_major(n_tokens: int) -> bool:
 # with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
 # tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
 FP4_DISPATCH_HINT = DISPATCH[3][0]
-REG_EPILOGUE = True  # ExpertParallel(reg_epilogue=True): the register MXFP8 return epilogue
+# ExpertParallel(reg_epilogue=True): the register MXFP8 return epilogue, in the 64-row tier (8 ranks, epr 49, the
+# 128-row tier: +9..+25 us hot, +1..+6 Zipf 1.2, with and without fp4_gemm2)
+REG_EPILOGUE = True
 RECORD_DECODE = True  # ExpertParallel(record_decode=True): the one-record item decode
 # fp4_gemm2: the 128-row tier's GEMM2 ring stages, in the LDS of 3 MXFP8 ones (8 ranks, epr 49: -1 us at 612-720 tokens)
 A4G2_NB2_128 = 6
@@ -268,8 +270,8 @@ class ExpertParallel:
     activations never leave the rank). ``shared_split`` (with ``shared_expert``, rank-local): in the 128-row tier the
     shared expert's GEMM2 tiles go to the 8 XCD queues by column tile instead of XCD 0's run
     (``compile_fused(shared_split=True)``; the same outputs): faster under uniform and Zipf routing and the decode
-    popularity, slower when one rank receives every route. ``reg_epilogue`` (with ``fp8_return``): the calls with
-    MXFP4 rows that return MXFP8 rows quantize them from the GEMM2 accumulators and store whole rows
+    popularity, slower when one rank receives every route. ``reg_epilogue`` (with ``fp8_return``): the 64-row tier's
+    calls with MXFP4 rows that return MXFP8 rows quantize them from the GEMM2 accumulators and store whole rows
     (``compile_fused(reg_epi=True)``; the same bytes).
     ``record_decode`` (the 64- and 128-row tiers' calls with MXFP4 rows): the work loop decodes an item from one LDS
     record per expert (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default.
@@ -383,7 +385,7 @@ class ExpertParallel:
                 kwargs["shared_split"] = True
         if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
-            if self.reg_epilogue and self.fp4_dispatch and _fp4_call(rows_hint):  # MXFP8-row bodies spill: not used
+            if self.reg_epilogue and bm == 64 and self.fp4_dispatch and _fp4_call(rows_hint):  # REG_EPILOGUE
                 kwargs["reg_epi"] = True
         if self.record_decode and bm >= 64 and self.fp4_dispatch and _fp4_call(rows_hint):  # as reg_epilogue
             kwargs["dec_rec"] = True

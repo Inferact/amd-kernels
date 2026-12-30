@@ -170,13 +170,14 @@ def test_fp4_gemm2_in_the_mxfp4_row_calls(compiled, shared_expert):
 @pytest.mark.parametrize("options", ({"fp8_return": True, "fp4_dispatch": True}, {"fp8_return": True},
                                      {"fp4_dispatch": True, "fp4_gemm2": True}), ids=("f8_f4", "f8", "f4_g2"))
 def test_reg_epilogue_and_record_decode_calls(compiled, shared_expert, options):
-    # reg_epi in the calls with MXFP4 rows that return MXFP8 rows, dec_rec in their 64- and 128-row tiers; every other
-    # keyword as without the options
+    # reg_epi in the 64-row tier's calls with MXFP4 rows that return MXFP8 rows, dec_rec in the 64- and 128-row tiers'
+    # calls with MXFP4 rows; every other keyword as without the options
     on = _pool(shared_expert=shared_expert, reg_epilogue=True, record_decode=True, **options)
     off = _pool(shared_expert=shared_expert, **options)
     for m, hint in itertools.product(EDGES, HINTS):
         kw, base = _call(compiled, on, m, hint), _call(compiled, off, m, hint)
-        assert kw.get("reg_epi", False) == (base.get("retfp8", False) and base.get("a4", False)), (m, hint)
+        reg = base.get("retfp8", False) and base.get("a4", False) and base["bm"] == 64
+        assert kw.get("reg_epi", False) == reg, (m, hint)
         assert kw.get("dec_rec", False) == (base["bm"] >= 64 and base.get("a4", False)), (m, hint)
         assert {k: v for k, v in kw.items() if k not in ("reg_epi", "dec_rec")} == base, (m, hint)
 

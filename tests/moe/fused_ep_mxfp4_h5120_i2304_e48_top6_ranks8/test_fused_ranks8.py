@@ -529,8 +529,8 @@ def test_ranks8_fp4_gemm2_64_row_graph():
 def options_worker(rank, errors, cases, graph_counts, served):
     """``ExpertParallel(reg_epilogue=True, record_decode=True)`` bit for bit against the same pool with both off and
     with only the odd ranks using them (``served``: the shared expert, MXFP8 return, MXFP4 rows and FP4 x FP4 GEMM2,
-    MXFP8 rows; else MXFP4 rows from MXFP8 and bf16 rows; the options apply in the calls with MXFP4 rows), also a graph
-    replay with new inputs; nothing compiles after the warm-up."""
+    the shared split, early claims and mixed blocks, MXFP8 rows; else MXFP4 rows from MXFP8 and bf16 rows; the options
+    apply in the calls with MXFP4 rows), also a graph replay with new inputs; nothing compiles after the warm-up."""
     from flydsl.compiler.jit_function import MlirCompiler
 
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -539,7 +539,8 @@ def options_worker(rank, errors, cases, graph_counts, served):
     shared = wl.make_fp8_shared(500 + rank, dev) if served else None
     w = ExpertWeights.from_row_major(*raws[rank], shared_expert=shared)
     ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, shared_expert=served, fp8_return=served,
-                        fp4_dispatch=True, fp4_gemm2=served, reg_epilogue=True, record_decode=True)
+                        fp4_dispatch=True, fp4_gemm2=served, reg_epilogue=True, record_decode=True,
+                        shared_split=served, early_claims=served, mixed_blocks=served)
 
     def options(on):
         ep.reg_epilogue = ep.record_decode = on

@@ -27,9 +27,8 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   output) as MXFP4 and run their GEMM2 as FP4 x FP4 (`reference.ep_reference(mxfp4_gemm2=True)`); the shared expert
   keeps MXFP8. Rank-local. Validate the model's accuracy before use.
 - `shared_split` (with `shared_expert`, 128-row tier, rank-local): the shared GEMM2 tiles over the 8 XCD queues.
-- `reg_epilogue` (with `fp8_return`, in the calls with MXFP4 rows): the MXFP8 return is quantized from the GEMM2
-  accumulators and stored as whole rows. `record_decode` (the same calls, 64- and 128-row tiers): a work item's expert
-  comes from one LDS record. Both rank-local, bitwise equal to the default.
+- `reg_epilogue` (with `fp8_return`; 64-row tier, MXFP4 rows): MXFP8 return rows quantized from the accumulators.
+  `record_decode` (64- / 128-row tiers, MXFP4 rows): an item's expert from one LDS record. Rank-local, bitwise equal.
 - `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
 - `mixed_blocks` (with `fp4_dispatch`, 64-row tier from `host.MIX_FROM`): experts above 64 rows in 128-row blocks.
 
