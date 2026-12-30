@@ -27,16 +27,14 @@ LONG_TILES = 8192  # tiles of 32 entries: 262144 entries
 # score workgroups (requests x segments) a step stays within: 4 a CU is one resident wave of the walk (218 VGPRs: 2
 # waves a SIMD, 2-wave workgroups); a few more would leave a partial second wave. Segments of 8-128 tiles of 32
 # entries.
-# The block select (kernel_select: a row's block maxima in registers, one row a CU) serves bounds of at most
-# SELECT_CTX_MAX entries in steps of at most SELECT_ROWS rows; the streaming select (kernel_stream: three or four rows a
-# CU, any row length) the rest, with 512-thread workgroups up to STREAM_WIDE_ROWS rows. The split candidate consumer's
-# token select is the streaming select above SELECT_ROWS rows. Crossovers measured at 18-768 rows, bounds 32768-1048576.
-SELECT_CTX_MAX = 131072
-SELECT_ROWS = 256
-STREAM_WIDE_ROWS = 336
 WALK_MIN_SEG = 32  # the walk's segments at bounds above 2 * LONG_TILES tiles: at least this many tiles
 SELECT_THREADS = 512  # the dense select's workgroup (two rows a CU)
 GATHER_SELECT_THREADS = 1024  # the candidate consumer's gather select
+# Dense / source select (``streamed``): the block select up to SELECT_CTX_MAX entries and SELECT_ROWS rows, else the
+# streaming select; the split consumer's token select streams above SELECT_ROWS rows. Sweep: benchmark --routes.
+SELECT_CTX_MAX = 131072  # dense: the block select is 1-3 us faster up to here at 18-240 rows (source: to 65536)
+SELECT_ROWS = 256  # above, the streaming select is 8-21 us faster (258 rows, 131072 entries: one round)
+STREAM_WIDE_ROWS = 336  # 512 threads up to here; 512 is even or faster to 480 rows (source at 1M: 672+), consumer: 256
 # Short contexts: the walk writes every token's logit and a small workgroup a row selects from them (kernel_tokens);
 # contexts up to max(TOKEN_TIERS) entries use it (dense layers, with or without the candidate list). A tier is the
 # logits row width and its select workgroup's threads.
@@ -281,11 +279,11 @@ def _indexer_topk(
 ) -> torch.Tensor:
     """The 512 best keys of every decode row of the MXFP4 index cache, into ``out`` [rows, 512] int32: positions
     ascending, -1 padded; ties to the lower position (``reference.py``). ``max_ctx``: an upper bound of the entries of
-    a row, at most ``MAX_ENTRIES``. ``candidates_out`` [rows, 2048] int32 (the candidate source layer): also the row's 2048 candidate blocks, the
-    8-token block of its newest key and the 2047 best others by block maximum, ids ascending, -1 padded; ``ragged``:
-    also the sparse attention's slot lists (``Ragged``). CUDA-graph
-    safe: lengths are read on the device, nothing is allocated when ``scores`` (the block maxima [rows, tier + 64] fp32)
-    is given or the workspace exists (``warmup_indexer_topk``)."""
+    a row, at most ``MAX_ENTRIES``. ``candidates_out`` [rows, 2048] int32 (the candidate source layer): also the row's
+    2048 candidate blocks, the 8-token block of its newest key and the 2047 best others by block maximum, ids
+    ascending, -1 padded; ``ragged``: also the sparse attention's slot lists (``Ragged``). CUDA-graph safe: lengths are
+    read on the device, nothing is allocated when ``scores`` (the block maxima [rows, tier + 64] fp32) is given or the
+    workspace exists (``warmup_indexer_topk``)."""
     rows = _check(q, q_scale, weights, kv_cache, block_table, row_ends, out, next_n)
     P = _page_entries(kv_cache)
     nb = blocks_tier(max_ctx)

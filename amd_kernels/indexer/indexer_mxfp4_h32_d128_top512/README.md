@@ -35,22 +35,18 @@ count). Dispatch: `host.py` (path and tier by `max_ctx`, kernels by `next_n` and
 
 ## Performance
 
-Dense layer (`indexer_topk` + ragged lists), one MI355X, graph replay of 100 distinct decode steps (6 rows a request,
-request i of N at 0.75 + 0.25 (i + 0.5) / N of the context), A B B A, median us per call, `baseline / this (speedup)`;
-baseline: vLLM's path over AITER (schedule / 4, `paged_mxfp4_mqa_logits`, `top_k_per_row_decode`, ragged lists).
+At the decode bounds of a 1M-token model (dense 524288, source and consumer 1048576 entries), one MI355X, graph
+replay of 100 distinct decode steps of the agentic context mix (`MIX_CDF`, 6 rows a request), A B B A, median us per
+layer call (`benchmark_indexer.py --ctx 0 --max-ctx <bound> --no-baseline`); floor: the walk's key bytes at 8 TB/s.
 
-| context | 18 rows | 66 | 192 | 384 | 768 |
-|---|---|---|---|---|---|
-| 4096 | 21.1 / 13.6 (1.55x) | 22.5 / 15.1 (1.49x) | 23.7 / 17.5 (1.36x) | 31.4 / 22.1 (1.42x) | 46.0 / 31.4 (1.46x) |
-| 8192 | 22.9 / 16.8 (1.37x) | 25.1 / 19.8 (1.27x) | 28.5 / 23.1 (1.23x) | 43.8 / 33.6 (1.31x) | 67.6 / 50.3 (1.34x) |
-| 16384 | 25.1 / 25.0 (1.00x) | 30.5 / 28.3 (1.08x) | 37.4 / 36.5 (1.02x) | 58.3 / 56.6 (1.03x) | 97.9 / 93.9 (1.04x) |
-| 32768 | 30.7 / 27.2 (1.13x) | 37.5 / 31.2 (1.20x) | 52.0 / 44.3 (1.17x) | 86.5 / 74.8 (1.16x) | 151.0 / 133.7 (1.13x) |
-| 65536 | 36.6 / 29.0 (1.26x) | 52.2 / 39.8 (1.31x) | 80.1 / 65.3 (1.23x) | 142.5 / 123.8 (1.15x) | 264.1 / 227.0 (1.16x) |
-| 131072 | 43.7 / 36.1 (1.21x) | 79.6 / 56.2 (1.42x) | 142.3 / 115.7 (1.23x) | 263.4 / 215.4 (1.22x) | 504.7 / 408.8 (1.23x) |
+| rows | 18 | 66 | 192 | 336 | 432 | 510 | 612 | 720 |
+|---|---|---|---|---|---|---|---|---|
+| dense | 45.5 | 85.8 | 138.1 | 215.2 | 270.0 | 317.7 | 373.4 | 431.6 |
+| source | 55.2 | 83.6 | 153.5 | 238.1 | 306.8 | 355.8 | 417.9 | 476.4 |
+| consumer | 25.0 | 33.3 | 53.1 | 77.0 | 91.3 | 108.1 | 126.1 | 144.5 |
+| floor (source walk) | 3.0 | 12.2 | 36.9 | 65.0 | 83.7 | 98.9 | 118.7 | 139.6 |
 
-At the decode bounds of a 1M-token model (dense 524288, source / consumer 1048576 entries, the agentic context mix
-`MIX_CDF`), 18 / 66 / 192 / 432 / 720 rows: dense 1.04 / 1.04 / 1.56 / 1.30 / 1.24x, source 1.27 / 1.46 / 2.02 / 1.62 /
-1.55x, consumer 1.61 / 1.61 / 1.60 / 1.86 / 1.91x. The walk is bound by package power (1.30 kW, 2.10 GHz) and VALU.
+The walk is bound by package power (1.30 kW, 2.10 GHz) and VALU. `--routes` times the selects against each other.
 
 ## Tests
 
