@@ -34,19 +34,23 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP8 rows, rows hint = T, graph
-replay, us per call; popularity = DeepSeek-V4.1-Flash decode expert counts through the placement. Cells: `fp4_dispatch`
-from a hint above 512 (MXFP8 rows at these T) / above 160 (`host.FP4_DISPATCH_HINT`, MXFP4 rows).
+8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP4 rows, MXFP8 return, rows hint =
+T, graph replay over 40 weight sets, us per call (max over ranks); popularity = DeepSeek-V4.1-Flash decode expert
+counts through the placement. Cells: 64-row blocks only / 128-row blocks for the experts above 64 rows (from
+`host.MIX_FROM` sized tokens: 256-512 tokens per rank); uniform: the difference.
 
-| T per rank | 288 | 384 | 480 |
-|---|---|---|---|
-| popularity | 215.1 / 207.3 | 243.8 / 232.2 | 279.3 / 264.0 |
+| T per rank | 160 | 240 | 336 | 432 | 512 | 612 |
+|---|---|---|---|---|---|---|
+| popularity | 176.5 / 176.2 | 191.6 / 191.6 | 219.1 / 214.8 | 246.5 / 239.3 | 271.2 / 260.4 | 276.2 / 276.1 |
+| uniform, Δ | - | +0.3 | +3.2 | -0.4 | - | - |
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
+torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
+    --shared --hint 1 --epr 49 --tokens 160,240,336,432,512,612 --fp4-dispatch --fp8-return
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
