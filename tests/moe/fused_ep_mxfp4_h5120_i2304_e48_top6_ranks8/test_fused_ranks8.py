@@ -9,8 +9,8 @@ token bound, the routed experts alone above it, also on some ranks only; bf16 ro
 also where the ranks run different tiers; the MXFP4 dispatch (``fp4_dispatch``, with the shared expert and MXFP8 rows,
 also with the MXFP8 return, and without it on bf16 rows) against its contract and its arena rows bit for bit against
 ``reference.quantize_mxfp4``; two runs and a CUDA graph replay with new inputs are bitwise identical to the eager run;
-nothing compiles after the warm-up; the MXFP8-return control word across the epoch's wrap (seeded near 2^31 and
-2^32). Skipped with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a
+nothing compiles after the warm-up; the MXFP8-return and MXFP4-dispatch control words across the epoch's wrap (seeded
+near 2^31 and 2^32). Skipped with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a
 plumbing check only)."""
 
 import ctypes
@@ -539,4 +539,11 @@ EPOCH_CASES = [("uniform", [768] * 7 + [10], False, False), ("skew", [768] * WOR
 
 def test_ranks8_fp8_return_epoch_wrap():
     run_on_8_gpus(epoch_wrap_worker, (2**31, 2**32), EPOCH_CASES, {"fp8_return": True}, timeout=1800)
+
+
+def test_ranks8_fp4_dispatch_epoch_wrap():
+    # the same with fp4_dispatch: every rank's MXFP4 call stores its tag into CTL_RF4, so a call across the wrap must
+    # not trap and must match the MXFP4 contract
+    run_on_8_gpus(epoch_wrap_worker, (2**31, 2**32), EPOCH_CASES, {"fp8_return": True, "fp4_dispatch": True},
+                  timeout=1800)
 

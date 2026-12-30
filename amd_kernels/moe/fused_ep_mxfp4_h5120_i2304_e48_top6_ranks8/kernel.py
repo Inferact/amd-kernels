@@ -65,7 +65,7 @@ directly, MXFP8 rows from their values) and pushes 2560 code bytes and 160 e8m0 
 into arena rows of ``H / 2`` bytes; the routed GEMM1 reads them as the FP4 operand of the scaled MFMA (FP4 x FP4, half
 the MFMA cycles of FP8 x FP4) through a ring of 64 bytes per row and K step. The shared expert's GEMM1 reads the MXFP8
 input rows as before, and GEMM1's output (GEMM2's input) stays MXFP8. The ranks decide from the hint alone, so every
-rank must pass the same hint: the dispatch stores its epoch + 1 into ``CTL_RF4`` of every rank, and workgroup 0 of an
+rank must pass the same hint: the dispatch stores its ``_rf_tag`` into ``CTL_RF4`` of every rank, and workgroup 0 of an
 MXFP4 call traps (``s_trap``) after the arrival wait when some rank's call did not send MXFP4 rows, instead of reading
 rows of the other format. The scale rule and the e2m1 rounding follow ROCm/aiter's MXFP4 quantization
 (``per_1x32_mx_quant``), the one its MegaMoE a4w4 dispatch uses.
@@ -105,7 +105,7 @@ CTL_CNT = 0  # control words (uncached memory the peers write): per call parity 
 CTL_ARRIVE = 2 * 64 * CNT_STRIDE  # the dispatch arrival flag of every source rank (64 B apart),
 CTL_FIN = CTL_ARRIVE + 16 * 64  # and its finish counter
 CTL_RF8 = CTL_FIN + 16 * 64  # and, from a call that returns its rows in MXFP8, the call's _rf_tag
-CTL_RF4 = CTL_RF8 + 16 * 64  # and, from a call that sends its rows as MXFP4, the call's epoch + 1
+CTL_RF4 = CTL_RF8 + 16 * 64  # and, from a call that sends its rows as MXFP4, the call's _rf_tag
 CTL_BYTES = 65536
 ARRIVE_GROUPS = 16  # workgroups of the dispatch count themselves in this many groups, the last of each in a final counter
 LOC_EP, LOC_RETIRE, LOC_DONE = 0, 32, 48  # word indices of the local state
@@ -137,7 +137,7 @@ SHARED_EARLY = 4  # up to this many shared blocks run GEMM1 before the arrival w
 
 
 def _rf_tag(ep):
-    """Call ``ep``'s value in ``CTL_RF8``: odd, so it differs from the zeros of a word no call wrote at every epoch."""
+    """Call ``ep``'s value in ``CTL_RF8`` / ``CTL_RF4``: odd, never the 0 of a word no call wrote."""
     return ep * 2 + 1
 
 
@@ -1241,7 +1241,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False):
     every rank. ``retfp8``: workgroup 0 stores the call's ``_rf_tag`` into ``CTL_RF8`` of every rank first. ``a4``: the
     rows go out as MXFP4 (bf16 or dequantized MXFP8 values; per 32 columns the e8m0 of
     ``ceil_pow2(amax * fp32(1 / 6))``, e2m1 codes, nearest even), 8 code bytes per thread into an arena row of ``H / 2``
-    bytes; workgroup 0 stores the epoch + 1 into ``CTL_RF4`` of every rank first."""
+    bytes; workgroup 0 stores the call's ``_rf_tag`` into ``CTL_RF4`` of every rank first."""
     layout = pool_layout(world, epr)
     cb = 8 if a4 else 16  # code bytes per thread (16 columns)
     pw = nt - 64  # threads that send rows
@@ -1294,7 +1294,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False):
                 _store32_sys(_sel(ctls, tx) + (CTL_RF8 + 64 * me), _rf_tag(ep))
         if const_expr(a4):
             if (bid == 0) & (tx < world):
-                _store32_sys(_sel(ctls, tx) + (CTL_RF4 + 64 * me), ep + 1)
+                _store32_sys(_sel(ctls, tx) + (CTL_RF4 + 64 * me), _rf_tag(ep))
         cur0 = load_row(tok0, (ntok > 0) & (tx < pw))
         late = m >= LATE_CLAIM
         if tx < 64:
@@ -1597,7 +1597,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     llvm.StoreOp(_raw(all8), _lds_ptr(plan, RET_LDS), alignment=4)
             if const_expr(a4):  # a rank that sent other rows (a different rows hint): trap, do not read them
                 if bid == 0:
-                    f4 = (lane >= world) | (_load_sys(ctl + CTL_RF4 + lane * 64) == ep + 1)
+                    f4 = (lane >= world) | (_load_sys(ctl + CTL_RF4 + lane * 64) == _rf_tag(ep))
                     if fx.rocdl.ballot(T.i64, f4) != fx.Int64(-1):
                         llvm.inline_asm(None, [], "s_trap 2", "", has_side_effects=True)
         else:
