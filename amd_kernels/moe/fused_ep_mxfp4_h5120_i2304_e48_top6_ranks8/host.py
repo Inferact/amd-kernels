@@ -12,7 +12,8 @@ import torch.distributed as dist
 from amd_kernels.common import hip_runtime as ops
 from amd_kernels.common.tensor_shim import _run_compiled
 
-from .kernel import CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile_fused, pool_layout, scratch_sizes
+from .kernel import (CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, SHARED_MAX_BM, TM, TOPK, compile_fused, pool_layout,
+                     scratch_sizes)
 
 MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
@@ -103,6 +104,10 @@ SHARED_TOKENS = MAX_TOKENS
 def _shared_fits(m: int, rows_hint=None) -> bool:
     return max(m, min(rows_hint or 0, MAX_TOKENS)) <= SHARED_TOKENS
 
+
+# ExpertParallel(shared_split=True): the 128-row tier's shared GEMM2 tiles over the 8 XCD queues (8 ranks, epr 49:
+# -6..-9 us at 612-720 tokens per rank under the decode popularity, -2..-9 uniform / Zipf 1.2, +3..+19 hot)
+SHARED_SPLIT = True
 
 EARLY_CLAIMS = True  # ExpertParallel(early_claims=True): the 64-row tier claims every record slot at once
 MIXED_BLOCKS = True  # ExpertParallel(mixed_blocks=True): 64-row MXFP4 calls from MIX_FROM run mixed blocks
@@ -258,15 +263,19 @@ class ExpertParallel:
     format, so such a call traps on the device. ``fp4_gemm2`` (experimental, with ``fp4_dispatch``): those calls also
     quantize the routed experts' activations (GEMM1's output) to MXFP4 and run GEMM2 as FP4 x FP4
     (``reference.ep_reference(mxfp4_gemm2=True)``); the shared expert keeps MXFP8. A rank-local choice (the
-    activations never leave the rank). ``early_claims`` (rank-local): the 64-row tier's calls claim every record slot
-    at once instead of once the route's rows are acknowledged (``compile_fused(early_claims=True)``; the same
-    outputs): faster under uniform routing, slower under skewed routing. ``mixed_blocks`` (with ``fp4_dispatch``,
-    the same on every rank): the 64-row tier's MXFP4-row calls from ``MIX_FROM`` sized tokens run the routed experts
-    with more than 64 rows in 128-row blocks (``compile_fused(mix=True)``; the same outputs): faster under the model's
-    decode expert popularity, slower under uniform routing."""
+    activations never leave the rank). ``shared_split`` (with ``shared_expert``, rank-local): in the 128-row tier the
+    shared expert's GEMM2 tiles go to the 8 XCD queues by column tile instead of XCD 0's run
+    (``compile_fused(shared_split=True)``; the same outputs): faster under uniform and Zipf routing and the decode
+    popularity, slower when one rank receives every route. ``early_claims`` (rank-local): the 64-row tier's calls claim
+    every record slot at once instead of once the route's rows are acknowledged (``compile_fused(early_claims=True)``;
+    the same outputs): faster under uniform routing, slower under skewed routing. ``mixed_blocks`` (with
+    ``fp4_dispatch``, the same on every rank): the 64-row tier's MXFP4-row calls from ``MIX_FROM`` sized tokens run the
+    routed experts with more than 64 rows in 128-row blocks (``compile_fused(mix=True)``; the same outputs): faster
+    under the model's decode expert popularity, slower under uniform routing."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
                  shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
+                 shared_split: bool = False,
                  fp4_gemm2: bool = False, early_claims: bool = False, mixed_blocks: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         assert fp4_dispatch or not fp4_gemm2, "fp4_gemm2 runs in the calls with MXFP4 rows (fp4_dispatch)"
@@ -275,6 +284,7 @@ class ExpertParallel:
         self.fp8_return = fp8_return
         self.fp4_dispatch = fp4_dispatch
         self.fp4_gemm2 = fp4_gemm2
+        self.shared_split = shared_split
         self.early_claims = early_claims
         self.mixed_blocks = mixed_blocks
         self.nslot = TOPK + int(shared_expert)
@@ -360,6 +370,8 @@ class ExpertParallel:
         kwargs = {"nslot": self.nslot} if self.shared_expert else {}
         if sh:
             kwargs["shared_expert"] = True
+            if self.shared_split and bm > SHARED_MAX_BM:  # (smaller shared blocks than the launch's)
+                kwargs["shared_split"] = True
         if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
         if _tile_major(sized):
