@@ -81,23 +81,26 @@ def prepare_mxfp8_gate_up_swiglu_mxfp8(weight, weight_scale, *, weight_preshuffl
     return Mxfp8GateUpSwiglu(linear.weight, linear.weight_scale)
 
 
-# Prefill rows (the persistent 4-wave core with the SwiGLU + MXFP8 epilogue, ``gemm.mxfp8_gate_up_swiglu_4w``) on the
-# plain [gate; up] (16, 16)-preshuffled weight with 32x32-block scales, read in place. Below 2048 rows the separate
-# gate_up GEMM, activation and quant launches are faster (MI355X, N 4608, K 5120).
-PREFILL_MIN_ROWS = 2048
+PREFILL_MIN_ROWS = 2048  # fewer rows run faster as separate launches: benchmark_gate_up_swiglu_prefill.py
+PREFILL_MAX_ROWS = 65536  # the family's row domain (the 4-wave core's 32-bit buffer sizes hold M x K)
 PREFILL_VARIANTS = ("full", "exp_rcp", "rcp")
 _prefill_warmed: set = set()
 
 
-def _prefill_blocker(codes, scale, n: int, k: int) -> str | None:
+def _prefill_blocker(codes, scale, n: int, k: int, device) -> str | None:
     import torch
 
     if codes.dim() != 2 or codes.dtype != torch.float8_e4m3fn or codes.shape[1] != k or not codes.is_contiguous():
         return "mxfp8_gate_up_swiglu_mxfp8_prefill: codes must be contiguous E4M3 [M, K]"
-    if scale.dim() != 2 or scale.element_size() != 1 or tuple(scale.shape) != (codes.shape[0], k // 32):
-        return "mxfp8_gate_up_swiglu_mxfp8_prefill: scales must be row-major E8M0 [M, K / 32]"
+    if (scale.dim() != 2 or scale.element_size() != 1 or tuple(scale.shape) != (codes.shape[0], k // 32)
+            or not scale.is_contiguous()):
+        return "mxfp8_gate_up_swiglu_mxfp8_prefill: scales must be contiguous row-major E8M0 [M, K / 32]"
+    if codes.device != device or scale.device != device:
+        return "mxfp8_gate_up_swiglu_mxfp8_prefill: codes and scales must be on the weight's device"
     if codes.shape[0] < PREFILL_MIN_ROWS:
         return f"mxfp8_gate_up_swiglu_mxfp8_prefill: at {codes.shape[0]} rows the served chain is faster"
+    if codes.shape[0] > PREFILL_MAX_ROWS:
+        return f"mxfp8_gate_up_swiglu_mxfp8_prefill: {codes.shape[0]} rows (at most {PREFILL_MAX_ROWS})"
     return None
 
 
@@ -118,7 +121,8 @@ def _shuffled_activation_scale(scale):
 
 
 class Mxfp8GateUpSwigluPrefill(Prepared):
-    """gate_up + clamped SwiGLU + MXFP8 for prefill rows, bound to one gate_up weight read in place:
+    """gate_up + clamped SwiGLU + MXFP8 for prefill rows on the persistent 4-wave core with the SwiGLU + MXFP8 epilogue
+    (``gemm.mxfp8_gate_up_swiglu_4w``), bound to one plain [gate; up] (16, 16)-preshuffled weight read in place:
     ``h(codes, scales)`` on row-major MXFP8 codes [M, K] and E8M0 scales [M, K / 32] -> (codes [M, N / 2], row-major
     E8M0 scales [M, N / 64])."""
 
@@ -129,7 +133,7 @@ class Mxfp8GateUpSwigluPrefill(Prepared):
         self.n, self.k = weight.shape
 
     def blocker(self, codes, scale) -> str | None:
-        return _prefill_blocker(codes, scale, self.n, self.k)
+        return _prefill_blocker(codes, scale, self.n, self.k, self.weight.device)
 
     def __call__(self, codes, scale):
         from .gemm import mxfp8_gate_up_swiglu_4w

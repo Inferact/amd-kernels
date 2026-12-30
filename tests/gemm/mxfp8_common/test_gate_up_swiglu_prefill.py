@@ -8,7 +8,7 @@ reading the plain [gate; up] (16, 16)-preshuffled weight in place (paired 16-row
   ``silu_and_mul(limit)``, group-32 MXFP8 quant); ``full``: bit for bit ``gate_up_swiglu_reference``'s epilogue on
   that GEMM's bf16 output; ``rcp``: hardware exp2 / rcp (paired loads only).
 - CUDA graph capture and replay; nothing compiles after ``prepare``.
-- The blocker: row floor, operand dtypes and shapes.
+- The blocker: row floor and ceiling, operand dtypes, shapes, layout and device.
 """
 
 import pytest
@@ -159,5 +159,12 @@ def test_blocker(weight):
     assert h.blocker(q[:-1], s[:-1]) is not None  # below the row floor
     assert h.blocker(q.view(torch.uint8), s) is not None
     assert h.blocker(q, s[:, :-1].contiguous()) is not None
+    assert h.blocker(q, s.t().contiguous().t()) is not None  # column-major scales
+    assert h.blocker(q.cpu(), s.cpu()) is not None
+    m = GS.PREFILL_MAX_ROWS
+    big_q = torch.empty(m + 1, K, dtype=F8, device="cuda")
+    big_s = torch.empty(m + 1, K // 32, dtype=torch.uint8, device="cuda")
+    assert h.blocker(big_q[:m], big_s[:m]) is None
+    assert h.blocker(big_q, big_s) is not None
     assert isinstance(prepare_mxfp8_gate_up_swiglu_mxfp8_prefill(wp, blk, variant="fast"), str)
     assert isinstance(prepare_mxfp8_gate_up_swiglu_mxfp8_prefill(wp[:, :4096].contiguous(), blk), str)
