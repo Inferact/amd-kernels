@@ -15,8 +15,8 @@ H, D, ROT, N, K = _kernel.H, _kernel.D, _kernel.ROT, _kernel.N, _kernel.K
 SCALE_COLS = K // 32
 
 
-# row-major tiles (no XCD remap) win at 1025-16384 rows (8192: 317 vs 390 us): benchmark_chain.py --row-major
-ROW_MAJOR_ROWS = (1025, 16384)
+# 256-row M parents at which row-major tiles beat the XCD remap (8192 rows: 331 vs 388 us): benchmark_chain.py
+ROW_MAJOR_PARENTS = frozenset((32, 64))
 # rows a launch takes: the e4m3 q [rows, 64, 512] and every byte offset stay below 2^31
 MAX_ROWS = 32768
 assert MAX_ROWS * N < 2**31
@@ -128,7 +128,7 @@ def _mxfp8_q_rope_fp8_kv_insert(
     # one round: a workgroup per work item, a KV row per wave, no side buffer
     assert not one_round or n <= _kernel._N_WAVES * ln.n_work, (n, ln)
     side = torch.empty(1 if one_round else n * H * ROT, dtype=torch.bfloat16, device=codes.device)
-    xcd_remap = one_round or not ROW_MAJOR_ROWS[0] <= n <= ROW_MAJOR_ROWS[1]
+    xcd_remap = one_round or (n + 255) // 256 not in ROW_MAJOR_PARENTS
     i8 = lambda t: t.view(torch.int8).reshape(-1)  # noqa: E731
     u8 = lambda t: t.view(torch.uint8).reshape(-1)  # noqa: E731
     _run_compiled(
@@ -146,8 +146,8 @@ def _mode(codes, scale, weight, weight_scale, kv, q_fp8, kv_cache, *args, **kwar
     return (kv_cache.shape[1],)
 
 
-# one row count per launch plan (``plan``) and tile order (``ROW_MAJOR_ROWS``)
-_SIZES = (128, 256, 512, 768, 1024, 2048)
+# one row count per launch plan (``plan``) and tile order (``ROW_MAJOR_PARENTS``)
+_SIZES = (128, 256, 512, 768, 1024, 8192)
 
 
 def _inputs(mode, n, codes, scale, weight, weight_scale, kv, q_fp8, kv_cache, slot_mapping, positions, cos_sin_cache,

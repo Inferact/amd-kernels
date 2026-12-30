@@ -23,7 +23,7 @@ the LDS transpose, with the same arithmetic on the same bf16 values, and each wa
 Above one round the tail stays (~50 us at 15744 rows): it is bandwidth-bound (loading the next tile's positions early
 does not shorten it), and the read-side RoPE of every tile needs ~70 VGPRs per RoPE quadrant more than the
 persistent pipeline has free (212 VGPRs + 256 accumulators of 512). Launches of more than one round walk the tiles
-row-major (``xcd_remap=False``) where that measured faster (``host.ROW_MAJOR_ROWS``).
+row-major (``xcd_remap=False``) at the parent counts where that measured faster (``host.ROW_MAJOR_PARENTS``).
 """
 
 import flydsl.compiler as flyc

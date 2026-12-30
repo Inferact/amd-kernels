@@ -26,14 +26,14 @@ clear, since with it set the scaled MFMA reads an e4m3 NaN code as zero); repeat
 
 ## Performance
 
-One MI355X, graph replay, weights in 10 cold copies (400 MB), inputs per call, A B B A, median us per call (2 rounds
-from 1024 rows). Served chain: the bf16 MXFP8 GEMM vLLM runs on the same codes, then `rope_fp8_kv_insert`
-(`benchmark_chain.py`). Launches of 1025-16384 rows walk the tiles row-major.
+One MI355X, graph replay, weights in 10 cold copies (400 MB), inputs per call, A B B A, median us per call. Served
+chain: the bf16 MXFP8 GEMM vLLM runs on the same codes, then `rope_fp8_kv_insert` (`benchmark_chain.py`). Launches of
+7937-8192 and 16129-16384 rows walk the tiles row-major.
 
 | Rows | 96 | 128 | 192 | 256 | 288 | 384 | 441 | 512 | 666 | 1024 | 2048 | 4096 | 8192 | 15744 | 16384 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| entry | 12.45 | 13.04 | 16.52 | 17.31 | 22.47 | 23.14 | 23.48 | 24.18 | 40.46 | 49.62 | 90.33 | 168.64 | 331.01 | 638.97 | 661.57 |
-| served | 15.76 | 18.39 | 22.75 | 26.67 | 27.39 | 31.25 | 35.27 | 38.01 | 52.53 | 66.67 | 121.35 | 230.78 | 450.83 | 857.77 | 890.91 |
+| entry | 12.52 | 13.02 | 16.28 | 17.30 | 22.15 | 23.18 | 23.67 | 24.67 | 40.06 | 48.20 | 90.15 | 183.66 | 329.38 | 614.92 | 653.40 |
+| served | 15.91 | 18.77 | 22.61 | 26.15 | 27.27 | 30.76 | 33.50 | 36.42 | 52.85 | 65.27 | 119.23 | 228.18 | 447.10 | 849.00 | 883.44 |
 
 The code stores are non-temporal. Above 512 rows the RoPE columns and the KV insert after the last tile cost about what
 a separate launch for them costs, and save its launch boundary. At 257-512 rows the 256x256 tile computes up to 512
