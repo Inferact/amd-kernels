@@ -9,7 +9,8 @@ on rank 0, every route on the token's own rank) and then over per-rank token cou
 others T / 8; or T (r + 1) / 8). The weights (0.9 GB per rank) are shared by all calls and exceed the last-level cache.
 ``--shared``: a pool with the FP8 shared expert (MXFP8 rows); every case runs as two arms, the routed experts alone
 (``w.routed()``) and with the shared expert in the launch (where ``runs_shared_expert`` holds). ``--epr``: local experts
-per rank; ``--fp8-return``: an ``ExpertParallel(fp8_return=True)`` pool.
+per rank; ``--fp8-return`` / ``--fp4-dispatch``: an ``ExpertParallel(fp8_return=True)`` /
+``(fp4_dispatch=True)`` pool (the MXFP4 dispatch needs a rows hint above ``host.FP4_DISPATCH_HINT``: ``--hint``).
 """
 import argparse
 import json
@@ -101,6 +102,7 @@ def main():
     parser.add_argument("--shared", action="store_true", help="FP8 shared expert pool: routed / routed + shared arms")
     parser.add_argument("--epr", type=int, default=EPR, help="local experts per rank")
     parser.add_argument("--fp8-return", action="store_true", help="ExpertParallel(fp8_return=True)")
+    parser.add_argument("--fp4-dispatch", action="store_true", help="ExpertParallel(fp4_dispatch=True)")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     rank, world, local = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
@@ -112,7 +114,7 @@ def main():
 
     w = make_weights(rank, dev, args.shared, args.epr)
     ep = ExpertParallel(rank, world, dist.group.WORLD, dev, epr=args.epr, shared_expert=args.shared,
-                        fp8_return=args.fp8_return)
+                        fp8_return=args.fp8_return, fp4_dispatch=args.fp4_dispatch)
     args.mxfp8 = args.mxfp8 or args.shared
     scenarios = [(str(t), [t] * world) for t in map(int, args.tokens.split(",")) if t]
     for t in [int(v) for v in args.imb_tokens.split(",") if v]:
