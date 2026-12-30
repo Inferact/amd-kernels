@@ -178,7 +178,7 @@ def _option_ids(options):
 
 
 @pytest.mark.parametrize("options", _option_sets(), ids=_option_ids)
-def test_tile_major_from_tile_major_from(compiled, options):
+def test_tile_major_is_the_128_row_tier(compiled, options):
     # every pool, the default one included: calls of the 128-row tier (from TILE_MAJOR_FROM) run tile-major XCD runs
     ep = _pool(**options)
     for m, hint in itertools.product(EDGES, HINTS):
