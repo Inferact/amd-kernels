@@ -22,8 +22,12 @@ fp32 additions between and after the steps: at most 25 for stage 1 and 20 for a 
 1. the kernel's own stage-1 codes and scales (its INTER / ISC mailboxes) must be what some value within that error of the
    fp64 one quantizes to;
 2. the output, given those codes, must be bf16 of some value within that error of the fp64 sum over the picks. Where the
-   experts cancel this exceeds the bf16 rounding of the small result."""
+   experts cancel this exceeds the bf16 rounding of the small result.
+
+``analyse_ranks`` does the same for the launch on several ranks: the stream and the normalized rows bit for bit, 1. on
+every rank, and the output between the sums of the ranks' rounded ends of 2."""
 import torch
+import torch.distributed as dist
 
 from amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8 import kernel as K
 from amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8.reference import (H, RI, TOPK, dequant, logits_reference,
@@ -66,7 +70,8 @@ def _stage1(q, w13, w13s):
 
 
 def analyse(out, x, raw, gate, bias, scale, st, sraw=None):
-    """Per-row numbers of the last launch (its mailboxes are read): a dict of tensors, and the list of violations."""
+    """Per-row numbers of the last launch (its mailboxes are read): a dict of tensors, and the list of violations.
+    ``out`` None: stage 1 only, with the ends "low" and "high" of what stage 2 may give."""
     s, bad = len(x), []
     lg = logits_reference(x, gate)
     wt, ids = top8_reference(lg, bias, scale)
@@ -107,11 +112,14 @@ def analyse(out, x, raw, gate, bias, scale, st, sraw=None):
         big, total = step_errors(dk, D)
         sq.index_add_(0, r, big * w.square())
         mag.index_add_(0, r, total * w)
-    o, tol = out.double(), tolerance(sq, mag)
+    tol = tolerance(sq, mag)
     if outside.any():
         bad.append(f"stage-1 codes outside the interval of the sums' error, by row: {outside.tolist()}")
     # bf16 rounding is monotone: the output lies between the rounded ends
     low, high = ((yk + d).float().bfloat16().double() for d in (-tol, tol))
+    if out is None:
+        return {"changed": changed, "ref": y64, "own": yk, "low": low, "high": high}, bad
+    o = out.double()
     over = (o < low) | (o > high)
     # what is left of the error once the closest bf16 rounding is granted, as a part of the bound
     half = torch.maximum(yk.abs(), o.abs()) * 2.0**-8
@@ -120,3 +128,57 @@ def analyse(out, x, raw, gate, bias, scale, st, sraw=None):
         bad.append(f"output outside the rounding interval of its own stage-1 codes, by row: {over.sum(1).tolist()}")
     rel = lambda a, b: (a - b).norm(dim=1) / b.norm(dim=1)
     return {"vs_fp64": rel(o, y64), "vs_own_codes": rel(o, yk), "changed": changed, "outside": outside, "ref": y64, "excess": excess}, bad
+
+
+def total(t, group):
+    """The ranks' sum in fp64 (host group)."""
+    v = t.double().cpu()
+    dist.all_reduce(v, group=group)
+    return v.to(t.device)
+
+
+def normalized(h, post_norm, eps, ulps):
+    """bf16(h * inv * post_norm) in fp32, as the launch multiplies; ``inv`` the fp32 1 / rms moved by ``ulps``."""
+    inv = (h.double().square().mean(1, keepdim=True) + eps).rsqrt().float()
+    return (h.float() * (inv.view(torch.int32) + ulps).view(torch.float32) * post_norm.float()).bfloat16()
+
+
+def analyse_ranks(out, part, res, raw, sraw, w, scale, eps, st):
+    """``analyse`` for the ``ffn`` launch just made on every rank (a collective); its "ref" and "own" are the ranks'
+    sums. The settled stream and the MXFP8 rows must be the fp32 arithmetic's bits, 1 / rms within 8 ulp."""
+    s, bad = len(res), []
+    parts = [torch.empty_like(part, device="cpu").view(torch.uint8) for _ in range(st.tp)]
+    dist.all_gather(parts, part.cpu().view(torch.uint8), group=st.group)
+    tot = parts[0].view(torch.bfloat16).float()
+    for p in parts[1:]:
+        tot = tot + p.view(torch.bfloat16).float()
+    h = (res.float() + tot.to(res.device)).bfloat16()
+    if not torch.equal(mailbox(st, s, "xt").view(torch.int16).view(s, H), h.view(torch.int16)):
+        bad.append("the settled stream differs")
+    codes = mailbox(st, s, "xqt").view(torch.uint8).view(s, H)
+    exps = mailbox(st, s, "xst").view(s, H // 32)
+    route = mailbox(st, s, "route").view(s, 2, TOPK)
+    kids, at = route[:, 0].sort(1)
+    kwt = route[:, 1].contiguous().view(torch.float32).gather(1, at)
+    x, found = normalized(h, w.post_norm, eps, 0), torch.zeros(s, dtype=torch.bool, device=h.device)
+    for ulps in sorted(range(-8, 9), key=abs):  # the router's rows are not kept: 1 / rms is what gives its weights
+        v = normalized(h, w.post_norm, eps, ulps)
+        c, z = quantize_mxfp8(v)
+        lg = logits_reference(v, w.w_gate)
+        wt, ids = top8_reference(lg, w.bias, scale)
+        ids, at = ids.sort(1)
+        fits = ((ids == kids) & ((wt.gather(1, at) - kwt).abs() <= 2e-6 * kwt)).all(1) | (top8_margin(lg, w.bias) < 1e-5)
+        fits &= (c == codes).all(1) & (z == exps).all(1) & ~found
+        x[fits], found = v[fits], found | fits
+    if not found.all():
+        bad.append(f"no 1 / rms gives the normalized rows and routes of rows {torch.nonzero(~found).flatten().tolist()}")
+    r, more = analyse(None, x, raw, w.w_gate, w.bias, scale, st, [t[None] for t in sraw])
+    low, high, size = (total(v, st.group) for v in (r["low"], r["high"], torch.maximum(r["low"].abs(), r["high"].abs())))
+    pad = (size + h.double().abs()) * st.tp * 2.0**-24  # the fp32 additions over the ranks
+    low, high = ((h.double() + v).float().bfloat16().double() for v in (low - pad, high + pad))
+    over = (out.double() < low) | (out.double() > high)
+    if over.any() or not torch.isfinite(out).all():
+        bad.append(f"output outside the rounding interval of the ranks' own stage-1 codes, by row: {over.sum(1).tolist()}")
+    want, own = (h.double() + total(r[k], st.group) for k in ("ref", "own"))
+    rel = lambda b: (out.double() - b).norm(dim=1) / b.norm(dim=1)  # noqa: E731
+    return {"vs_fp64": rel(want), "vs_own_codes": rel(own), "changed": r["changed"], "ref": want, "own": own, "x": x}, bad + more

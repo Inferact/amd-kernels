@@ -13,6 +13,8 @@ from amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8.reference import (E, H, RI, 
                                                                       stream_reference, top8_margin)
 from tests.multi_gpu8 import run_on_8_gpus
 
+from .checks import analyse_ranks, total
+
 SCALE, EPS, WORLD = 2.5, 1e-5, 8
 BF = torch.bfloat16
 
@@ -43,19 +45,12 @@ def inputs(rank, dev, s, seed):
     return (torch.randn(s, H, device=dev, generator=g) * 0.1).to(BF), res
 
 
-def total(t):
-    """The ranks' sum in fp64 (host group)."""
-    v = t.double().cpu()
-    dist.all_reduce(v)
-    return v.to(t.device)
-
-
 def reference(part, res, raw, sraw, w):
     """(h, the ranks' summed MoE output in fp64, the rows whose top-8 is no near tie)."""
-    h = stream_reference([total(part)], res)
+    h = stream_reference([total(part, None)], res)
     x = rms_norm_reference(h, w.post_norm, EPS)
     y = moe_reference(x, w.w_gate, w.bias, raw, sraw, SCALE)
-    return h.double(), total(y), top8_margin(logits_reference(x, w.w_gate), w.bias) > 1e-5
+    return h.double(), total(y, None), top8_margin(logits_reference(x, w.w_gate), w.bias) > 1e-5
 
 
 def same_on_ranks(t):
@@ -81,17 +76,19 @@ def _matches(rank, errors):
                 errors.append(f"rank {rank} S={s}: {st.failures()[:3]}")
                 return
             h, y, sure = reference(part, res, raw, sraw, w)
+            r, bad = analyse_ranks(out, part, res, raw, sraw, w, SCALE, EPS, st)
+            errors += [f"rank {rank} S={s} seed={seed}: {b}" for b in bad]
             err = (out.double() - (h + y))[sure]
             rms = y[sure].square().mean(1, keepdim=True).sqrt()
             # one bf16 rounding of the stream, and the MoE sum's own error
             bad = err.abs() > 2**-8 * (h + y)[sure].abs() + 0.05 * rms
-            rel = (err.square().mean(1).sqrt() / (h + y)[sure].square().mean(1).sqrt()).max().item() if sure.any() else 0
-            if not torch.isfinite(out).all() or bad.any() or rel > 6e-3:
-                errors.append(f"rank {rank} S={s} seed={seed}: {int(bad.sum())} columns off, rel L2 {rel:.2e}")
+            if not torch.isfinite(out).all() or bad.any():
+                errors.append(f"rank {rank} S={s} seed={seed}: {int(bad.sum())} columns off")
             if not same_on_ranks(out):
                 errors.append(f"rank {rank} S={s} seed={seed}: ranks differ")
             if rank == 0:
-                print(f"S={s} seed={seed} rel L2 {rel:.2e}, max err / MoE rms {(err.abs() / rms).max().item():.3f}", flush=True)
+                print(f"S={s} seed={seed} rel L2 {r['vs_fp64'].max():.2e}, vs the ranks' own stage-1 codes "
+                      f"{r['vs_own_codes'].max():.2e}, max err / MoE rms {(err.abs() / rms).max().item():.3f}", flush=True)
     st.close()
 
 

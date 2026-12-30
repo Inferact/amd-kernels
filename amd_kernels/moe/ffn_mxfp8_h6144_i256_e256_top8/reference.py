@@ -15,7 +15,8 @@
 Tolerances. Router: ids equal wherever the 8th and 9th choice differ by more than 1e-5, weights to 2e-6 relative.
 Experts of one rank: the kernel's stage-1 codes are what a value within the matrix instruction's summation error
 quantizes to, and its output is the bf16 of a value within that error given those codes (``tests/.../checks.py``).
-Eight ranks: every column within 2^-8 |out| + 0.05 rms(y) and every row within 6e-3 relative L2. Repeats, and the
+Eight ranks: the same on every rank, the output within the ranks' summed errors, and against this reference every
+column within 2^-8 |out| + 0.05 rms(y); a row's L2 error depends on which large codes sit on a rounding tie. Repeats, and the
 ranks among themselves, are equal bit for bit."""
 import torch
 
