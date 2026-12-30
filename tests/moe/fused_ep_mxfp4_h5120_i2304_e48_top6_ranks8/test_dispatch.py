@@ -118,6 +118,15 @@ def test_fp4_dispatch_from_a_hint_above_the_bound(compiled, shared_expert):
         assert "a4" not in _call(compiled, off, m, hint), (m, hint)
 
 
+def test_late_claim_bm_is_the_128_row_tier():
+    # the dispatch claims record slots late only in the 128-row tier; the 64-row tier claims them at once
+    from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import kernel
+
+    assert kernel.LATE_CLAIM_BM == host.DISPATCH[-1][1][0]
+    assert host.DISPATCH[-2][1][0] < kernel.LATE_CLAIM_BM
+    assert kernel.LATE_CLAIM <= host.DISPATCH[-2][0] < kernel.TM + 1
+
+
 @pytest.mark.parametrize("options", _option_sets(), ids=lambda o: ",".join(k for k, v in o.items() if v) or "default")
 def test_warm_up_compiles_every_variant_a_call_reaches(compiled, options):
     ep = _pool(**options)
