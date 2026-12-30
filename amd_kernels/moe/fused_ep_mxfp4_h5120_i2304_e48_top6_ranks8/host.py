@@ -55,7 +55,7 @@ def _mxfp8_return(bm: int, n_tokens: int) -> bool:
     ``fp8_return``; the combine reads MXFP8 only when every rank's call does)."""
     return bm >= FP8_RETURN_BM or (bm == 64 and n_tokens >= FP8_RETURN_FROM)
 
-# 64-row-tier MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us zipf-like, +3 uniform
+# 64-row MXFP4 calls run mixed blocks from here (8 ranks, epr 49): sized 512 -4..-11 us decode popularity, +3 uniform
 MIX_FROM = 511
 
 # tile-major XCD runs from this many sized tokens (8 ranks, epr 49): sized 512 -0.4..-2.1 us, sized 128-480 -0.2..+0.6
