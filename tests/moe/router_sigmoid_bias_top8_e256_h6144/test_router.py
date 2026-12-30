@@ -104,31 +104,37 @@ def test_sort_without_the_accumulator(gate, n, block_m):
     check(router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=out), x, w, bias)
 
 
+@pytest.mark.parametrize("sort", (True, False))
 @pytest.mark.parametrize("n", (3, 16, 20, 33, 64))
-def test_padding_rows_and_ties(gate, n):
+def test_padding_rows_and_ties(gate, n, sort):
     """The last rows are zero (the padding of a CUDA graph's row count) and the bias has a few values only: choices
     tie, and the lower ids win."""
     w, ws, bias, norm = gate
     bias = (bias * 20).round() / 20
     x = make_x(n, 7, norm)
     x[-2:] = 0
-    r = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=fill(make_routing(n, x.device)))
-    check(r, x, w, bias)
+    out = fill(make_routing(n, x.device, sort=sort))
+    r = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=out, sort=sort)
+    (check if sort else check_top8)(r, x, w, bias)
     assert torch.equal(r.topk_ids[-2:], top8_reference(logits_reference(x, w), bias, SCALE)[1][-2:])
 
 
+@pytest.mark.parametrize("sort", (True, False))
 @pytest.mark.parametrize("n", (4, 17, 64))
-def test_nan_row_leaves_the_others(gate, n):
+def test_nan_row_leaves_the_others(gate, n, sort):
     w, ws, bias, norm = gate
     x = make_x(n, 8, norm)
-    want = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE)
+    want = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, sort=sort)
     x[1] = float("nan")
-    r = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=fill(make_routing(n, x.device)))
+    out = fill(make_routing(n, x.device, sort=sort))
+    r = router_sigmoid_bias_top8_e256_h6144(x, ws, bias, SCALE, out=out, sort=sort)
     others = torch.arange(n, device=x.device) != 1
     for f in ("topk_weights", "topk_ids", "codes", "scales"):
         assert torch.equal(getattr(r, f)[others], getattr(want, f)[others]), f
     nan_ids = r.topk_ids[1].sort()[0]
     assert (nan_ids[1:] != nan_ids[:-1]).all() and nan_ids[0] >= 0 and nan_ids[-1] < E
+    if not sort:
+        return
     ids, _, eids, nv, _ = sort_reference(r.topk_ids, r.topk_weights, r.block_m)
     assert torch.equal(r.num_valid, nv) and torch.equal(r.ids[:len(ids)], ids)
     assert torch.equal(r.block_experts[:len(eids)], eids)
@@ -215,7 +221,7 @@ def test_modes_interleave(gate):
         (check if sort else check_top8)(r, x, w, bias)
 
 
-@pytest.mark.parametrize("n", (1, 8, 16, 32, 64))
+@pytest.mark.parametrize("n", (1, 8, 16, 32, 48, 64))
 def test_no_sort_graph_replay(gate, n):
     w, ws, bias, norm = gate
     calls = 4
@@ -244,7 +250,7 @@ def test_prepared_entry_no_sort(gate):
     import amd_kernels.moe as moe
 
     w, ws, bias, norm = gate
-    h = moe.prepare_expert_routing(w, bias, 8, SCALE, sort=False)
+    h = moe.prepare_expert_routing(w, bias, 8, SCALE, sort=False, expert_offset=96)  # the offset has no effect
     assert not isinstance(h, str), h
     for n in (1, 8, 64):
         x = make_x(n, n, norm)

@@ -94,9 +94,9 @@ def _route(x, w, bias, routed_scaling_factor=1.0, *, expert_offset: int = 0, blo
     ``make_routing(n, .., sort=sort)``). ``sort=False`` leaves out the expert sort, for experts that take the top-8 and
     the row-major MXFP8 rows themselves (expert-parallel dispatch). One launch, deterministic, no atomics into outputs,
     CUDA-graph safe; one call at a time per device (the workspace). ``expert_offset`` is the family's argument: 0
-    here."""
+    with the sort, without effect otherwise."""
     n = x.shape[0]
-    assert expert_offset == 0, "every expert is local"
+    assert expert_offset == 0 or not sort, "every expert is local"
     assert x.ndim == 2 and x.shape[1] == H and x.dtype == torch.bfloat16 and x.is_contiguous()
     assert supports(w, bias) and x.device == w.device and 1 <= n <= MAX_TOKENS
     if out is None:

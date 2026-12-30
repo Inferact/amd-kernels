@@ -35,7 +35,7 @@ def test_blocker_of_the_all_experts_package():
     assert moe.expert_routing_blocker(x, w, b, 8, sort=False) is None
     assert "faster" in moe.expert_routing_blocker(meta(65, 6144), w, b, 8, sort=False)
     assert "every expert" in moe.expert_routing_blocker(x, w, b, 8, expert_offset=32)
-    assert "every expert" in moe.expert_routing_blocker(x, w, b, 8, expert_offset=32, sort=False)
+    assert moe.expert_routing_blocker(x, w, b, 8, expert_offset=32, sort=False) is None
     assert "every expert" in moe.prepare_expert_routing(w, b, 8, expert_offset=32)
     assert moe.expert_routing_blocker(x, w, b, 8, block_m=16) is None
     assert "8-row blocks" in moe.expert_routing_blocker(x, w, b, 8, block_m=8)

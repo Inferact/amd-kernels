@@ -13,7 +13,7 @@ _ROUTES = Routes("expert_routing", {(8192, 256, 8): "amd_kernels.moe.router_sigm
 _OP = _ROUTES.op
 # measured, graph replay, MI355X (benchmarks/moe/<package>/benchmark_router.py), by hidden size
 ROWS = {8192: Rows((1, 448), (1025, 32768)), 6144: Rows((1, 64))}
-ROWS_NO_SORT = {8192: Rows((1, 448)), 6144: Rows((1, 64))}  # the prefill pair without the sort is not measured
+ROWS_NO_SORT = {8192: Rows((1, 448)), 6144: Rows((1, 64))}  # not measured: the H 8192 prefill pair
 
 
 def _entry(key):
@@ -26,8 +26,7 @@ def _blocker(key, expert_offset: int, sort: bool) -> str | None:
     """Why no package serves ``key`` with these options, whatever the row count."""
     return first(
         _ROUTES.blocker(key),
-        None if sort or key[0] in ROWS_NO_SORT else f"{_OP}: no kernel for {key} without the expert sort",
-        None if key[0] != 6144 or expert_offset == 0 else
+        None if key[0] != 6144 or expert_offset == 0 or not sort else  # only the sort takes the offset
         f"{_OP}: the {key} kernel serves a rank that holds every expert",
     )
 
