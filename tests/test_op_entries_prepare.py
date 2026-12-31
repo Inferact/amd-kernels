@@ -168,6 +168,11 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     ep.host.FP8_RETURN_BM = 128
     fx = {"epr": 48, "shared_expert": True, "fp8_return": True}
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_expert=True, fp8_return=True)[2] == fx
+    assert "no shared GEMM2 split" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_split=True)
+    ep.host.SHARED_SPLIT = True
+    assert "without shared_expert" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_split=True)
+    ssx = {"epr": 48, "shared_expert": True, "shared_split": True}
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, shared_expert=True, shared_split=True)[2] == ssx
 
     class Weights(SimpleNamespace):
         from_row_major = classmethod(lambda cls, *a: cls(form="row_major"))

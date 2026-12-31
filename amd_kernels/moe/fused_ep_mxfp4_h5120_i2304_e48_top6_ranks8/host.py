@@ -12,7 +12,8 @@ import torch.distributed as dist
 from amd_kernels.common import hip_runtime as ops
 from amd_kernels.common.tensor_shim import _run_compiled
 
-from .kernel import CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile_fused, pool_layout, scratch_sizes
+from .kernel import (CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, SHARED_MAX_BM, TM, TOPK, compile_fused, pool_layout,
+                     scratch_sizes)
 
 MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
@@ -74,6 +75,11 @@ SHARED_TOKENS = MAX_TOKENS
 
 def _shared_fits(m: int, rows_hint=None) -> bool:
     return max(m, min(rows_hint or 0, MAX_TOKENS)) <= SHARED_TOKENS
+
+
+# ExpertParallel(shared_split=True): the 128-row tier's shared GEMM2 tiles over the 8 XCD queues (8 ranks, epr 49:
+# -6..-9 us at 612-720 tokens per rank under the decode popularity, -2..-9 uniform / Zipf 1.2, +3..+19 hot)
+SHARED_SPLIT = True
 
 
 def _fp8_w13_layout(w13: torch.Tensor) -> torch.Tensor:
@@ -222,15 +228,20 @@ class ExpertParallel:
     ``rows_hint`` above ``FP4_DISPATCH_HINT`` send the routed rows as MXFP4, quantized from the input
     (``reference.ep_reference(mxfp4_dispatch=True)``); the shared expert keeps the MXFP8 rows. Every rank must pass
     the same ``rows_hint`` to a call: ranks on both sides of the bound would read each other's rows in the wrong
-    format, so such a call traps on the device."""
+    format, so such a call traps on the device. ``shared_split`` (with ``shared_expert``, rank-local): in the 128-row
+    tier the shared expert's GEMM2 tiles go to the 8 XCD queues by column tile instead of XCD 0's run
+    (``compile_fused(shared_split=True)``; the same outputs): faster under uniform and Zipf routing and the decode
+    popularity, slower when one rank receives every route."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
-                 shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False):
+                 shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
+                 shared_split: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
         self.shared_expert = shared_expert
         self.fp8_return = fp8_return
         self.fp4_dispatch = fp4_dispatch
+        self.shared_split = shared_split
         self.nslot = TOPK + int(shared_expert)
         self.layout = pool_layout(world, epr, self.nslot)
         ptr, handle = _alloc_pool(self.layout["total" if fp8_return else "slots8"], device)
@@ -310,6 +321,8 @@ class ExpertParallel:
         kwargs = {"nslot": self.nslot} if self.shared_expert else {}
         if sh:
             kwargs["shared_expert"] = True
+            if self.shared_split and bm > SHARED_MAX_BM:  # (smaller shared blocks than the launch's)
+                kwargs["shared_split"] = True
         if self.fp8_return and bm >= FP8_RETURN_BM:
             kwargs["retfp8"] = True
         if self.fp4_dispatch and _fp4_call(rows_hint):
