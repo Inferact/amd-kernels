@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+
+# Portions adapted from ROCm/aiter (https://github.com/ROCm/aiter/pull/8878),
+# aiter/ops/flydsl/kernels/mega_moe/v41_shared_expert.py at 1f9a7fb:
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """4-wave MXFP8 GEMM for gfx950: C[M, N] = A[M, K] @ W[N, K]^T with per-32 e8m0 scales on
 both operands (the scaled MFMA applies them), bf16 out.
 
@@ -25,6 +30,9 @@ tile's first loads and scale gather go out in the last two steps of the current 
 the stores of a finished quadrant are interleaved with the MFMAs that follow (the old and
 the new accumulators share the 256 AGPRs half and half). The bf16 output goes through a
 per-wave LDS transpose so every store writes whole 128-byte rows (``StoreCLds``).
+
+``_exp_neg`` (the device library's exp expansion of the gate_up epilogue's ``exp_rcp`` SiLU) is adapted from
+``_exp_neg`` of ROCm/aiter#8878's MegaMoE shared-expert kernel.
 """
 
 import flydsl.compiler as flyc
@@ -59,16 +67,26 @@ def _swizzle_128(row, col):
     return swizzled // 128, swizzled % 128
 
 
-def _global_swizzle(lane_id, wave_id, K, n_rounds, preshuffled):
+def _global_swizzle(lane_id, wave_id, K, n_rounds, preshuffled, paired_half16=None):
     """Per-lane global byte offsets of the 16-byte pieces a wave's g2s loads move (the
-    LDS destination is the linear m0 stream, so the swizzle sits on the global side)."""
+    LDS destination is the linear m0 stream, so the swizzle sits on the global side).
+    ``paired_half16`` (preshuffled only): the weight is a plain [gate; up] gate_up whose
+    up half starts ``paired_half16`` 16-row blocks in, read in ``swiglu_row_permutation``
+    order: 16-row block ``rb`` of a 128-row LDS half is gate block ``rb / 2`` (rb even) or
+    up block ``rb / 2`` (rb odd) of the half's 64 activation columns (``tile_bases`` then
+    steps the halves by 64 rows)."""
     offsets = []
     for rnd in range_constexpr(n_rounds):
         if const_expr(preshuffled):
             row = lane_id % 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
             col = (lane_id // 8) * 16
+            if const_expr(paired_half16 is not None):
+                # rb = row / 16 = wave_id / 2 + 2 rnd: rb / 2 = rnd, rb % 2 = wave_id / 2
+                blk = (wave_id // 2) * paired_half16 + rnd
+            else:
+                blk = row // 16
             offsets.append(
-                (row // 16) * (K * 16)
+                blk * (K * 16)
                 + (row % 16) * 16
                 + (col // 64) * 1024
                 + ((col % 64) // 16) * 256
@@ -644,6 +662,205 @@ class StoreCLds:
             t()
 
 
+# SiLU arithmetic of the gate_up epilogue (``StoreSwigluMxfp8Lds``)
+SWIGLU_VARIANTS = ("full", "exp_rcp", "rcp")
+
+
+def _swiglu_bf16_fast(gate, up, limit):
+    """``_swiglu_bf16`` with silu(v) = v * rcp(1 + exp2(-v log2 e)) on the hardware transcendentals."""
+    from amd_kernels.gemm.mxfp8_decode_prequant.kernel import _maxnum, _minnum, _pk_bf16, _unpack_bf16
+
+    g = _unpack_bf16([_pk_bf16(gate[0], gate[1]), _pk_bf16(gate[2], gate[3])])
+    u = _unpack_bf16([_pk_bf16(up[0], up[1]), _pk_bf16(up[2], up[3])])
+    g = [_minnum(v, limit) for v in g]
+    u = [_minnum(_maxnum(v, -limit), limit) + fx.Float32(0.0) for v in u]
+
+    from flydsl._mlir.dialects import rocdl as _rocdl_ops
+
+    def silu(v):
+        e = fx.Float32(_rocdl_ops.exp2(_T.f32, fx.as_ir_value(v * fx.Float32(-1.4426950408889634))))
+        d = fx.Float32(1.0) + e
+        r = fx.Float32(_rocdl.rcp(_T.f32, fx.as_ir_value(d)))
+        return v * r
+
+    s = _unpack_bf16([_pk_bf16(silu(g[2 * i]), silu(g[2 * i + 1])) for i in range(2)])
+    return [_pk_bf16(s[2 * i] * u[2 * i], s[2 * i + 1] * u[2 * i + 1]) for i in range(2)]
+
+
+# exp(-x) as the device library's ``__ocml_exp_f32`` expands it (a SiLU written ``x * rcp(1 + exp(-x))`` in HIP), the
+# negation folded into the constants.
+_NEG_LOG2E_HI = 0xBFB8AA3B  # -log2(e), rounded
+_NEG_LOG2E_LO = 0xB2A5705F  # -(log2(e) - its rounding)
+_EXP_UNDERFLOW = 0x42CE8ED0  # exp(-x) is 0 past this x
+
+
+def _f32_bits(bits):
+    return fx.Int32(bits).bitcast(fx.Float32)
+
+
+def _exp_neg(x):
+    from flydsl.expr import math as fmath
+
+    c_hi = _f32_bits(_NEG_LOG2E_HI)
+    p = x * c_hi
+    err = fmath.fma(x, c_hi, -p)
+    n = fmath.roundeven(p)
+    err = fmath.fma(_f32_bits(_NEG_LOG2E_LO), x, err)
+    frac = fmath.fma(x, c_hi, -n)
+    power = fx.Float32(_rocdl_ops().exp2(_T.f32, fx.as_ir_value(frac + err)))
+    scaled = fx.Float32(_llvm.intr_ldexp(_T.f32, fx.as_ir_value(power), fx.as_ir_value(fx.Int32(n.to(fx.Int32)))))
+    return (x > _f32_bits(_EXP_UNDERFLOW)).select(fx.Float32(0.0), scaled)
+
+
+def _rocdl_ops():
+    from flydsl._mlir.dialects import rocdl as _rocdl_dialect
+
+    return _rocdl_dialect
+
+
+def _swiglu_bf16_exp_rcp(gate, up, limit):
+    """``_swiglu_bf16`` with a HIP ``x * rcp(1 + exp(-x))`` SiLU: the clamped bf16 gate, ``silu = g * rcp(1 +
+    exp(-g))`` (device-library exp, hardware rcp), the up clamp by med3, one fp32 product rounded once to bf16."""
+    from amd_kernels.gemm.mxfp8_decode_prequant.kernel import _minnum, _pk_bf16, _unpack_bf16
+
+    rd = _rocdl_ops()
+    g = _unpack_bf16([_pk_bf16(gate[0], gate[1]), _pk_bf16(gate[2], gate[3])])
+    u = _unpack_bf16([_pk_bf16(up[0], up[1]), _pk_bf16(up[2], up[3])])
+    g = [_minnum(limit, v) for v in g]  # bf16 inputs: min(g, 10) is a bf16 value already
+    neg = fx.Float32(0.0) - limit
+    u = [fx.Float32(rd.fmed3(_T.f32, fx.as_ir_value(neg), fx.as_ir_value(v), fx.as_ir_value(limit))) for v in u]
+    a = [fx.Float32(rd.rcp(_T.f32, fx.as_ir_value(fx.Float32(1.0) + _exp_neg(v)))) * v for v in g]
+    return [_pk_bf16(a[2 * i] * u[2 * i], a[2 * i + 1] * u[2 * i + 1]) for i in range(2)]
+
+
+class StoreSwigluMxfp8Lds:
+    """The gate_up epilogue (``epi_limit``): clamped SwiGLU + MXFP8 instead of the bf16 tile.
+
+    The weight rows are paired per 16 columns (``swiglu_row_permutation``): output columns 64 s .. 64 s + 63 of a
+    256-column parent tile are [gate | up] of activation columns a .. a + 15, then [gate | up] of a + 16 .. a + 31,
+    a = 128 (tile) + 32 s. A lane holds 4 columns of one row of each 16x16 tile (lane (g, r): row r, columns
+    4 g .. 4 g + 3), so a quadrant's gate and up values of a column sit in the same lane: the activation
+    bf16(bf16(silu(min(bf16(g), limit))) * clamp(bf16(u), +-limit)) is lane-local (``mxfp8_decode_prequant`` EPI
+    numerics). A quadrant row is one MXFP8 block of 32 activations (8 a lane, 4 lanes a row): the amax over the row's
+    lanes by permlane16 / permlane32 swaps, the e8m0 byte and the e4m3 codes as that kernel's quantizer (Triton
+    ``mxfp8_e4m3_quantize``'s bytes). The codes go through a per-wave LDS transpose (16 rows x 32 bytes a 16-row tile,
+    two buffers) so lanes store whole 16-byte row pieces; the g == 0 lane of a row stores its scale byte.
+    ``C`` holds the codes [M, N / 2] then the row-major scales [M, N / 64] (one byte buffer). ``variant``: one of
+    ``SWIGLU_VARIANTS`` (``compile_mxfp8_gemm_4w``)."""
+
+    def __init__(self, C, c_rows, c_cols, c_idx_fn, lds_base_ptr, wave_id, n_a, n_b, limit, n_tail=False,
+                 variant="full"):  # fmt: skip
+        assert n_b == 4, "the SwiGLU epilogue needs 64-column quadrants (two gate / up pairs)"
+        assert variant in SWIGLU_VARIANTS, variant
+        self.n_a, self.n_b, self.limit, self.n_tail = n_a, n_b, limit, n_tail
+        self.c_rows, self.c_cols = c_rows, c_cols
+        self.code_cols = c_cols // 2
+        self.scale_cols = c_cols // 64
+        self.c_idx_fn = c_idx_fn
+        codes_bytes = c_rows * self.code_cols
+        self.code_rsrc = _buffer_ops.create_buffer_resource(C, max_size=False, num_records_bytes=codes_bytes)
+        self.scale_rsrc = _buffer_ops.create_buffer_resource(
+            C, max_size=False, num_records_bytes=c_rows * self.scale_cols, base_byte_offset=codes_bytes
+        )
+        lane = fx.thread_idx.x % 64
+        g = lane // 16
+        r = lane % 16
+        self.r = r
+        self.is_g0 = g == fx.Int32(0)
+        self.buf_bytes = 16 * 32
+        base = fx.Int32(fx.ptrtoint(lds_base_ptr)) + wave_id * fx.Int32(2 * self.buf_bytes)
+        # write side: dword p = the 4 codes of pair p (activation columns 16 p + 4 g .. + 3) of row r
+        self.w_off = [base + r * fx.Int32(32) + fx.Int32(16 * p) + g * fx.Int32(4) for p in range(2)]
+        # read side: lanes 0-31 take 16-byte piece q of row r2 (lanes 32-63 repeat them, masked)
+        q = lane % 2
+        r2 = (lane // 2) % 16
+        self.r_off = base + r2 * fx.Int32(32) + q * fx.Int32(16)
+        self.rd_row = r2
+        self.rd_col = q * fx.Int32(16)
+        self.rd_ok = lane < fx.Int32(32)
+        self.variant = variant
+
+    @property
+    def n_thunks(self):
+        return self.n_a * 2
+
+    def _act(self, c_frag, ti):
+        from amd_kernels.gemm.mxfp8_decode_prequant.kernel import _swiglu_bf16
+
+        def four(tj):
+            v = c_frag[self.c_idx_fn(ti, tj)]
+            return [_acc_read(v, k) for k in range(4)]
+
+        lim = fx.Float32(self.limit)
+        act = {"full": _swiglu_bf16, "exp_rcp": _swiglu_bf16_exp_rcp, "rcp": _swiglu_bf16_fast}[self.variant]
+        return act(four(0), four(1), lim) + act(four(2), four(3), lim)
+
+    def _write(self, c_frag, ti, buf, base_row, base_col):
+        from amd_kernels.gemm.mxfp8_decode_prequant.kernel import (
+            _amax_bf16,
+            _e8m0_bf16,
+            _i32_max,
+            _quant_bf16,
+            _swap16,
+            _swap32,
+        )
+
+        d = self._act(c_frag, ti)
+        a = _amax_bf16(d)
+        e, o = _swap16(a)
+        a = _i32_max(e, o)
+        lo, hi = _swap32(a)
+        a = _i32_max(lo, hi)
+        sb, scale = _e8m0_bf16(a)
+        codes = _quant_bf16(d, scale)
+        for p in range(2):
+            ptr = _llvm.inttoptr(_lds_ptr_t(), fx.as_ir_value(self.w_off[p] + fx.Int32(buf * self.buf_bytes)))
+            _llvm.StoreOp(fx.as_ir_value(fx.Int32(codes[p])), ptr, alignment=4)
+        soff = (base_row + ti * 16 + self.r) * self.scale_cols + base_col // 64
+        _buffer_ops.buffer_store(fx.Int32(sb).to(fx.Int8), self.scale_rsrc, soff, mask=self.is_g0, offset_is_bytes=True)
+
+    def _read_store(self, base_row, base_col, ti, buf):
+        ptr = _llvm.inttoptr(_lds_ptr_t(), fx.as_ir_value(self.r_off + fx.Int32(buf * self.buf_bytes)))
+        vec4 = _ir.VectorType.get([4], fx.Int32.ir_type)
+        data = Vec(_llvm.LoadOp(vec4, ptr, alignment=16).result)
+        off = (base_row + ti * 16 + self.rd_row) * self.code_cols + base_col // 2 + self.rd_col
+        _buffer_ops.buffer_store(data, self.code_rsrc, off, mask=self.rd_ok, offset_is_bytes=True)
+
+    def thunks(self, c_frag, base_row, base_col):
+        """W0 W1 R0 W2 R1 ... as ``StoreCLds`` (a wave's LDS ops run in order)."""
+        if const_expr(self.n_tail):
+            base_row = fx.arith.select(base_col < self.c_cols, base_row, fx.Int32(self.c_rows))
+        order = [("w", 0)]
+        for b in range(1, self.n_a):
+            order += [("w", b), ("r", b - 1)]
+        order.append(("r", self.n_a - 1))
+        ts = []
+        for kind, ti in order:
+            if kind == "w":
+                ts.append(lambda ti=ti: self._write(c_frag, ti, ti % 2, base_row, base_col))
+            else:
+                ts.append(lambda ti=ti: self._read_store(base_row, base_col, ti, ti % 2))
+        return ts
+
+    def store(self, c_frag, base_row, base_col):
+        for t in self.thunks(c_frag, base_row, base_col):
+            t()
+
+
+def swiglu_row_permutation(n: int) -> list[int]:
+    """Weight row of each output column of the ``epi_limit`` GEMM, for a gate_up weight [gate (n / 2 rows); up]:
+    output column o of 256-column tile T, 64-column slice s, 16-column tile j, column c takes gate (j even) or up
+    (j odd) row of activation column 128 T + 32 s + 16 (j // 2) + c."""
+    half = n // 2
+    assert n % 256 == 0
+    out = []
+    for o in range(n):
+        t, s, j, c = o // 256, (o % 256) // 64, (o % 64) // 16, o % 16
+        a = 128 * t + 32 * s + 16 * (j // 2) + c
+        out.append(a + (half if j % 2 else 0))
+    return out
+
+
 def compile_mxfp8_gemm_4w(
     *,
     K: int,
@@ -653,8 +870,16 @@ def compile_mxfp8_gemm_4w(
     tiles: tuple = (4, 4),
     n_tail: bool = False,
     grid_max: int = 256,
+    epi_limit: float | None = None,
+    epi_variant: str = "full",
+    b_paired: bool = False,
 ):
-    """``MN=(M, N)`` bakes the shape in (every divide folds); the launch checks it;
+    """``epi_limit``: the gate_up epilogue (``StoreSwigluMxfp8Lds``: clamped SwiGLU, MXFP8 codes + scales into C) on a
+    weight in ``swiglu_row_permutation`` order; ``epi_variant`` its SiLU arithmetic (``SWIGLU_VARIANTS``: "full"
+    rounds silu to bf16 before the up product, "exp_rcp" is ``x * rcp(1 + exp(-x))`` with the device library's exp
+    and one rounding, "rcp" the hardware exp2 / rcp); ``b_paired``: the weight codes are the plain [gate; up] layout
+    and the loads read them in ``swiglu_row_permutation`` order (16-row blocks of the (16, 16) preshuffle; the weight
+    scales stay in that order). ``MN=(M, N)`` bakes the shape in (every divide folds); the launch checks it;
     ``store_nt`` = non-temporal output stores (pays when the output is larger than the
     256 MB infinity cache: o_proj at M 32768 -2.5%, nothing at qkv); ``tiles`` = (n_a, n_b)
     16-row / 16-column MFMA tiles per wave quadrant: (4, 4) is the 256x256 tile, (4, 2) a
@@ -695,9 +920,13 @@ def compile_mxfp8_gemm_4w(
     # grid_max: workgroups of the launch (256 = one per CU, persistent); a larger value gives
     # every work item its own workgroup (a plain grid), which no co-resident kernel holds back
     GRID_MAX = grid_max
+    EPI_VARIANT = epi_variant
+    assert not b_paired or (epi_limit is not None and N_TILES_B == 4), "b_paired: the SwiGLU epilogue's 256-col tiles"
     # v5: the row-stationary MFMA order with the scale-gather address accumulators
     name = (f"flydsl_mxfp8_4wave_v5_k{K}" + (f"_m{MN[0]}_n{MN[1]}" if MN else "") + ("_nt" if store_nt else "") + ("" if grid_max == 256 else f"_g{grid_max}")
-            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else "") + ("_ntail" if n_tail else ""))  # fmt: skip
+            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else "") + ("_ntail" if n_tail else "")
+            + ("" if epi_limit is None else "_swiglu_mxfp8" + ("" if EPI_VARIANT == "full" else "_" + EPI_VARIANT))
+            + ("_bpair" if b_paired else ""))  # fmt: skip
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
 
@@ -765,6 +994,13 @@ def compile_mxfp8_gemm_4w(
 
         def tile_bases(ti, tj):
             """the g2s bases of a tile (row-major A, preshuffled W) and its scale groups"""
+            if const_expr(b_paired):  # a 128-row half = 64 gate + 64 up rows (_global_swizzle)
+                return (
+                    (ti * BLOCK_M) * K,
+                    (ti * BLOCK_M + LDS_BLOCK_M) * K,
+                    (tj * (BLOCK_N // 2)) * K,
+                    (tj * (BLOCK_N // 2) + LDS_BLOCK_N // 2) * K,
+                )
             return (
                 (ti * BLOCK_M) * K,
                 (ti * BLOCK_M + LDS_BLOCK_M) * K,
@@ -806,7 +1042,7 @@ def compile_mxfp8_gemm_4w(
             return fx.Int32(b) % fx.Int32(SCALE_SLOTS)
 
         gl_off_a = _global_swizzle(lane_id, wave_id, K, N_TILES_A, False)
-        gl_off_b = _global_swizzle(lane_id, wave_id, K, N_TILES_B, True)
+        gl_off_b = _global_swizzle(lane_id, wave_id, K, N_TILES_B, True, (c_n // 32) if const_expr(b_paired) else None)
         a_rsrc = _buffer_ops.create_buffer_resource(
             A, max_size=False, num_records_bytes=c_m * K
         )
@@ -819,18 +1055,24 @@ def compile_mxfp8_gemm_4w(
         b_g2s.set_wave_base(_base_ptr)
         a_s2r = S2RLoader(wave_i, N_TILES_A)
         b_s2r = S2RLoader(wave_j, N_TILES_B)
-        store_c = StoreCLds(
-            C,
-            c_m,
-            c_n,
-            mfma.idx,
-            lds.out_lds.ptr,
-            wave_id,
-            N_TILES_A,
-            N_TILES_B,
-            nt=store_nt,
-            n_tail=n_tail,
-        )
+        if const_expr(epi_limit is not None):
+            store_c = StoreSwigluMxfp8Lds(
+                C, c_m, c_n, mfma.idx, lds.out_lds.ptr, wave_id, N_TILES_A, N_TILES_B, epi_limit, n_tail=n_tail,
+                variant=EPI_VARIANT,
+            )
+        else:
+            store_c = StoreCLds(
+                C,
+                c_m,
+                c_n,
+                mfma.idx,
+                lds.out_lds.ptr,
+                wave_id,
+                N_TILES_A,
+                N_TILES_B,
+                nt=store_nt,
+                n_tail=n_tail,
+            )
 
         # a step issues [ac0 (n_a) | bc0 (n_b) | bc1 (n_b) | ac1 (n_a)] loads per wave: at a
         # step's top the previous step's may all be in flight; mid-step the previous step's

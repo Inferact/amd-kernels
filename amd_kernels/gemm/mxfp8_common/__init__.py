@@ -6,7 +6,8 @@ their own live in ``gemm/mxfp8_n<N>_k<K>``), gate_up + SwiGLU + MXFP8 (``gate_up
 
 from .gate_up_swiglu import (mxfp8_gate_up_swiglu_mxfp8, mxfp8_gate_up_swiglu_mxfp8_blocker,
                              mxfp8_gate_up_swiglu_mxfp8_prequant, mxfp8_gate_up_swiglu_mxfp8_prequant_blocker,
-                             mxfp8_gate_up_swiglu_mxfp8_shapes, prepare_mxfp8_gate_up_swiglu_mxfp8)
+                             mxfp8_gate_up_swiglu_mxfp8_shapes, prepare_mxfp8_gate_up_swiglu_mxfp8,
+                             prepare_mxfp8_gate_up_swiglu_mxfp8_prefill)
 from .gemm import (mxfp8_gemm, mxfp8_gemm_blocker, mxfp8_linear, mxfp8_linear_blocker, preshuffle_mxfp8_weight,
                    preshuffle_mxfp8_weight_, tuned_shapes, warmup_mxfp8_gemm_weight)
 from .grouped import (mxfp8_grouped_gemm, mxfp8_grouped_gemm_blocker, mxfp8_grouped_gemm_mxfp8,
@@ -49,6 +50,7 @@ __all__ = [
     "preshuffle_mxfp8_weight",
     "preshuffle_mxfp8_weight_",
     "prepare_mxfp8_gate_up_swiglu_mxfp8",
+    "prepare_mxfp8_gate_up_swiglu_mxfp8_prefill",
     "prepare_mxfp8_grouped_gemm",
     "prepare_mxfp8_linear",
     "prepare_mxfp8_postmix_gemm",
