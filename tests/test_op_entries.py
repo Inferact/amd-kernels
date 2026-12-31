@@ -175,6 +175,16 @@ def test_limits_decline(stub):
     assert postmix(192, 2304, routed=True) is None
 
 
+def test_ffn_launch_routes_by_its_state(stub):
+    pkg = importlib.import_module("amd_kernels.moe.ffn_mxfp8_h6144_i256_e256_top8")
+    stub.H, stub.MAX_S, stub.FfnWeights = 6144, 16, pkg.FfnWeights
+    state, w = object.__new__(pkg.FfnState), pkg.FfnWeights(*[None] * 6)
+    moe.ffn_launch(state, w, meta(16, 6144), meta(16, 6144), slot=3)
+    assert [c[0] for c in stub.calls] == ["ffn_launch"] and stub.calls[0][2]["slot"] == 3
+    assert "rows" in moe.ffn_launch_blocker(state, w, meta(17, 6144), meta(17, 6144), slot=3)
+    assert "no kernel" in moe.ffn_launch_blocker(stub, w, meta(16, 6144), meta(16, 6144), slot=3)
+
+
 def test_mxfp8_q_rope_fp8_kv_insert_rows_and_scale_layout(stub):
     def blocker(m, scale_rows=None):
         return attention.mxfp8_q_rope_fp8_kv_insert_blocker(
