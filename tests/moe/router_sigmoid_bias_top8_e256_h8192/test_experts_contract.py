@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The router's sort and MXFP8 rows are the inputs of ``moe/mxfp4_relu2_norm_h8192_i4096_e32_top8``: its launches on
-them give the same bits as the experts' own path (bf16 rows, its own sort and quant) on the router's top-8."""
+them give the same bits as the experts' own path (bf16 rows, its own sort and quant) on the router's top-8, or its
+values to a rounding where that path runs the sorted decode launch and the router's sort does not fit it."""
 import pytest
 import torch
 
@@ -72,12 +73,21 @@ def experts_on_routing(r, w, ns, n):
     return out
 
 
-@pytest.mark.parametrize("n", (7, 72, 144, 288, 448, 449, 1024, 2048))
-def test_experts_take_the_routing(setup, n):
+@pytest.mark.parametrize("n,same_bits", [(7, True), (72, True), (144, False), (200, False), (256, False), (288, True),
+                                         (448, True), (449, False), (576, False), (577, True), (1024, True),
+                                         (2048, True)])
+def test_experts_take_the_routing(setup, n, same_bits):
     ws, bias, w, ns = setup
     x = make_x(n, 11)
     r = router_sigmoid_bias_top8_e256_h8192(x, ws, bias, SCALE, expert_offset=EOFF)
     got = experts_on_routing(r, w, ns, n)
     want = mxfp4_experts(x, None, w, r.topk_weights, r.topk_ids, ns, EPS, expert_offset=EOFF)
     torch.cuda.synchronize()
-    assert torch.equal(got, want)
+    if same_bits:
+        assert torch.equal(got, want)
+        return
+    live = want.double().norm(dim=1) > 0
+    assert live.any() and torch.equal(got.double().norm(dim=1) > 0, live)
+    cos = torch.nn.functional.cosine_similarity
+    assert cos(got.double().flatten(), want.double().flatten(), dim=0) >= 0.99999
+    assert cos(got.double(), want.double(), dim=1)[live].min() >= 0.9999

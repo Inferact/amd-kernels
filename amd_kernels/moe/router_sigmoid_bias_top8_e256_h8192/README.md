@@ -8,8 +8,9 @@ id), weights `s * (scale / sum)` (`topk_weights fp32`, `topk_ids int32 [n, 8]`, 
 experts from `expert_offset` (`ids` token | slot << 24, `weights`, block experts, valid row count) in the experts' row
 blocks (16 / 32 / 64 rows by n), routes in route order; the MXFP8 rows (e4m3 codes + e8m0 per 32 columns).
 Contract: `reference.py` (ids equal outside choices within 1e-5, weights to 1e-6 relative, sort and MXFP8 bit for bit;
-the experts' launches on these outputs give the bits of their own path). Deterministic, no atomics into outputs,
-CUDA-graph safe, one call at a time per device (the workspaces).
+the experts' launches on these outputs give the bits of their own path, at 144-256 and 449-576 tokens its values to a
+rounding, cosine >= 0.99999: there their own path runs the sorted decode launch on 32-row blocks). Deterministic, no
+atomics into outputs, CUDA-graph safe, one call at a time per device (the workspaces).
 
 n <= 448: one launch (`decode.py`: split-K GEMM over 64-256 workgroups, a parity-tagged partial hand-off, one wave per
 token for the top-8, one workgroup for the sort, the quant from the GEMM's LDS tiles). Above: the routing launch
