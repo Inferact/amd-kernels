@@ -3,10 +3,16 @@
 """``ExpertParallel`` on 8 GPUs: the fused dispatch / experts / normalizing combine of every rank's tokens equals
 ``reference.py`` (cosine >= 0.99999 over the output, each row >= 0.9999) for uniform, skewed and all-to-rank-0 routing,
 MXFP8 and bf16 rows, unequal and empty ranks, ids that are not routed, 32 and 33 experts per rank; two runs and a CUDA
-graph replay with new inputs are bitwise identical to the eager run; nothing compiles after the warm-up. With w2 in the
-row layout (``ExpertWeights.w2_rows``) every call and graph replay equals the shuffled layout's bit for bit. Skipped
-with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
+graph replay with new inputs are bitwise identical to the eager run, also for calls in sequence that cross the row count
+from which a rank pushes its rows from movers, both ways; nothing compiles after the warm-up. With w2 in the
+row layout (``ExpertWeights.w2_rows``) every call and graph replay equals the shuffled layout's bit for bit. Owners
+that form their rows' square sums in the combine and owners that read the producers' partials mix in one call, and the
+calls after one where every owner formed its own still send partials to the owners that read them (combine inboxes
+filled with NaN before every call). With ``shared_up`` the routed output stays the same and the shared expert's up rows
+equal ``relu(x W^T)^2``. Skipped with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the
+GPUs there are: a plumbing check only)."""
 
+import ctypes
 import dataclasses
 
 import pytest
@@ -14,6 +20,7 @@ import torch
 import torch.distributed as dist
 from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import ExpertParallel, ExpertWeights
 from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import reference as ref
+from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8.host import SQ_FROM, _hip
 from tests.multi_gpu import run_on_gpus
 from tests.multi_gpu8 import run_on_8_gpus
 
@@ -28,7 +35,26 @@ def _cos(a, b):
             torch.nn.functional.cosine_similarity(a.double(), b.double(), dim=1).min().item())
 
 
-def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
+class _Poisoned:
+    """``ep`` with this rank's combine inbox and square-sum partials filled with NaN bytes before every (eager) call: a
+    row or partial the call should have written and did not shows up in the output."""
+
+    def __init__(self, ep):
+        self.ep = ep
+
+    def __call__(self, *args, **kwargs):
+        ep, lay = self.ep, self.ep.layout
+        torch.cuda.synchronize()
+        dist.barrier()
+        inbox = ctypes.c_void_p(ep.pool_addrs[ep.rank] + lay["slots"])
+        with torch.cuda.device(ep.device):
+            assert _hip().hipMemset(inbox, 0xFF, lay["total"] - lay["slots"]) == 0
+        torch.cuda.synchronize()
+        dist.barrier()
+        return ep(*args, **kwargs)
+
+
+def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False, poison=False):
     from flydsl.compiler.jit_function import MlirCompiler
 
     world = dist.get_world_size()
@@ -50,6 +76,8 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
     ep.warm_up(w, fp8_return=fp8)
     if w2_rows:
         ep.warm_up(shuffled, fp8_return=fp8)
+    if poison:
+        ep = _Poisoned(ep)
     orig = MlirCompiler.compile
 
     def unexpected(*a, **kw):
@@ -146,6 +174,83 @@ def worker(rank, errors, epr, cases, graph_cases, fp8=False, w2_rows=False):
         MlirCompiler.compile = orig
 
 
+def shared_up_worker(rank, errors, epr, w2_rows, cases):
+    """``shared_up``: the routed output is the call's without it, and the MXFP8 rows are those of ``relu(x W^T)^2`` in
+    FP32 on the MXFP8 operands, eager and in a graph replayed on new rows; ``cases`` name the ranks that pass it."""
+    from aiter.ops.shuffle import shuffle_weight
+    from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.host import w2_shuffled_to_rows_
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    w = ExpertWeights.from_row_major(*wl.make_experts(100 + rank, dev, epr))
+    if w2_rows:
+        w2_shuffled_to_rows_(w.w2)
+        w = dataclasses.replace(w, w2_rows=True)
+    ns = wl.make_norm_scale(epr * WORLD, dev)
+    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr)
+    g = torch.Generator(device=dev).manual_seed(3)
+    # columns and 32-K blocks of different sizes: a scale read at a wrong place shows
+    up = torch.randn(wl.H, wl.H, device=dev, generator=g)
+    up *= torch.exp2(torch.randint(-8, -3, (wl.H, 1), device=dev, generator=g))
+    up *= torch.exp2(torch.randint(-2, 3, (wl.H, wl.H // 32), device=dev, generator=g)).repeat_interleave(32, 1)
+    codes, scales = ref.quantize_mxfp8(up)
+    dense = ref.dequant_mxfp8(codes, scales)
+    shared = ep.shared_up_weights(shuffle_weight(codes, layout=(16, 16)).contiguous(), scales)
+    ep.warm_up(w, shared_up=shared)
+
+    def check(tag, x, got):
+        want = ref.quantize_mxfp8(torch.relu(ref.dequant_mxfp8(*ref.quantize_mxfp8(x)) @ dense.t()).square())
+        want, got = ref.dequant_mxfp8(*want), ref.dequant_mxfp8(*got)
+        # rounding moves a few values in 1000 by one code step: an eighth of the value at most, or, where the code is
+        # subnormal, 2^-16 of the largest value of its 32-column scale block
+        top = torch.maximum(got, want)
+        step = top / 8 + top.view(-1, wl.H // 32, 32).amax(-1).repeat_interleave(32, 1) / 2**16
+        near, changed = ((got - want).abs() <= step).all().item(), (got != want).float().mean(1).max().item()
+        if not (near and changed <= 0.01):
+            errors.append(f"{tag}: up rows: within one code step {near}, up to {changed:.2%} of a row's values changed")
+
+    for ci, (kind, counts, ranks) in enumerate(cases):
+        m, takes = counts[rank], rank in ranks
+        tag = f"rank {rank} {kind} {m} rows, epr {epr}"
+
+        def inputs(seed):
+            ids, tw = wl.make_routes(max(m, 1), WORLD, kind, seed + rank, dev, epr)
+            return wl.make_tokens(max(m, 1), seed + 50 + rank, dev)[0][:m], tw[:m], ids[:m]
+
+        def call(x, tw, ids, up=False):
+            kw = {"shared_up": shared} if up else {}
+            res = ep(x, None, w, tw, ids, ns, wl.EPS, rows_hint=max(counts), **kw)
+            return res if up else (res, None)
+
+        args = inputs(100 * ci)
+        plain, _ = call(*args)
+        out, rows = call(*args, up=takes)
+        torch.cuda.synchronize()
+        if not torch.equal(out, plain):
+            errors.append(f"{tag}: the routed output differs from the call without the up projection")
+        if m and takes:
+            check(tag, args[0], rows)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gout, grows = call(*args, up=takes)
+        for a, b in zip(args, inputs(100 * ci + 10)):
+            a.copy_(b)
+        graph.replay()
+        plain, _ = call(*args)
+        torch.cuda.synchronize()
+        if not torch.equal(gout, plain):
+            errors.append(f"{tag}: replay: the routed output differs")
+        if m and takes:
+            check(f"{tag}, replay", args[0], grows)
+
+
+@pytest.mark.parametrize("epr, w2_rows", [(32, False), (41, True)])
+def test_ranks8_shared_up(epr, w2_rows):
+    everyone, some = range(WORLD), (0, 3, 6)
+    cases = [("uniform", [1024] * WORLD, everyone), ("skew", [1024, 256, 300, 64, 1023, 1, 0, 640], everyone),
+             ("uniform", [1024] * WORLD, some)]
+    run_on_8_gpus(shared_up_worker, epr, w2_rows, cases, timeout=2400)
+
+
 @pytest.mark.parametrize("w2_rows", [False, True])
 def test_ranks8_experts32(w2_rows):
     cases = [
@@ -154,9 +259,34 @@ def test_ranks8_experts32(w2_rows):
         ("skew", [192] * WORLD, True, False),
         ("hot", [0, 5, 300, 64, 1, 0, 128, 33], True, False),
         ("uniform", [768] * WORLD, True, False),
+        ("uniform", [1024] * WORLD, True, False),
+        ("uniform", [64] * WORLD, True, False),
+        ("uniform", [1024] * WORLD, False, False),
+        ("skew", [384, 383, 500, 1000, 1, 769, 0, 448], True, True),  # both sender counts, parts of 0 to 8 rows
+        ("hot", [1024] * WORLD, True, False),  # one rank receives every route: staged and direct row blocks in one call
     ]
     graphs = [[64] * WORLD, [768] * WORLD, [768, 1, 0, 33, 200, 64, 5, 3]]
     run_on_8_gpus(worker, 32, cases, graphs, False, w2_rows, timeout=2400)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_ranks8_combine_forms_in_one_call(fp8):
+    """Owners forming their square sums (8-wave, m >= SQ_FROM) and owners reading the producers' partials (8-wave below
+    SQ_FROM, 4-wave, empty) in one call."""
+    cases = [("skew", [1024, 100, 300, SQ_FROM, SQ_FROM - 1, 6, 0, 512], True, True)]
+    run_on_8_gpus(worker, 32, cases, [], fp8, True, True, timeout=2400)
+
+
+def test_ranks8_partials_after_all_owners_formed_their_own():
+    """After a call where every owner formed its own square sums, the 8-wave rank 0 still sends partials to the 4-wave
+    owners beside it."""
+    cases = [
+        ("uniform", [1024] * WORLD, False, False),
+        ("uniform", [1024, 6, 6, 6, 6, 6, 6, 6], True, False),
+        ("uniform", [300, 6, 6, 6, 6, 6, 6, 6], False, False),
+        ("uniform", [1024] * 7 + [6], False, False),  # pushing ranks beside a 4-wave owner that reads their partials
+    ]
+    run_on_8_gpus(worker, 32, cases, [], False, True, True, timeout=2400)
 
 
 def test_ranks8_experts33():
