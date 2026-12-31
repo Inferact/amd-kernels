@@ -44,6 +44,10 @@ def sized_tokens(m: int, rows_hint=None) -> int:
     return s
 
 
+# blocks of this many rows (the 128-row tier, from 513 sized tokens) return MXFP8 rows in a pool with fp8_return
+FP8_RETURN_BM = 128
+
+
 def config_for(n_tokens: int):
     return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
 
@@ -198,16 +202,19 @@ class ExpertParallel:
     capture). One per process serves every layer; two calls must not run concurrently on one device. Rank ``r`` owns
     the global experts ``48 r`` .. ``48 r + 47``. ``shared_expert``: calls may also run the layer's shared expert
     (weights with ``ExpertWeights.shared_expert``, at most ``NE_MAX - 1`` local experts); the pool then holds one more
-    inbox row per token in every call and takes MXFP8 rows only."""
+    inbox row per token in every call and takes MXFP8 rows only. ``fp8_return`` (experimental, the same on every rank):
+    calls in the 128-row tier return the routed rows as MXFP8 (``reference.ep_reference(mxfp8_return=True)``); the
+    pool then holds an MXFP8 inbox too."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
-                 shared_expert: bool = False):
+                 shared_expert: bool = False, fp8_return: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
         self.shared_expert = shared_expert
+        self.fp8_return = fp8_return
         self.nslot = TOPK + int(shared_expert)
         self.layout = pool_layout(world, epr, self.nslot)
-        ptr, handle = _alloc_pool(self.layout["total"], device)
+        ptr, handle = _alloc_pool(self.layout["total" if fp8_return else "slots8"], device)
         ctl_ptr, ctl_handle = ops.allocate_shared_buffer_and_handle(CTL_BYTES)
         with torch.cuda.device(device):
             rc = _hip().hipMemset(ctypes.c_void_p(ctl_ptr), 0, CTL_BYTES)
@@ -279,6 +286,8 @@ class ExpertParallel:
         kwargs = {"nslot": self.nslot} if self.shared_expert else {}
         if sh:
             kwargs["shared_expert"] = True
+        if self.fp8_return and bm >= FP8_RETURN_BM:
+            kwargs["retfp8"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w13.view(-1),
