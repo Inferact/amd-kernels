@@ -3,7 +3,7 @@
 """Causal prefill attention of bf16 queries over a paged FP8 KV cache on BF16 MFMAs (8 query heads per KV head, head
 dim 128, 32-token pages)."""
 
-__all__ = ["fp8kv_prefill", "fp8kv_prefill_reference", "plan_splits", "warm_up"]
+__all__ = ["fp8kv_prefill", "fp8kv_prefill_reference", "plan_launches", "plan_splits", "warm_up"]
 
 
 def __getattr__(name):

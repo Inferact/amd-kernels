@@ -12,12 +12,11 @@
 An operand image holds, per MFMA operand, the 64 lanes' 16-byte bf16 operands side by side (1 KiB), so every wave
 reads its operand with one conflict-free ``ds_read_b128`` at ``lane * 16`` plus a constant. Per 64-key tile:
 
-- K image: 16 operands b = 8 strip + 4 ws + s -> lane l holds key ``32 * strip + l % 32``, dims
-  ``64 ws + 32 (l // 32) + 8 s``. Wave w builds operands ``opw * w ..`` (``opw`` = 16 / waves) from global loads of its
-  lanes' contiguous K bytes (a strip's 32 keys sit in one page).
-- V image: 16 operands b = 4 j + dc -> lane l holds the eight keys of P's k-slots ``8 j .. 8 j + 7`` of its lane half
-  at dim ``32 dc + l % 32``. V is DMA'd as e4m3 into a transpose-friendly layout; wave w builds its operands from one
-  ``ds_read_b64_tr_b8`` each.
+- K image: 16 operands 4 s + k -> lane i + 16 q holds key ``16 k + i``, dims ``32 s + 8 q ..``. Wave w builds two of
+  them (step w % 4, the key blocks of strip w // 4) from global loads of 16 contiguous K bytes a lane.
+- V image: 16 operands 8 j + d -> lane i + 16 q holds dim ``16 d + i`` of the eight keys ``32 j + 4 q + (0..3)`` and
+  ``32 j + 16 + 4 q + (0..3)``: the keys whose scores that lane holds. V is DMA'd as e4m3 into 128 B blocks
+  [8 keys][16 dims]; wave w builds its operands 2 w, 2 w + 1 from one ``ds_read_b64_tr_b8`` each.
 
 The images are written and read with inline-asm ``ds_write_b128`` / ``ds_read_b128``: the compiler would otherwise order
 every LDS access after the outstanding LDS DMAs (a ``vmcnt``), which drains the V prefetch. Readers wait ``lgkmcnt``
@@ -90,13 +89,11 @@ class KvStager(DualwaveFp8KernelContext):
         for d in range_constexpr(ndma):
             dma_id = fx.Int32(self.wave_id_uni) * ndma + d
             lds_addr = fx.Int32(self.lds_vf8_base) + self._slot(tile) * VF8_TILE_BYTES + dma_id * (traits.WARP_SIZE * 16)
-            dest_n = dma_id * 8 + lane % 8
-            w16 = dest_n % 16
-            c_add = (w16 >= 4) & (w16 < 8)
-            c_sub = (w16 >= 8) & (w16 < 12)
-            n = dest_n + c_add.select(fx.Int32(4), fx.Int32(0)) - c_sub.select(fx.Int32(4), fx.Int32(0))
-            off = (n % traits.PAGE_SIZE) * traits.ROW_BYTES + traits.HEAD_DIM + (lane // 8) * 16
-            # a DMA's eight rows stay inside one 16-row group, so inside one page
+            # 128 B blocks [8 keys][16 dims]: the keys of P's k-slots 8 q .. (q = dma_id % 4) are 4 q .. + 3 of both
+            # 16-key blocks of the 32-key group (one page), so a score tile feeds PV without a lane shuffle
+            m = lane % 8
+            n = 4 * (dma_id % 4) + m + (m >= 4).select(fx.Int32(12), fx.Int32(0))
+            off = n * traits.ROW_BYTES + traits.HEAD_DIM + (lane // 8) * 16
             hi = dma_id >= fx.Int32(traits.PAGE_SIZE // 8)
             page = hi.select(fx.Int32(pages[1]), fx.Int32(pages[0]))
             tok0 = fx.Int32(tile_start) + hi.select(fx.Int32(traits.PAGE_SIZE), fx.Int32(0))
@@ -111,14 +108,14 @@ class KvStager(DualwaveFp8KernelContext):
         opw = self._opw()
         lane = fx.Int32(self.lane)
         w = fx.Int32(self.wave_id_uni)
-        rd_lane = (lane % 32) // 16 * 128 + (lane % 16) * 8 + (lane // 32) * (nbands * 128)
+        rd_lane = (lane % 16) * 8 + (lane // 16) * (nbands * 128)
         raw = []
         for t in range_constexpr(2):
             src = fx.Int32(self.lds_vf8_base) + self._slot(fx.Int32(tile_a) + t) * VF8_TILE_BYTES + rd_lane
             for h in range_constexpr(opw):
-                # operand b -> (j, dc) = (b // 4, b % 4); its tr8 offset is (2 j nbands + 2 dc) * 128
+                # operand b = 8 j + d: block (4 j + q, d)
                 b = w * opw + h
-                src_b = src + ((b // 4) * 2 * nbands + (b % 4) * 2) * 128
+                src_b = src + ((b // 8) * 4 * nbands + b % 8) * 128
                 raw.append(_ds_read_tr8_b64_imm(self.v2i32_type, src_b, 0))
         return raw
 
@@ -163,9 +160,10 @@ class KvStager(DualwaveFp8KernelContext):
         lane = fx.Int32(self.lane)
         b0 = fx.Int32(self.wave_id_uni) * opw
         strip_hi = b0 >= fx.Int32(8)
-        # operands b0 .. b0 + opw - 1 share strip and ws and cover 8 * opw contiguous dims
-        dim = ((b0 // 4) % 2) * 64 + (lane // 32) * 32 + (b0 % 4) * 8
-        off = (lane % 32) * traits.ROW_BYTES + dim
+        # wave w: strip w // 4, dims 32 (w % 4) ..; lane: key 16 (lane // 32) + lane % 16, 16 dims from
+        # 16 (lane // 16 % 2)
+        w = fx.Int32(self.wave_id_uni)
+        off = ((lane // 32) * 16 + lane % 16) * traits.ROW_BYTES + (w % 4) * 32 + ((lane // 16) % 2) * 16
         regs = []
         for t in range_constexpr(2):
             page = strip_hi.select(fx.Int32(pages[2 * t + 1]), fx.Int32(pages[2 * t]))
@@ -184,9 +182,12 @@ class KvStager(DualwaveFp8KernelContext):
         for t in range(2):
             for h in range(opw):
                 def c(t=t, h=h):
-                    dst = fx.Int32(self.lds_kimg_base) + self._slot(fx.Int32(tile_a) + t) * IMG_TILE_BYTES + lane * 16
-                    r = Vec(regs[(opw // 2) * t + h // 2])
-                    _ds_write_b128(dst + (w * opw + h) * 1024, fp8x8_to_bf16x8(r[2 * (h % 2)], r[2 * (h % 2) + 1]))
+                    # half h of the loaded dims: lane (i, 2 (lane // 16 % 2) + h) of operand 4 step + key block
+                    op = 4 * (w % 4) + 2 * (w // 4) + lane // 32
+                    dst = (fx.Int32(self.lds_kimg_base) + self._slot(fx.Int32(tile_a) + t) * IMG_TILE_BYTES + op * 1024
+                           + (lane % 16) * 16 + ((lane // 16) % 2) * 512)
+                    r = Vec(regs[t])
+                    _ds_write_b128(dst, fp8x8_to_bf16x8(r[2 * h], r[2 * h + 1]), 256 * h)
                 out.append(c)
         return out
 
@@ -209,12 +210,11 @@ class KvStager(DualwaveFp8KernelContext):
         self.vimg_rsrc = buffer_ops.create_buffer_resource_from_addr(
             _raw(v_addr), num_records_bytes=_raw(fx.Int64((n_q + (bn - 1)) // bn) * IMG_TILE_BYTES))
         self.knew_stride_b = stride_b
-        # this wave's K operands b0, b0 + 1 (b0 = 2 w): key 32 (b0 // 8) + lane % 32, dims
-        # 64 ((b0 // 4) % 2) + 32 (lane // 32) + 8 (b0 % 4) .. + 16 (two operands, contiguous)
+        # this wave's K operands 2 w, 2 w + 1 = 4 step + key block: step w // 2, key blocks 2 (w % 2) and the next
         lane = fx.Int32(self.lane)
         b0 = fx.Int32(self.wave_id_uni) * self._opw()
-        dim = ((b0 // 4) % 2) * 64 + (lane // 32) * 32 + (b0 % 4) * 8
-        self.knew_lane_off = ((b0 // 8) * 32 + lane % 32) * stride_b + dim * 2
+        w = fx.Int32(self.wave_id_uni)
+        self.knew_lane_off = (32 * (w % 2) + lane % 16) * stride_b + (32 * (w // 2) + (lane // 16) * 8) * 2
         self.vimg_lane_off = b0 * 1024 + lane * 16
 
     def _lds_ptr(self, addr):
@@ -232,8 +232,8 @@ class KvStager(DualwaveFp8KernelContext):
             dst = fx.Int32(self.lds_kimg_base) + self._slot(tile_k) * IMG_TILE_BYTES + b0 * 1024
             for h in range_constexpr(opw):
                 rocdl.raw_ptr_buffer_load_lds(
-                    self.knew_rsrc, self._lds_ptr(dst + h * 1024), fx.Int32(16), fx.Int32(off + 16 * h), fx.Int32(0),
-                    fx.Int32(0), aux=0)
+                    self.knew_rsrc, self._lds_ptr(dst + h * 1024), fx.Int32(16),
+                    fx.Int32(off + 16 * h * self.knew_stride_b), fx.Int32(0), fx.Int32(0), aux=0)
         if tile_v is not None:
             off = self.vimg_lane_off + fx.Int32(tile_v) * IMG_TILE_BYTES
             dst = fx.Int32(self.lds_vimg_base) + self._slot(tile_v) * IMG_TILE_BYTES + b0 * 1024

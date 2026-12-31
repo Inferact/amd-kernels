@@ -40,14 +40,24 @@ def fp8kv_prefill_shapes() -> frozenset[tuple[str, int, int, int]]:
 
 
 def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q, max_seqlen_kv, out, q_descale,
-                  k_descale, v_descale, softmax_scale, *, k_new=None, v_new=None):
+                  k_descale, v_descale, softmax_scale, *, k_new=None, v_new=None, seq_lens_host=None, k_norm=0.0):
     """Causal attention of the packed new tokens ``q`` (bf16, or e4m3 with ``q_descale``; [T, H, d]) over their
     sequences' paged caches (prefix, and the new tokens themselves) into ``out`` (bf16 [T, H, d]).
 
     ``k_new`` / ``v_new`` (bf16 [T, Hkv, d], packed like ``q``, any token stride): the new tokens' own K/V; the new
     tokens then attend to these and only the prefix is read from the cache. Without them the new tokens' K/V are
-    read back from the cache (already inserted)."""
+    read back from the cache (already inserted).
+
+    ``seq_lens_host`` (optional): host copies ``(new tokens, KV lengths)`` of every sequence, the values of
+    ``cu_seqlens_q`` and ``seq_lens``; the package may then plan the launches per sequence.
+
+    ``k_norm`` (optional): a limit on the L2 norm of every key row (cached, descaled, or new); the bf16 package then
+    skips its softmax's overflow guard where the limit rules an overflow out. A limit that is too small can overflow."""
     kw = {} if k_new is None else dict(k_new=k_new, v_new=v_new)
+    if seq_lens_host is not None:
+        kw["seq_lens_host"] = seq_lens_host
+    if k_norm and q.dtype == torch.bfloat16:
+        kw["k_norm"] = k_norm
     return _ROUTES.package(_key(q, kv_cache)).fp8kv_prefill(
         q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q, max_seqlen_kv, out, q_descale, k_descale,
         v_descale, softmax_scale, **kw)
@@ -70,7 +80,7 @@ def _new_kv_blocker(q, k_new, v_new):
 
 def fp8kv_prefill_blocker(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q, max_seqlen_kv, out,
                           q_descale=None, k_descale=None, v_descale=None, softmax_scale=None, *, k_new=None,
-                          v_new=None) -> str | None:
+                          v_new=None, seq_lens_host=None, k_norm=0.0) -> str | None:
     """None when ``fp8kv_prefill`` serves this call, else why not (host metadata only)."""
     if not routes.available():
         return f"{_OP}: needs gfx950 with FlyDSL"

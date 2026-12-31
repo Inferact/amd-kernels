@@ -86,3 +86,39 @@ def test_entry_matches_package_new_kv():
     assert torch.equal(a, b)
     args[7] = torch.empty_like(args[7])
     assert not torch.equal(a, direct(*args))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="gfx950")
+@pytest.mark.parametrize("qdtype", [torch.bfloat16, FP8])
+def test_entry_matches_package_seq_lens_host(qdtype):
+    """Host lengths go to the routed package; the entry returns its bits (bf16: launched per sequence)."""
+    if qdtype == FP8:
+        from amd_kernels.attention.fp8kv_prefill_gqa8_d128_p32 import fp8kv_prefill as direct
+    else:
+        from amd_kernels.attention.fp8kv_prefill_bf16mfma_gqa8_d128_p32 import fp8kv_prefill as direct
+
+    g = torch.Generator(device="cuda").manual_seed(1)
+    lq, lkv = [1024, 32], [1024, 32 + 16000]  # a cold sequence and a short one over a long prefix
+    pages = [-(-L // 32) for L in lkv]
+    kv = torch.randn(sum(pages), 1, 32, 256, device="cuda", generator=g).to(FP8).view(torch.uint8)
+    bt = torch.zeros(2, max(pages), dtype=torch.int32, device="cuda")
+    bt[0, :pages[0]] = torch.arange(pages[0], dtype=torch.int32)
+    bt[1, :pages[1]] = torch.arange(pages[0], pages[0] + pages[1], dtype=torch.int32)
+    t = sum(lq)
+    cu = torch.tensor([0, lq[0], t], dtype=torch.int32, device="cuda")
+    sl = torch.tensor(lkv, dtype=torch.int32, device="cuda")
+    q = torch.randn(t, 8, 128, device="cuda", generator=g).to(qdtype)
+    one = torch.ones(1, device="cuda")
+    args = [q, kv, bt, cu, sl, max(lq), max(lkv), torch.empty(t, 8, 128, dtype=torch.bfloat16, device="cuda"),
+            one if qdtype == FP8 else None, one, one, 128**-0.5]
+    kw = {}
+    if qdtype == torch.bfloat16:
+        kn = torch.randn(t, 1, 128, device="cuda", generator=g).to(torch.bfloat16)
+        kw = dict(k_new=kn, v_new=kn.clone())
+    assert fp8kv_prefill_blocker(*args, seq_lens_host=(lq, lkv), **kw) is None
+    a = fp8kv_prefill(*args, seq_lens_host=(lq, lkv), **kw).clone()
+    args[7] = torch.empty_like(args[7])
+    assert torch.equal(a, direct(*args, seq_lens_host=(lq, lkv), **kw))
+    if qdtype == torch.bfloat16:
+        args[7] = torch.empty_like(args[7])
+        assert not torch.equal(a, direct(*args, **kw))

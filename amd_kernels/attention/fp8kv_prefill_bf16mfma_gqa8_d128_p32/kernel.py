@@ -12,17 +12,21 @@ cached prefix and the new causal block.
 
 Per workgroup: one query head, 256 rows (8 waves x 32), 64-key tiles. K and V are converted from e4m3 to bf16 once per
 workgroup and tile into MFMA operand images in LDS (op_lds), so the 8 waves share one conversion. Per tile t a wave
-runs PV(t-1) and QK(t+1) as one stream of 32 MFMAs, its operands read from the images two MFMAs ahead, with the
-online softmax of tile t (fp32, exp2, lazy rescale) and its share of the image conversion spread between the MFMAs;
+runs PV(t-1) and QK(t+1) as one stream of 64 16x16x32 MFMAs, its operands read from the images two reads ahead, with the
+online softmax of tile t (fp32, exp2) and its share of the image conversion spread between the MFMAs;
 the two waves of a SIMD run freely, one barrier per tile pair hands the images over. Pairs whose tiles lie wholly below
 every row's diagonal skip the causal mask. Workgroups are regrouped so that the 8 heads of a query block share an XCD
 (and its L2). Split-K over the KV range with a combine kernel for small grids.
+
+The softmax's reference is the max of a phase's first tile, not a running max. A tile whose sum of weights shows a score
+far above it is redone with the running max. Where the caller's ``k_norm`` proves before the loop that no score of the
+phase can leave fp32's range (``op_softmax.bound``), the loop runs without looking at the sums.
 
 With the new tokens' bf16 K/V (``new_kv``) a workgroup runs two phases of the same pipeline on one online softmax: the
 prefix tiles from the cache (keys past the prefix masked), then the causal block of the new tokens, whose operand
 images come straight from global by LDS DMA: K from its bf16 rows, V from per-tile images that a small pass
 (``new_v_image_kernel``) transposes into the PV operand layout first. Between the phases O takes ``v_descale`` and the
-running max ``k_descale`` (the new K/V are unscaled).
+reference ``k_descale`` (the new K/V are unscaled).
 
 Adapted from AITER's gfx950 FlyDSL fp8 flash attention: the kernel context and traits (pipeline), the paged V DMA
 into the transpose layout, the causal mask, the split-K partial store and combine (op_epilog, op_combine), the
@@ -45,7 +49,7 @@ from .op_combine import (
     DualwaveSplitKCombineHelper,
 )
 from .op_epilog import DualwaveFp8StoreHelper
-from .op_gemm import DualwaveFp8GemmHelper
+from .op_gemm import DIM_BLOCKS, KEY_BLOCKS, ROW_BLOCKS, DualwaveFp8GemmHelper
 from .op_lds import KvStager
 from .op_softmax import DualwaveFp8SoftmaxHelper
 from .pipeline import (
@@ -55,7 +59,7 @@ from .pipeline import (
     DualwaveFp8KernelContext,
     _cu_load,
     _make_dualwave_swp_fp8_traits,
-    _reduction_pair,
+    reduce_rows,
 )
 
 
@@ -63,7 +67,6 @@ def build_fp8kv_prefill_bf16mfma_module(
     num_heads,
     head_dim,
     num_kv_heads,
-    rescale_threshold=8.0,
     num_kv_splits=1,
     block_m=256,
     new_kv=False,
@@ -97,7 +100,6 @@ def build_fp8kv_prefill_bf16mfma_module(
         block_m=block_m,
         causal=causal,
         daz=daz,
-        rescale_threshold=rescale_threshold,
         num_kv_splits=num_kv_splits,
         varlen=True,
         cross_seqlen=True,
@@ -144,6 +146,7 @@ def build_fp8kv_prefill_bf16mfma_module(
         softmax_scale: fx.Float32,
         lse_stride_h: fx.Int32,
         stride_kn: fx.Int32,
+        k_norm: fx.Float32,
     ):
         ctx = DualwaveFp8KernelContext(
             traits,
@@ -179,6 +182,7 @@ def build_fp8kv_prefill_bf16mfma_module(
         ctx.init_atoms_and_lds_ptrs()
         ctx.init_dma_thread_offsets()
         ctx.init_descale()
+        ctx.k_norm = fx.Float32(k_norm)
         if const_expr(NEW_KV):
             ctx.init_tile_bounds_new()
         else:
@@ -193,21 +197,50 @@ def build_fp8kv_prefill_bf16mfma_module(
             stager.init_new_kv()
 
         BN = traits.BLOCK_N
-        D_CHUNKS = traits.D_CHUNKS
+        NO, NS = DIM_BLOCKS * ROW_BLOCKS, KEY_BLOCKS * ROW_BLOCKS  # O and S accumulators of a wave
 
-        def _step(p_prev, v_tile, k_tile, v_s, tile, m_row, l_row, v_o, masked, lims, extra=()):
+        def _step(p_prev, v_tile, k_tile, v_s, tile, m_row, nsm, l_row, v_o, masked, lims, extra=()):
             """PV(v_tile) and QK(k_tile) on the MFMAs, the online softmax of tile ``tile`` (scores ``v_s``) and the
-            ``extra`` VALU closures in between; returns (P(tile), S(k_tile), m, l, O)."""
+            ``extra`` VALU closures in between; returns (P(tile), S(k_tile), m, l, O). ``nsm``: the shift of a bounded
+            phase, whose reference stands; None: the tile's sums decide whether it does."""
             if const_expr(masked):
                 v_s = softmax_helper.causal_mask_if_needed(v_s, tile, lims)
             sm = {}
-            chunks = softmax_helper.softmax_chunks(v_s, m_row, l_row, sm) + list(extra)
+            if const_expr(nsm is not None):
+                chunks = softmax_helper.softmax_chunks(v_s, nsm, sm, l_row) + list(extra)
+                v_o, v_s_next = gemm_helper.stream(p_prev, stager, v_tile, k_tile, q_ops, v_o, chunks)
+                return sm["p_ops"], v_s_next, m_row, sm["sum"], v_o
+            chunks = softmax_helper.softmax_chunks(v_s, softmax_helper.shift(m_row), sm) + list(extra)
             v_o, v_s_next = gemm_helper.stream(p_prev, stager, v_tile, k_tile, q_ops, v_o, chunks)
-            v_o = softmax_helper.rescale_o(v_o, sm["corr"], sm["all_below"])
-            return sm["p_ops"], v_s_next, sm["m"], sm["l"], v_o
+            m_row, l_row, v_o, p_ops = softmax_helper.settle(v_s, m_row, l_row, v_o, sm)
+            return p_ops, v_s_next, m_row, l_row, v_o
+
+        def _state(a):
+            """(m, l, O, S, P) of a loop state; m and l: one a row block."""
+            at = lambda x, k: [a[x + i] for i in range(k)]
+            return at(0, 2), at(2, 2), at(4, NO), at(4 + NO, NS), at(4 + NO + NS, 4)
+
+        def _pairs(pair, start, mid, end, init_args, fits, nsm):
+            """A phase's loop over its tile pairs, unmasked up to ``mid``. ``fits`` (``bound``) chooses between the loop
+            that relies on the shift ``nsm`` and the one that looks at every tile's sums."""
+            def _tiles(nsm):
+                loop_results = init_args
+                for j, loop_args in range(start, mid, 2, init=init_args):
+                    loop_results = yield pair(j, loop_args, False, nsm)
+                free = loop_results
+                for j, loop_args in range(mid, end, 2, init=free):
+                    loop_results = yield pair(j, loop_args, True, nsm)
+                return loop_results
+
+            loop_results = init_args
+            if fits:
+                loop_results = _tiles(nsm)
+            else:
+                loop_results = _tiles(None)
+            return loop_results
 
         ctx.init_q_row()
-        q_row = ctx.q_row
+        q_rows = ctx.q_rows
         q_ops = gemm_helper.load_q_bf16()
         p_zero = [fx.full(4, 0, fx.Int32).ir_value() for _ in range_constexpr(4)]
         PPT = BN // traits.PAGE_SIZE
@@ -247,15 +280,14 @@ def build_fp8kv_prefill_bf16mfma_module(
             # this pair reads K(j+1), K(j+2), V(j-1), V(j) and writes K(j+3), K(j+4), V(j+1), V(j+2); V(j+3),
             # V(j+4) arrive as e4m3 by DMA (waited before the barrier).
             pg67 = ctx.load_pages4(fx.Int32(t0) * PPT + 12)
-            init_args = [m_row, l_row] + v_o + list(v_s0) + p_zero + pg23 + pg45 + pg67 + k34
+            m_ref = softmax_helper.reference(softmax_helper.causal_mask_if_needed(v_s0, t0, lims), m_row)
+            fits, m_row = softmax_helper.bound(q_ops, m_ref, m_row)
+            nsm = softmax_helper.shift(m_row)
+            init_args = m_row + l_row + v_o + list(v_s0) + p_zero + pg23 + pg45 + pg67 + k34
 
-            def _pair(j, loop_args, masked):
-                m_row = loop_args[0]
-                l_row = loop_args[1]
-                n = 2 + D_CHUNKS
-                v_o = [loop_args[2 + i] for i in range_constexpr(D_CHUNKS)]
-                v_s = (loop_args[n], loop_args[n + 1])
-                p_ops = [loop_args[n + 2 + i] for i in range_constexpr(4)]
+            def _pair(j, loop_args, masked, nsm):
+                m_row, l_row, v_o, v_s, p_ops = _state(loop_args)
+                n = 4 + NO + NS - 2
                 pg_a = [loop_args[n + 6 + i] for i in range_constexpr(4)]
                 pg_b = [loop_args[n + 10 + i] for i in range_constexpr(4)]
                 pg_c = [loop_args[n + 14 + i] for i in range_constexpr(4)]
@@ -266,11 +298,11 @@ def build_fp8kv_prefill_bf16mfma_module(
                 # the images of this pair's hand-over are built between the first step's MFMAs (the V tr8 reads go
                 # ahead of its operand reads, so the first operand wait covers them)
                 v_raw = stager.read_v_pair(j + 1)
-                conv = stager.k_chunks(k_regs, j + 3) + stager.v_chunks(v_raw, j + 1)
+                conv = [(20, c) for c in stager.k_chunks(k_regs, j + 3) + stager.v_chunks(v_raw, j + 1)]
                 p_ops, v_s, m_row, l_row, v_o = _step(
-                    p_ops, fx.Int32(j) - 1, j + 1, v_s, j, m_row, l_row, v_o, masked, lims, conv)
+                    p_ops, fx.Int32(j) - 1, j + 1, v_s, j, m_row, nsm, l_row, v_o, masked, lims, conv)
                 k_regs = stager.load_k_pair((j + 5) * BN, pg_b[2:4] + pg_c[0:2])
-                p_ops, v_s, m_row, l_row, v_o = _step(p_ops, j, j + 2, v_s, j + 1, m_row, l_row, v_o, masked, lims)
+                p_ops, v_s, m_row, l_row, v_o = _step(p_ops, j, j + 2, v_s, j + 1, m_row, nsm, l_row, v_o, masked, lims)
 
                 # this pair's V DMAs (issued first) and image writes land before the hand-over
                 rocdl.s_waitcnt(vmcnt=K_LOADS_PER_PAIR, lgkmcnt=0)
@@ -278,30 +310,22 @@ def build_fp8kv_prefill_bf16mfma_module(
                 rocdl.s_barrier()
                 rocdl.sched_barrier(0)
                 pg_d = ctx.load_pages4(fx.Int32(j) * PPT + 16)
-                return [m_row, l_row] + v_o + list(v_s) + p_ops + pg_b + pg_c + pg_d + k_regs
+                return m_row + l_row + v_o + list(v_s) + p_ops + pg_b + pg_c + pg_d + k_regs
 
             # pairs whose tiles lie wholly below every row's last visible key skip the mask
             n_free = (t_diag - fx.Int32(t0)) // 2
             n_free = (n_free > fx.Int32(0)).select(n_free, fx.Int32(0))
             t_mid = fx.Int32(t0) + 2 * n_free
             t_mid = fx.Index((t_mid < fx.Int32(t_end)).select(t_mid, fx.Int32(t_end)))
-            loop_results = init_args
-            for j, loop_args in range(fx.Index(t0), t_mid, 2, init=init_args):
-                loop_results = yield _pair(j, loop_args, False)
-            mid = loop_results
-            for j, loop_args in range(t_mid, fx.Index(t_end), 2, init=mid):
-                loop_results = yield _pair(j, loop_args, True)
-            m_row = loop_results[0]
-            l_row = loop_results[1]
-            v_o = [loop_results[2 + i] for i in range_constexpr(D_CHUNKS)]
-            p_last = [loop_results[4 + D_CHUNKS + i] for i in range_constexpr(4)]
+            loop_results = _pairs(_pair, fx.Index(t0), t_mid, fx.Index(t_end), init_args, fits, nsm)
+            m_row, l_row, v_o, _, p_last = _state(loop_results)
             v_o, _ = gemm_helper.stream(p_last, stager, fx.Int32(t_end) - 1, None, q_ops, v_o)
             return m_row, l_row, v_o
 
         def _new_phase(u0, u_end, m_row, l_row, v_o):
             """New-token tiles [u0, u_end) (an even count), new-token indices 64 u, from the bf16 K rows and V
             images: LDS DMAs straight into the image slots, no conversion. Same hand-over as the cache phase."""
-            lims = (ctx.q_start_pos_i32, ctx.q_row_i32)
+            lims = (ctx.q_start_pos_i32, ctx.q_rows_i32)
             rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
             rocdl.sched_barrier(0)
             rocdl.s_barrier()
@@ -317,49 +341,40 @@ def build_fp8kv_prefill_bf16mfma_module(
             rocdl.sched_barrier(0)
             rocdl.s_barrier()
             rocdl.sched_barrier(0)
-            init_args = [m_row, l_row] + v_o + list(v_s0) + p_zero
+            m_ref = softmax_helper.reference(softmax_helper.causal_mask_if_needed(v_s0, u0, lims), m_row)
+            fits, m_row = softmax_helper.bound(q_ops, m_ref, m_row)
+            nsm = softmax_helper.shift(m_row)
+            init_args = m_row + l_row + v_o + list(v_s0) + p_zero
 
-            def _pair_new(j, loop_args, masked):
-                m_row = loop_args[0]
-                l_row = loop_args[1]
-                n = 2 + D_CHUNKS
-                v_o = [loop_args[2 + i] for i in range_constexpr(D_CHUNKS)]
-                v_s = (loop_args[n], loop_args[n + 1])
-                p_ops = [loop_args[n + 2 + i] for i in range_constexpr(4)]
+            def _pair_new(j, loop_args, masked, nsm):
+                m_row, l_row, v_o, v_s, p_ops = _state(loop_args)
+                n = 4 + NO + NS - 2
                 stager.dma_new(j + 3, j + 1)
                 stager.dma_new(j + 4, j + 2)
                 p_ops, v_s, m_row, l_row, v_o = _step(
-                    p_ops, fx.Int32(j) - 1, j + 1, v_s, j, m_row, l_row, v_o, masked, lims)
-                p_ops, v_s, m_row, l_row, v_o = _step(p_ops, j, j + 2, v_s, j + 1, m_row, l_row, v_o, masked, lims)
+                    p_ops, fx.Int32(j) - 1, j + 1, v_s, j, m_row, nsm, l_row, v_o, masked, lims)
+                p_ops, v_s, m_row, l_row, v_o = _step(p_ops, j, j + 2, v_s, j + 1, m_row, nsm, l_row, v_o, masked, lims)
                 rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
                 rocdl.sched_barrier(0)
                 rocdl.s_barrier()
                 rocdl.sched_barrier(0)
-                return [m_row, l_row] + v_o + list(v_s) + p_ops
+                return m_row + l_row + v_o + list(v_s) + p_ops
 
             t_diag = fx.Int32(ctx.q_start) // BN
             n_free = (t_diag - fx.Int32(u0)) // 2
             n_free = (n_free > fx.Int32(0)).select(n_free, fx.Int32(0))
             u_mid = fx.Int32(u0) + 2 * n_free
             u_mid = fx.Index((u_mid < fx.Int32(u_end)).select(u_mid, fx.Int32(u_end)))
-            loop_results = init_args
-            for j, loop_args in range(fx.Index(u0), u_mid, 2, init=init_args):
-                loop_results = yield _pair_new(j, loop_args, False)
-            mid = loop_results
-            for j, loop_args in range(u_mid, fx.Index(u_end), 2, init=mid):
-                loop_results = yield _pair_new(j, loop_args, True)
-            m_row = loop_results[0]
-            l_row = loop_results[1]
-            v_o = [loop_results[2 + i] for i in range_constexpr(D_CHUNKS)]
-            p_last = [loop_results[4 + D_CHUNKS + i] for i in range_constexpr(4)]
+            loop_results = _pairs(_pair_new, fx.Index(u0), u_mid, fx.Index(u_end), init_args, fits, nsm)
+            m_row, l_row, v_o, _, p_last = _state(loop_results)
             v_o, _ = gemm_helper.stream(p_last, stager, fx.Int32(u_end) - 1, None, q_ops, v_o)
             return m_row, l_row, v_o
 
-        # Seed the running max at the floor `floor_masked_max` clamps every tile max to, not -inf (fast math makes
+        # Seed the reference at the floor `floor_masked_max` clamps every tile max to, not -inf (fast math makes
         # a compile-time -inf poison).
-        m_row = ctx.c_neg_floor
-        l_row = ctx.c_zero_f
-        v_o = [ctx.c_zero_v16f32 for _ in range_constexpr(D_CHUNKS)]
+        m_row = [ctx.c_neg_floor] * ROW_BLOCKS
+        l_row = [ctx.c_zero_f] * ROW_BLOCKS
+        v_o = [ctx.c_zero_v4f32 for _ in range_constexpr(NO)]
         if const_expr(NEW_KV):
             # prefix from the cache (raw e4m3 logits and values; every key below the prefix end is visible), then the
             # causal block of the new tokens in bf16; between them O and m move to the unscaled units
@@ -367,9 +382,10 @@ def build_fp8kv_prefill_bf16mfma_module(
             # an empty phase (no prefix, or a split without new-token tiles) skips its prologue too
             if ctx.ph1_t1 > ctx.ph1_t0:
                 m_row, l_row, v_o = _cache_phase(ctx.ph1_t0, ctx.ph1_t1, ctx.delta_i32 // BN,
-                                                 (p_last_pos, p_last_pos), m_row, l_row, v_o)
-            softmax_helper.scale_o(v_o, ctx.vd_fp8)
-            m_row = (fx.Float32(m_row) > fx.Float32(-1.0e30)).select(fx.Float32(m_row) * ctx.kd_fp8, ctx.c_neg_floor)
+                                                 (p_last_pos, [p_last_pos] * ROW_BLOCKS), m_row, l_row, v_o)
+            softmax_helper.scale_o(v_o, [ctx.vd_fp8] * ROW_BLOCKS)
+            m_row = [(fx.Float32(m) > fx.Float32(-1.0e30)).select(fx.Float32(m) * ctx.kd_fp8, ctx.c_neg_floor)
+                     for m in m_row]
             softmax_helper.c_logit_scale = ctx.c_logit_scale_new
             output_store.c_logit_scale = ctx.c_logit_scale_new
             if ctx.ph2_u1 > ctx.ph2_u0:
@@ -379,20 +395,17 @@ def build_fp8kv_prefill_bf16mfma_module(
             m_row, l_row, v_o = _cache_phase(ctx.split_t0, ctx.split_t_end,
                                              (fx.Int32(ctx.q_start) + ctx.delta_i32) // BN, None, m_row, l_row, v_o)
             v_scale = ctx.vd_fp8
-        l_lo, l_hi = _reduction_pair(l_row)
-        l_row = fx.Float32(l_lo) + fx.Float32(l_hi)
-
-        inv_l_rcp = rocdl.rcp(T.f32, _raw(l_row))
-        inv_l = fx.Float32(
-            (fx.Float32(l_row) > ctx.c_zero_f).select(inv_l_rcp, ctx.c_zero_f)
-        )
-        inv_l = inv_l * v_scale
+        l_row = reduce_rows(l_row, lambda a, b: fx.Float32(a) + fx.Float32(b))
+        inv_l = []
+        for l in l_row:
+            rcp = fx.Float32(rocdl.rcp(T.f32, _raw(fx.Float32(l))))
+            inv_l.append((fx.Float32(l) > ctx.c_zero_f).select(rcp, ctx.c_zero_f) * v_scale)
         softmax_helper.scale_o(v_o, inv_l)
         rocdl.s_barrier()
         if const_expr(not SPLITK):
-            output_store.store_final_o(v_o, q_row, m_row, l_row)
+            output_store.store_final_o(v_o, q_rows, m_row, l_row)
         else:
-            output_store.store_splitk_partial_o(v_o, m_row, l_row, q_row)
+            output_store.store_splitk_partial_o(v_o, m_row, l_row, q_rows)
             output_store.store_empty_split()
 
     # V images of the new tokens (bf16 new K/V): per sequence and 64-token tile, the 16 PV operands (b = 4 j + dc)
@@ -419,10 +432,11 @@ def build_fp8kv_prefill_bf16mfma_module(
             _raw(dst_addr), num_records_bytes=_raw(fx.Int64((n + 63) // 64) * IMG_TILE_BYTES))
         dc = tid // 64
         lane = tid % 64
-        base = (u * 64 + j * 16 + (lane // 32) * 4) * stride + dc * 32 + lane % 32
+        op = 4 * j + dc  # operand 8 (key group) + dim block
+        base = (u * 64 + (op // 8) * 32 + (lane // 16) * 4) * stride + (op % 8) * 16 + lane % 16
         vals = []
         for i in range_constexpr(8):
-            key = 8 * (i // 4) + i % 4
+            key = 16 * (i // 4) + i % 4
             vals.append(buffer_ops.buffer_load(src, _raw(base + key * stride), vec_width=1, dtype=T.bf16))
         pack = Vec.from_elements(vals, fx.BFloat16).bitcast(fx.Int32)
         off = u * IMG_TILE_BYTES + (4 * j + dc) * 1024 + lane * 16
@@ -496,6 +510,7 @@ def build_fp8kv_prefill_bf16mfma_module(
         lse_stride_h: fx.Int32,
         stride_kn: fx.Int32,
         stride_vn: fx.Int32,
+        k_norm: fx.Float32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008  framework idiom
     ):
         bs_idx = fx.Index(batch_size)
@@ -544,6 +559,7 @@ def build_fp8kv_prefill_bf16mfma_module(
             softmax_scale,
             lse_stride_h,
             stride_kn,
+            k_norm,
             value_attrs={
                 "rocdl.waves_per_eu": 1,
                 "rocdl.flat_work_group_size": f"{BLOCK_SIZE},{BLOCK_SIZE}",
@@ -576,6 +592,7 @@ def build_fp8kv_prefill_bf16mfma_module(
         "enable-post-misched": False,
         "lsr-drop-solution": True,
         "disable-machine-sink": True,
+        "slp-threshold": 1000,  # no packed FP32: those ops cannot issue while an MFMA runs on the SIMD
     }
 
     _dualwave_swp_compile_hints = {
@@ -605,6 +622,7 @@ def build_fp8kv_prefill_bf16mfma_module(
         k_new=None,
         v_new=None,
         v_img=None,
+        k_norm=0.0,
         stream=None,
     ):
         if NEW_KV and (k_new is None or v_new is None or v_img is None):
@@ -637,6 +655,7 @@ def build_fp8kv_prefill_bf16mfma_module(
             lse_stride_h,
             k_new.stride(0) if NEW_KV else 0,
             v_new.stride(0) if NEW_KV else 0,
+            float(k_norm),
             fx.Stream(stream),
         )
 
