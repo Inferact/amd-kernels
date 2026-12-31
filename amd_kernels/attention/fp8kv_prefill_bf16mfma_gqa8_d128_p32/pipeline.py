@@ -645,8 +645,11 @@ class DualwaveFp8KernelContext:
             r = lin % (8 * traits.NUM_HEADS_Q)
             left = nq - grp * 8
             width = (left < fx.Int32(8)).select(left, fx.Int32(8))
-            self.q_block_idx = fx.Index(grp * 8 + r % width)
-            self.h_idx = fx.Index(r // width)
+            # With several sequences the q-blocks past a shorter sequence's end are empty, and whole q-blocks per XCD
+            # would load the XCDs unevenly: there head x stays on XCD x.
+            multi = fx.Int32(fx.Index(gpu.grid_dim.z)) > fx.Int32(traits.NUM_KV_SPLITS)
+            self.q_block_idx = fx.Index(multi.select(fx.Int32(self.q_block_idx), grp * 8 + r % width))
+            self.h_idx = fx.Index(multi.select(fx.Int32(self.h_idx), r // width))
             self.q_head_idx = self.h_idx
         self.q_block_idx = num_q_blocks - 1 - self.q_block_idx
         self.q_start = self.q_block_idx * traits.BLOCK_M

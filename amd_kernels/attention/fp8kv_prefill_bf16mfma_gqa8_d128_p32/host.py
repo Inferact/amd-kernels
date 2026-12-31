@@ -13,12 +13,18 @@ from .op_combine import dualwave_splitk_workspace_elems
 
 H, HKV, D, PAGE = 8, 1, 128, 32
 BLOCK_M, BLOCK_N = 256, 64
-SPLITS = (1, 2, 4, 8)
+SPLITS = tuple(range(1, 17))
 # Lazy rescale: the running max moves only when a tile max exceeds it by more than 2^8 (P stays below 2^8 in bf16).
 RESCALE_LOG2 = 8.0
-_FIXED_TILES = 6.0  # per-workgroup fixed cost in KV-tile units
-_SPLIT_MARGIN = 0.9
+_FIXED_TILES = 10.0  # per-workgroup fixed cost in KV-tile units
 _MIN_TILES_PER_SPLIT = 8
+_XCDS = 8
+# Time of a KV tile against the share of an XCD's CUs that run a workgroup, relative to an XCD at most half busy
+# (MI355X, one sequence over 83K keys at 1 split: 1.82 / 2.03 / 2.25 / 2.41 / 2.45 ms at 128 / 192 / 224 / 248 / 256
+# workgroups).
+_BUSY_TILE_TIME = ((0.5, 1.0), (0.75, 1.115), (0.875, 1.237), (0.969, 1.331), (1.0, 1.353))
+_SPLIT_COST = 12.0  # split-K partial store + combine, in tile units
+_PER_SPLIT_COST = 1.0
 
 
 @functools.cache
@@ -35,17 +41,55 @@ def _cu_count(index: int) -> int:
     return torch.cuda.get_device_properties(index).multi_processor_count
 
 
-def plan_splits(num_seqs: int, max_seqlen_q: int, max_seqlen_kv: int, cus: int = 256) -> int:
-    """KV splits per (sequence, q-block, head): minimise rounds(s) * (fixed + tiles / s) over ``SPLITS``."""
+def _tile_time(busy: float) -> float:
+    lo_b, lo_t = _BUSY_TILE_TIME[0]
+    if busy <= lo_b:
+        return lo_t
+    for hi_b, hi_t in _BUSY_TILE_TIME[1:]:
+        if busy <= hi_b:
+            return lo_t + (hi_t - lo_t) * (busy - lo_b) / (hi_b - lo_b)
+        lo_b, lo_t = hi_b, hi_t
+    return lo_t
+
+
+def _plan_no_prefix(num_seqs: int, max_seqlen_q: int, tiles: int, cus: int) -> int:
+    """One sequence without a cached prefix: a q-block reads only the keys up to its own rows, so the occupancy cost
+    below does not hold; minimise rounds(s) * (fixed + tiles / s) over 1, 2, 4, 8 splits."""
     wgs = H * -(-max_seqlen_q // BLOCK_M) * num_seqs
-    tiles = -(-max_seqlen_kv // BLOCK_N)
 
     def makespan(s):
-        return -(-wgs * s // cus) * (_FIXED_TILES + -(-tiles // s))
+        return -(-wgs * s // cus) * (6.0 + -(-tiles // s))
 
-    usable = [s for s in SPLITS if s == 1 or tiles // s >= _MIN_TILES_PER_SPLIT]
-    best = min(usable, key=makespan)
-    return best if best == 1 or makespan(best) <= _SPLIT_MARGIN * makespan(1) else 1
+    best = min((s for s in (1, 2, 4, 8) if s == 1 or tiles // s >= _MIN_TILES_PER_SPLIT), key=makespan)
+    return best if best == 1 or makespan(best) <= 0.9 * makespan(1) else 1
+
+
+@functools.lru_cache(maxsize=256)
+def plan_splits(num_seqs: int, max_seqlen_q: int, max_seqlen_kv: int, cus: int = 256,
+                total_q: int | None = None) -> int:
+    """KV splits per (sequence, q-block, head).
+
+    Every XCD runs one workgroup per q-block and split (grid x = head = XCD), ``cus / 8`` at a time, in rounds of
+    equal pieces; a round costs ``fixed + tiles / s`` tiles at the tile time of its busy share. ``total_q`` (the
+    packed query rows of the batch): the grid has ``num_seqs * ceil(max_seqlen_q / BLOCK_M)`` q-blocks, but those
+    past a shorter sequence's end exit at once; at most ``total_q // BLOCK_M + num_seqs`` blocks do work."""
+    blocks = -(-max_seqlen_q // BLOCK_M) * num_seqs
+    if total_q is not None:
+        blocks = max(1, min(blocks, total_q // BLOCK_M + num_seqs))
+    per_xcd = max(1, cus // _XCDS)
+    tiles = -(-max_seqlen_kv // BLOCK_N)
+    if num_seqs == 1 and max_seqlen_kv <= max_seqlen_q:
+        return _plan_no_prefix(num_seqs, max_seqlen_q, tiles, cus)
+    best, best_cost = 1, None
+    for s in SPLITS:
+        if s > 1 and tiles // s < _MIN_TILES_PER_SPLIT:
+            break
+        full, rem = divmod(blocks * s, per_xcd)
+        rounds = full * _BUSY_TILE_TIME[-1][1] + (_tile_time(rem / per_xcd) if rem else 0.0)
+        cost = rounds * (_FIXED_TILES + -(-tiles // s)) + (_SPLIT_COST if s > 1 else 0.0) + _PER_SPLIT_COST * s
+        if best_cost is None or cost < best_cost:
+            best, best_cost = s, cost
+    return best
 
 
 def workspace_elems(num_seqs: int, max_seqlen_q: int, splits: int) -> int:
@@ -79,7 +123,7 @@ def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q
     assert new_kv == (v_new is not None), "k_new and v_new go together"
     num_seqs = block_table.shape[0]
     if splits is None:
-        splits = plan_splits(num_seqs, max_seqlen_q, max_seqlen_kv, _cu_count(q.device.index))
+        splits = plan_splits(num_seqs, max_seqlen_q, max_seqlen_kv, _cu_count(q.device.index), q.shape[0])
     mod = _module(splits, new_kv)
     if splits > 1:
         n = workspace_elems(num_seqs, max_seqlen_q, splits)
