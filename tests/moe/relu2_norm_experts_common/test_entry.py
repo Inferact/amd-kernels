@@ -108,5 +108,10 @@ def test_expert_parallel_reasons():
     assert relu2_norm_expert_parallel_blocker(0, 8, None, None, **kw) is None
     assert "no kernel for ranks=3" in relu2_norm_expert_parallel_blocker(0, 3, None, None, **kw)
     assert "experts per rank" in relu2_norm_expert_parallel_blocker(0, 8, None, None, experts_per_rank=64, **kw)
-    assert "tokens per rank above" in relu2_norm_expert_parallel_blocker(0, 8, None, None, max_tokens=1 << 20, **kw)
+    for world, epr, limit in ((8, 32, 2048), (8, 33, 1024), (4, 32, 1024), (2, 32, 1024)):
+        args = (0, world, None, None)
+        assert relu2_norm_expert_parallel_blocker(*args, **kw, experts_per_rank=epr, max_tokens=limit) is None
+        reason = prepare_relu2_norm_expert_parallel(*args, **kw, experts_per_rank=epr, max_tokens=limit + 1)
+        assert f"tokens per rank above {limit}" in reason
+    assert "negative" in prepare_relu2_norm_expert_parallel(0, 8, None, None, max_tokens=-1, **kw)
     assert "no kernel for ranks=3" in prepare_relu2_norm_expert_parallel(0, 3, None, None, **kw)

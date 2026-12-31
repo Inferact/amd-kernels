@@ -16,6 +16,7 @@ from amd_kernels.common.tensor_shim import _run_compiled
 from .kernel import (CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile_fused, max_blocks, pool_layout)
 
 MAX_TOKENS = TM
+PREFILL_TOKENS = 2 * TM
 ND = 128  # dispatch workgroups per rank
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weights for an expert with several blocks, waves per
@@ -26,7 +27,7 @@ DISPATCH = (
     (48, (16, 4, 3, 2, 0, 256, 4, 0, False, 4, 512)),
     (160, (32, 1, 3, 4, 3, 256, 4, 3, True, 4, 256)),
     (192, (32, 1, 3, 4, 3, 256, 4, 3, True, 4, 512)),
-    (MAX_TOKENS, (64, 1, 2, 4, 4, 256, 3, 6, True, 8, 256)),
+    (PREFILL_TOKENS, (64, 1, 2, 4, 4, 256, 3, 6, True, 8, 256)),
 )
 # Cross-rank wire-protocol invariant: each producer rank's GEMM2 writes H // tn2 square-sum partials per token into
 # the owner's inbox, and the owner's _reduce_tile reads H // tn2 partials using its own tier's tn2. Ranks with unequal
@@ -35,7 +36,11 @@ assert len({cfg[5] for _, cfg in DISPATCH}) == 1
 # w2 in the row layout (``ExpertWeights.w2_rows``): the same tiers; the weights share the GEMM2 activation ring's stages
 # (an own 4-stage ring on the bm-16 tiers), so its stage count also sizes the weight ring's LDS.
 # Last tier 4 stages, not 6: 0.8 % faster at T 1024 and 48 KiB less LDS (benchmark_experts.py --w2-rows on).
-DISPATCH_W2R = DISPATCH[:-1] + ((MAX_TOKENS, DISPATCH[-1][1][:7] + (4,) + DISPATCH[-1][1][8:]),)
+DISPATCH_W2R = DISPATCH[:-1] + ((PREFILL_TOKENS, DISPATCH[-1][1][:7] + (4,) + DISPATCH[-1][1][8:]),)
+
+
+def token_limit(world: int, epr: int) -> int:
+    return PREFILL_TOKENS if world == 8 and epr == E else MAX_TOKENS
 
 
 def sized_tokens(m: int, rows_hint=None) -> int:
@@ -44,7 +49,7 @@ def sized_tokens(m: int, rows_hint=None) -> int:
     from 9 tokens the 32-row tier (bm 32, 160) is no slower than the 16-row one when routing is uniform and 25 % faster
     when it is not (T 16 hot 155 us against 206); from 49 tokens the 8-wave 64-row tier costs 3 % uniform and saves 6 %
     (zipf) and 25 % (hot)."""
-    s = max(m, min(2 * m, 448), min(rows_hint or 0, MAX_TOKENS), 1)
+    s = max(m, min(2 * m, 448), min(rows_hint or 0, PREFILL_TOKENS), 1)
     if m > 8:
         s = max(s, DISPATCH[3][0])
     if m > 48:
@@ -146,25 +151,33 @@ def _exchange(obj, rank: int, world: int, group) -> list:
 class ExpertParallel:
     """One rank's pool, control words and scratch (a collective: every rank of the group creates it, before graph
     capture). One per process serves every layer; two calls must not run concurrently on one device. Rank ``r`` owns
-    the global experts ``epr * r`` .. ``epr * r + epr - 1``."""
+    the global experts ``epr * r`` .. ``epr * r + epr - 1``. All ranks must request the same capacity. A
+    ``max_tokens`` above 1024 selects the 2048-row arena for every call, including calls on idle ranks."""
 
-    def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E):
+    def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
+                 max_tokens: int = MAX_TOKENS):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
-        self.layout = pool_layout(world, epr)
+        if not 0 <= max_tokens <= token_limit(world, epr):
+            raise ValueError(f"unsupported capacity {max_tokens} for {world} ranks with {epr} experts per rank")
+        self.max_tokens = PREFILL_TOKENS if max_tokens > MAX_TOKENS else MAX_TOKENS
+        self.layout = pool_layout(world, epr, self.max_tokens)
         ptr, handle = _alloc_pool(self.layout["total"], device)
         ctl_ptr, ctl_handle = ops.allocate_shared_buffer_and_handle(CTL_BYTES)
         with torch.cuda.device(device):
             rc = _hip().hipMemset(ctypes.c_void_p(ctl_ptr), 0, CTL_BYTES)
         assert rc == 0, f"hipMemset(ctl) failed: {rc}"
-        peers = _exchange((handle, ctl_handle), rank, world, group)
-        pools = [ptr if r == rank else _open_pool(h, device) for r, (h, _) in enumerate(peers)]
-        ctls = [ctl_ptr if r == rank else ops.open_mem_handle(h) for r, (_, h) in enumerate(peers)]
+        peers = _exchange((handle, ctl_handle, self.max_tokens, epr), rank, world, group)
+        if any((capacity, n) != (self.max_tokens, epr) for _, _, capacity, n in peers):
+            raise ValueError("all ranks must use the same fused EP arena layout")
+        pools = [ptr if r == rank else _open_pool(h, device) for r, (h, _, _, _) in enumerate(peers)]
+        ctls = [ctl_ptr if r == rank else ops.open_mem_handle(h) for r, (_, h, _, _) in enumerate(peers)]
         self.pool_addrs = pools + [0] * (8 - world)
         self.ctl_addrs = ctls + [0] * (8 - world)
         self.loc = torch.zeros(24576, dtype=torch.int32, device=device)
-        self.ready = torch.zeros((max_blocks(world, 16, epr) + 1) * READY_STRIDE // 4, dtype=torch.int32, device=device)
-        rows = max_blocks(world, 128, epr) * 128
+        words = (max_blocks(world, 16, epr, self.max_tokens) + 1) * READY_STRIDE // 4
+        self.ready = torch.zeros(words, dtype=torch.int32, device=device)
+        rows = max_blocks(world, 128, epr, self.max_tokens) * 128
         self.q = torch.empty(rows * I, dtype=torch.uint8, device=device)
         self.s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=device)
         self._rows = rows
@@ -203,7 +216,9 @@ class ExpertParallel:
         ``reference.ep_reference`` with ``fp8_return``); every rank of a call passes the same value. ``w.w2_rows``:
         w2's codes in the row layout (the same output bits as the shuffled layout)."""
         m = x.shape[0]
-        assert 0 <= m <= MAX_TOKENS and x.shape[1] == H
+        if m > self.max_tokens:
+            raise ValueError(f"{m} rows exceed this rank's fused EP capacity of {self.max_tokens}")
+        assert x.shape[1] == H
         dev = x.device
         w2r = bool(getattr(w, "w2_rows", False))  # this class or the experts package's ``ExpertWeights``
         bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, nw = config_for(sized_tokens(m, rows_hint), w2r)
@@ -217,7 +232,7 @@ class ExpertParallel:
         assert norm_scale.shape == (self.epr * self.world, H) and norm_scale.dtype == torch.float32
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, fp8_ret=fp8_return,
-                           w2r=int(w2r))
+                           w2r=int(w2r), tm=self.max_tokens)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w1.view(-1),
                       w.w1_scale.view(-1), self.q, self.s, w.w2.view(-1), w.w2_scale.view(-1), out,
                       norm_scale.contiguous().view(-1), self.loc, self.ready, self.rank, m, self._rows,

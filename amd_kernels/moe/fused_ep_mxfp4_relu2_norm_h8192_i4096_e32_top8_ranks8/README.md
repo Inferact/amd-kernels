@@ -11,17 +11,18 @@ token's 8 slots in slot order (fp32, one rounding). Out: bf16 `[rows, 8192]`. We
 `shuffle_weight_a16w4` / `shuffle_scale_a16w4` layouts with `gate_up=False`, or w2's codes in the row layout of
 `moe/mxfp4_relu2_norm_h8192_i4096_e32_top8` (`ExpertWeights.w2_rows`, same output bits); `norm_scale` is the
 `[epr * world, 8192]` FP32 table of every rank's experts. No output atomics, bitwise repeatable, graph capturable.
-Per-rank row counts may differ (0 = idle rank .. 1024); `topk_ids` are physical rank-major ids (-1 pads contribute
-zero). Contract: `reference.py` over all ranks (cosine >= 0.99999, each row >= 0.9999). Protocol and assumptions as
-`moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8`: one `epr` for all ranks, one node, one call in flight per device,
-every rank calls every layer.
+Ranks can have different row counts, including zero. Each token's valid physical expert IDs are distinct and
+rank-major. Padding IDs (-1) contribute zero. The `reference.py` contract is cosine >= 0.99999 overall and >= 0.9999
+per nonzero row. Use the same capacity and expert count on all ranks on one node. Each rank calls every layer,
+with one call in flight per device.
 
 ## Entry points
 
 - `ExpertWeights.from_row_major` / `ExpertWeights.from_shuffled`: one layer's local experts in the kernel layouts
   (once, before graph capture), or views of tensors already in them.
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective, created before capture, one per
-  process for every layer); calling it runs the layer on the rank's bf16 or MXFP8 rows.
+  process for every layer). Capacity defaults to 1,024 rows per rank. With 8 ranks and 32 experts each,
+  `max_tokens=2048` selects a 2,048-row pool on every rank (+463 MiB per rank including scratch).
 - `ExpertParallel.warm_up`: compiles every token-count tier (a collective, before capture).
 
 `host.DISPATCH` / `host.sized_tokens` pick the tile tier by token count; `rows_hint` sizes the tiles for a larger
@@ -54,7 +55,6 @@ and zipf): -0.2..+1.0% a call at T 1024, +0.3..+1.1% at 384, +0.2..+2.1% at 138,
 python3 -m pytest tests/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/benchmark_experts.py --baseline
+PYTHONPATH=. torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/benchmark_prefill.py
 PYTHONPATH=. torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/sweep_dispatch.py
 ```
-
-Needs 8 GPUs (one process per GPU through `tests/multi_gpu8.py`); the test takes 50 s warm.
