@@ -47,6 +47,14 @@ def sized_tokens(m: int, rows_hint=None) -> int:
 
 # blocks of this many rows (the 128-row tier, from 513 sized tokens) return MXFP8 rows in a pool with fp8_return
 FP8_RETURN_BM = 128
+# and 64-row calls sized for this many tokens or more (8 ranks, epr 49, MXFP4 rows): sized 512 -5..-11 us, 240-480 +-1
+FP8_RETURN_FROM = 511
+
+
+def _mxfp8_return(bm: int, n_tokens: int) -> bool:
+    """Whether a call of ``bm``-row blocks sized for ``n_tokens`` returns its routed rows as MXFP8 (a pool with
+    ``fp8_return``; the combine reads MXFP8 only when every rank's call does)."""
+    return bm >= FP8_RETURN_BM or (bm == 64 and n_tokens >= FP8_RETURN_FROM)
 
 # with mixed_blocks, 64-row MXFP4 calls run mixed blocks from here (8 ranks, epr 49): -5..-12 us under the decode
 # popularity at 336-512 tokens per rank, -60..-180 hot; +2..+11 uniform / Zipf 1.2 at 288-432 (hence an option)
@@ -236,8 +244,9 @@ class ExpertParallel:
     the global experts ``48 r`` .. ``48 r + 47``. ``shared_expert``: calls may also run the layer's shared expert
     (weights with ``ExpertWeights.shared_expert``, at most ``NE_MAX - 1`` local experts); the pool then holds one more
     inbox row per token in every call and takes MXFP8 rows only. ``fp8_return`` (experimental, the same on every rank):
-    calls in the 128-row tier return the routed rows as MXFP8 (``reference.ep_reference(mxfp8_return=True)``); the
-    pool then holds an MXFP8 inbox too. ``fp4_dispatch`` (experimental, the same on every rank): calls with a
+    calls in the 128-row tier, and 64-row calls from ``FP8_RETURN_FROM`` sized tokens, return the routed rows as MXFP8
+    (``reference.ep_reference(mxfp8_return=True)``); the pool then holds an MXFP8 inbox too. ``fp4_dispatch``
+    (experimental, the same on every rank): calls with a
     ``rows_hint`` above ``FP4_DISPATCH_HINT`` send the routed rows as MXFP4, quantized from the input
     (``reference.ep_reference(mxfp4_dispatch=True)``); the shared expert keeps the MXFP8 rows. Every rank must pass
     the same ``rows_hint`` to a call: ranks on both sides of the bound would read each other's rows in the wrong
@@ -300,9 +309,10 @@ class ExpertParallel:
         for hint in hints:
             for m in range(1, MAX_TOKENS + 1):  # a tier the shared bound splits is warmed with and without it
                 a4 = self.fp4_dispatch and _fp4_call(hint)
-                first.setdefault((config_for(sized_tokens(m, hint)),
-                                  self.shared_expert and self.runs_shared_expert(w, m, hint),
-                                  a4, self.mixed_blocks and _mix_call(sized_tokens(m, hint), a4)), (m, hint))
+                s = sized_tokens(m, hint)
+                first.setdefault((config_for(s), self.shared_expert and self.runs_shared_expert(w, m, hint), a4,
+                                  self.mixed_blocks and _mix_call(s, a4),
+                                  self.fp8_return and _mxfp8_return(config_for(s)[0], s)), (m, hint))
         for m, hint in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
@@ -346,12 +356,12 @@ class ExpertParallel:
             kwargs["shared_expert"] = True
             if self.shared_split and bm > SHARED_MAX_BM:  # (smaller shared blocks than the launch's)
                 kwargs["shared_split"] = True
-        if self.fp8_return and bm >= FP8_RETURN_BM:
+        if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
         if self.fp4_dispatch and _fp4_call(rows_hint):
             assert bm >= 64
             kwargs["a4"] = True
-            if self.mixed_blocks and _mix_call(sized, True) and "retfp8" not in kwargs:
+            if self.mixed_blocks and _mix_call(sized, True):
                 kwargs["mix"] = True
         if self.early_claims and bm == 64:
             kwargs["early_claims"] = True

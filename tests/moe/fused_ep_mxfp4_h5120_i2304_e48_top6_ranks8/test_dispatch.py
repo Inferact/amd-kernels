@@ -85,12 +85,18 @@ def test_fp8_return_bm_is_the_128_row_tier():
 
 
 @pytest.mark.parametrize("shared_expert", (False, True))
-def test_fp8_return_in_the_128_row_tier(compiled, shared_expert):
-    on, off = _pool(shared_expert=shared_expert, fp8_return=True), _pool(shared_expert=shared_expert)
+@pytest.mark.parametrize("fp4_dispatch", (False, True))
+def test_fp8_return_calls(compiled, shared_expert, fp4_dispatch):
+    # the 128-row tier, and 64-row calls sized for FP8_RETURN_FROM tokens or more (with MXFP4 or MXFP8 rows)
+    opts = {"shared_expert": shared_expert, "fp4_dispatch": fp4_dispatch}
+    on, off = _pool(fp8_return=True, **opts), _pool(**opts)
     for m, hint in itertools.product(EDGES, HINTS):
-        bm = host.config_for(host.sized_tokens(m, hint))[0]
-        assert _call(compiled, on, m, hint).get("retfp8", False) == (bm == 128), (m, hint)
+        sized = host.sized_tokens(m, hint)
+        bm = host.config_for(sized)[0]
+        want = bm == 128 or (bm == 64 and sized >= host.FP8_RETURN_FROM)
+        assert _call(compiled, on, m, hint).get("retfp8", False) == want, (m, hint)
         assert "retfp8" not in _call(compiled, off, m, hint), (m, hint)
+    assert _call(compiled, on, 1, 511).get("retfp8") and "retfp8" not in _call(compiled, on, 1, 510)
 
 
 def test_fp4_dispatch_hint_is_a_tier_edge():

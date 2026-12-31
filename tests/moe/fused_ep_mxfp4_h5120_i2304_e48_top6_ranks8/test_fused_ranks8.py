@@ -311,7 +311,8 @@ def fp8_return_worker(rank, errors, cases, graph_counts, shared_expert=True, bf1
             if not k:
                 continue
             sel = torch.cat([torch.arange(k), torch.arange(max(k, m - k), m)]).to(dev)
-            f8 = min(host.sized_tokens(c, hint) for c in counts) > host.DISPATCH[-2][0]
+            f8 = all(host._mxfp8_return(host.config_for(host.sized_tokens(c, hint))[0], host.sized_tokens(c, hint))
+                     for c in counts)
             want = ref.ep_reference(codes[sel], scales[sel], raws, tw[sel], ids[sel], shared, mxfp8_return=f8)
             cos, row = _cos(out[sel], want)
             lo, lo_row = (0.99995, 0.9995) if f8 else (0.99999, 0.9999)
@@ -344,15 +345,19 @@ def fp8_return_worker(rank, errors, cases, graph_counts, shared_expert=True, bf1
 
 def test_ranks8_fp8_return():
     # the 128-row tier with the group's hint (uniform, all-to-rank-0, skewed, 1024 tokens), the ranks' own counts
-    # (tiers differ: the call returns bf16), and a call below the tier
+    # (tiers differ: the call returns bf16), a call below the tier, and the 64-row tier sized for 512 tokens (MXFP8
+    # return) and for 510 (bf16 return)
     cases = [("uniform", [768] * WORLD, True), ("hot", [600, 0, 5, 300, 64, 1, 128, 33], True),
              ("skew", [1024] * WORLD, True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
-             ("skew", [600, 3, 64, 0, 200, 448, 17, 96], False), ("uniform", [96] * WORLD, True)]
+             ("skew", [600, 3, 64, 0, 200, 448, 17, 96], False), ("uniform", [96] * WORLD, True),
+             ("skew", [432] * WORLD, True), ("uniform", [255] * WORLD, True)]
     run_on_8_gpus(fp8_return_worker, cases, [768, 600, 0, 7, 200, 48, 513, 96], timeout=1800)
 
 
+# the 128-row tier, the 64-row tier sized for 512 tokens (MXFP8 return without MXFP4 rows), ranks in different tiers
 FP8_RETURN_ROUTED = [("uniform", [768] * WORLD, True), ("hot", [600, 0, 5, 300, 64, 1, 128, 33], True),
-                     ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False), ("uniform", [96] * WORLD, True)]
+                     ("skew", [432] * WORLD, True), ("uniform", [700, 513, 1, 0, 520, 900, 17, 96], False),
+                     ("uniform", [96] * WORLD, True)]
 
 
 def test_ranks8_fp8_return_routed():
@@ -414,7 +419,8 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
             ids, tw, x, codes, scales = ids[:m], tw[:m], x[:m], codes[:m], scales[:m]
             hint = max(counts) if hinted else None
             a4 = host._fp4_call(hint)
-            f8 = fp8_return and min(host.sized_tokens(c, hint) for c in counts) > host.DISPATCH[-2][0]
+            f8 = fp8_return and all(host._mxfp8_return(host.config_for(host.sized_tokens(c, hint))[0],
+                                                       host.sized_tokens(c, hint)) for c in counts)
             for bf16 in (False,) if shared_expert else (False, True):
                 args = (x, None) if bf16 else (codes, scales)
                 out = ep(*args, w, tw, ids, rows_hint=hint)
@@ -543,10 +549,14 @@ def threshold_worker(rank, errors, cases, name, keyword, options):
 
 
 def test_ranks8_mixed_blocks_bitwise():
-    # 64-row calls sized for 511-512 tokens on every rank (several 64-row blocks per hot expert), with the shared expert
+    # 64-row calls sized for 511-512 tokens on every rank (several 64-row blocks per hot expert), with the shared
+    # expert, also with the MXFP8 return (test_ranks8_fp4_dispatch_fp8_return checks those unmixed calls against the
+    # reference)
     cases = [("skew", [432] * WORLD), ("hot", [511, 0, 5, 300, 64, 1, 128, 33]), ("uniform", [512] * WORLD)]
-    run_on_8_gpus(threshold_worker, cases, "MIX_FROM", "mix",
-                  {"shared_expert": True, "fp4_dispatch": True, "mixed_blocks": True}, timeout=1800)
+    for f8 in (False, True):
+        run_on_8_gpus(threshold_worker, cases, "MIX_FROM", "mix",
+                      {"shared_expert": True, "fp4_dispatch": True, "mixed_blocks": True, "fp8_return": f8},
+                      timeout=1800)
 
 
 def _seed_epoch(ep, calls):

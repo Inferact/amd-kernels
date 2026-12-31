@@ -55,7 +55,8 @@ rank receives every route (the benchmark's hot routing). A pool with the shared 
 (``nslot``) in every call, also in a call that does not run it (its routed rows keep their places, row 6 is not read),
 so the ranks need not agree on which calls run it.
 
-MXFP8 return (``compile_fused(retfp8=True)``, the 128-row tier of ``ExpertParallel(fp8_return=True)``): a GEMM2 tile
+MXFP8 return (``compile_fused(retfp8=True)``, the calls of ``ExpertParallel(fp8_return=True)`` in the 128-row tier and
+the 64-row calls from ``host.FP8_RETURN_FROM`` sized tokens): a GEMM2 tile
 quantizes its route-weighted bf16 rows to MXFP8 (e4m3 with one e8m0 per 32 columns, from four lanes' amax) and returns
 8 code bytes per lane into the ``slots8`` inbox of the token's rank (the e8m0 bytes of 128 columns from the first lane
 of 16): 5280 instead of 10240 bytes per row over xGMI. The launch's dispatch stores its tag ``2 ep + 1`` into
@@ -93,7 +94,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import arith, llvm, scf
+from flydsl._mlir.dialects import arith, llvm, rocdl, scf
 from flydsl.compiler.mlir_utils import convert_to_mlir_attr
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.rocdl.experimental import sched_vgpr
@@ -485,6 +486,11 @@ def _retire_fin_for(world):
     return retire
 
 
+def _dpp(v, ctrl):
+    """The i32 ``v`` of the lane that DPP ``ctrl`` selects (0 outside the row): a VALU move, no LDS round trip."""
+    return fx.Int32(rocdl.update_dpp(T.i32, llvm.mlir_undef(T.i32), fx.as_ir_value(fx.Int32(v)), ctrl, 0xF, 0xF, True))
+
+
 @functools.cache
 def _send_mxfp8_for(world, epr, tn, nslot):
     """``send(d0, d1, d2, d3, src, tok, slot, do, f8, pools, nb, col, tx)``: the 8 bf16 columns ``nb * tn + col``
@@ -504,15 +510,16 @@ def _send_mxfp8_for(world, epr, tn, nslot):
         for j in range_constexpr(1, 8):
             z = fx.math.absf(f[j])
             amax = (amax > z).select(amax, z)
-        for o in (1, 2):
-            z = amax.shuffle_xor(o, 64)
+        for ctrl in (0xB1, 0x4E):  # quad_perm [1, 0, 3, 2] / [2, 3, 0, 1]: the lane xor 1 / xor 2
+            z = _dpp(amax.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
             amax = (amax > z).select(amax, z)
         e = _e8m0(amax)
         scale = (e << 23).bitcast(fx.Float32)
         cw = [_fp8(_fp8(fx.Int32(0), f[4 * q], f[4 * q + 1], scale, False), f[4 * q + 2], f[4 * q + 3], scale, True)
               for q in range_constexpr(2)]
-        sw = ((e & 255) | ((e.shuffle_xor(4, 64) & 255) << 8) | ((e.shuffle_xor(8, 64) & 255) << 16)
-              | ((e.shuffle_xor(12, 64) & 255) << 24))
+        # row_shl 4 / 8 / 12: the first lane of 16 (the one that stores the word) reads lanes 4, 8, 12
+        sw = ((e & 255) | ((_dpp(e, 0x104) & 255) << 8) | ((_dpp(e, 0x108) & 255) << 16)
+              | ((_dpp(e, 0x10C) & 255) << 24))
         pool = _sel(pools, src)
         r8 = fx.Int64(tok) * TOPK + fx.Int64(slot)
         if do & f8:
@@ -1499,7 +1506,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     r8 = {"retfp8": True} if retfp8 else {}
     a4k = {"a4": True} if a4 else {}
     nt = 64 * nwv
-    assert not mix or (bm == 64 and a4 and not retfp8)
+    assert not mix or (bm == 64 and a4)
     tl = {"tid_lim": MIX_TID} if mix else {}
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot,
                                 shared=shared_expert, **a4k, **tl)
@@ -1530,7 +1537,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g1b, tn1b, lds1b = _gemm1_tile(world=world, epr=epr, kw=mc["kw"], pf=mc["pf1"], bm=128, ni=mc["ni"],
                                        nbuf=mc["nb1"], nwv=nwv, hot=hot, shared=shared_expert, **a4k)
         g2b, lds2b = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=128, pf=mc["pf2"], nbuf=mc["nb2"], signal=c1, hot=hot,
-                                 nwv=nwv, shared=shared_expert, nslot=nslot)
+                                 nwv=nwv, shared=shared_expert, nslot=nslot, **r8)
         assert tn1b == tn1 and nwv == 8
     lk = {"late_from": TM + 1} if early_claims else {}
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8, **a4k, **lk)
