@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+import json
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import mhc_post_pre_rmsnorm, pack_gate_weight, warmup_mhc_post_pre_rmsnorm
-from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.host import CHUNKS, _config
+from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120 import host
+from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.host import _coalesced_config, _config
 from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.reference import (
     dequantize_mxfp8,
     mhc_post_pre_rmsnorm_reference,
@@ -135,34 +141,141 @@ def test_post_aux_repeat(m):
 @pytest.mark.parametrize("aux", (False, True))
 @pytest.mark.parametrize("m", (512, 720))
 def test_nopost_ident_repeat_large_m(m, aux):
-    """Without a pre_mix (collapse is stream 0) the no-post call repeats in every tier, and mhc_common serves it: the
-    #77 guard keys on a carried (non-None) pre_mix only."""
-    from amd_kernels.norm import mhc_post_pre_rmsnorm_blocker
-
-    reason = mhc_post_pre_rmsnorm_blocker(torch.empty(m, 4, H, dtype=torch.bfloat16, device="meta"), aux_mean=aux)
-    assert reason is None or "#77" not in reason
+    """Without a pre_mix (collapse is stream 0) the no-post call stays on ``kernel.py`` and repeats in every tier."""
     assert _repeats(m, pre=False, aux_mean=aux)
 
 
-def test_nopost_pre_limit_is_the_one_chunk_tier_edge():
-    """mhc_common's row limit for the no-post call with a carried pre gate is the last row count of the tiers with one
-    chunk per wave."""
-    from amd_kernels.norm.mhc_common.host import _NOPOST_PRE_MAX_ROWS as limit
-
-    def chunks_per_wave(m):
-        _, ks, waves = _config(m)
-        return CHUNKS // ks // waves
-
-    assert all(chunks_per_wave(m) == 1 for m in range(1, limit + 1)) and chunks_per_wave(limit + 1) > 1
-
-
-@pytest.mark.xfail(strict=True, reason="known defect: without the post-mix, the seam with a carried pre gate does not "
-                                       "repeat in the tiers with 4-5 chunks per wave; mhc_common declines that call "
-                                       "there (_NOPOST_PRE_MAX_ROWS)")
 @pytest.mark.parametrize("aux", (False, True))
-@pytest.mark.parametrize("m", (512, 576, 720))
-def test_nopost_pre_repeat_kernel_large_m(m, aux):
+@pytest.mark.parametrize("m", (385, 512, 576, 720, 1024))
+def test_nopost_pre_repeat_large_m(m, aux):
+    """The no-post call with a carried pre gate repeats bitwise above 384 rows too (``kernel_coalesced``)."""
     assert _repeats(m, aux_mean=aux)
+
+
+@pytest.mark.parametrize("aux", (False, True))
+@pytest.mark.parametrize("quant", (False, True))
+@pytest.mark.parametrize("post", (False, True))
+@pytest.mark.parametrize("m", (289, 300, 400, 719, 1000, 1025, 2000))
+def test_coalesced_variants(m, post, quant, aux):
+    d = make(m, post=post)
+    out = run(d, quant=quant, aux_mean=aux)
+    check(d, out, quant)
+    if not post:
+        assert out[0] is d["residual"]
+    if aux:
+        assert cos(out[-1], out[0].float().mean(1)) >= 0.99999
+    assert same(out, run(d, quant=quant, aux_mean=aux))
+
+
+@pytest.mark.parametrize("m,post", ((289, True), (384, True), (400, True), (720, True), (1100, True), (289, False),
+                                    (384, False)))
+def test_coalesced_against_split_layout(m, post, monkeypatch):
+    """Against ``kernel.py`` at the same rows (without the post-mix only up to 384 rows, where it repeats): the new
+    residual and the MXFP8 scales bitwise, the gates within 3e-6, the layer input within one bf16 ulp (its rstd sums
+    the splits' partials in another order)."""
+    d = make(m, post=post)
+    got = run(d, quant=True)
+    monkeypatch.setattr(host, "_coalesced_config", lambda m, ident_pre: None)
+    want = run(d, quant=True)
+    assert torch.equal(got[0], want[0]) and torch.equal(got[6], want[6])
+    for g, w in zip(got[1:3] + got[4:5], want[1:3] + want[4:5]):
+        assert (g - w).abs().max() <= 3e-6
+    y, yw = got[3].float(), want[3].float()
+    assert ((y - yw).abs() <= yw.abs() * 2.0 ** -7).all()
+
+
+@pytest.mark.parametrize("post", (False, True))
+@pytest.mark.parametrize("m", (289, 384, 385, 512, 513, 720, 721, 816, 817, 1024, 1025, 2048))
+def test_coalesced_repeat_10(m, post):
+    """Ten repeats bitwise for every (quant, aux_mean) pair, both coalesced configurations (edge 1024 / 1025) and
+    ``_config``'s tier edges above 288 rows."""
+    d = make(m, post=post)
+    for quant in (False, True):
+        for aux in (False, True):
+            out = run(d, quant=quant, aux_mean=aux)
+            for _ in range(10):
+                assert same(run(d, quant=quant, aux_mean=aux), out), (m, post, quant, aux)
+
+
+@pytest.mark.parametrize("post", (False, True))
+@pytest.mark.parametrize("m", (336, 720))
+def test_coalesced_graph_replay(m, post):
+    """The coalesced kernel's block hand-off re-arms itself: graph replays with changed inputs match eager calls."""
+    d = make(m, post=post)
+    run(d, quant=True)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = run(d, quant=True)
+    for i in range(3):
+        fresh = make(m, seed=30 + i, post=post)
+        for k in ("residual", "sublayer_out", "pre_mix"):
+            if k in d:
+                d[k].copy_(fresh[k])
+        eager = run(d, quant=True)
+        for t in out if post else out[1:]:  # without the post-mix out[0] is the residual itself
+            t.view(torch.uint8).fill_(255) if t.dtype in (torch.uint8, torch.float8_e4m3fn) else t.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        assert same(out, eager), i
+
+
+def test_carried_gate_above_288_rows_runs_the_coalesced_kernel(monkeypatch):
+    """Host only (CPU tensors, launches stubbed): the kernel each call compiles, per variant and row count."""
+    keys = []
+    monkeypatch.setattr(host, "_kernel_exe", lambda *k: ("split",) + k)
+    monkeypatch.setattr(host, "_coalesced_exe", lambda *k: ("coalesced",) + k)
+    monkeypatch.setattr(host, "_run_compiled", lambda exe, *a: keys.append(exe))
+    monkeypatch.setattr(host, "_scratch_for", lambda dev, rt: (torch.empty(1), torch.empty(1)))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: None)
+    fn, w = torch.empty(4, host.CHUNKS, 3, 4, 16, 8, dtype=torch.bfloat16), torch.empty(H, dtype=torch.bfloat16)
+    for m in (1, 288, 289, 384, 385, 720, 1024, 4096):
+        for post in (False, True):
+            for ident in (False, True):
+                kw = {} if ident else {"pre_mix": torch.empty(m, 4)}
+                if post:
+                    kw.update(sublayer_out=torch.empty(m, H, dtype=torch.bfloat16), post_mix=torch.empty(m, 4),
+                              comb_mix=torch.empty(m, 16), residual_out=torch.empty(m, 4, H, dtype=torch.bfloat16))
+                host._mhc_post_pre_rmsnorm(torch.empty(m, 4, H, dtype=torch.bfloat16), fn, torch.empty(3),
+                                           torch.empty(24), w, **KW, quant=True, **kw)  # fmt: skip
+                want = (("coalesced", 10, 8 if m <= 1024 else 4, post) if not ident and m > 288
+                        else ("split",) + _config(m) + (post, ident))  # fmt: skip
+                assert keys.pop()[: len(want)] == want, (m, post, ident)
+
+
+def scenario():
+    """A fresh process: after each variant's first call (its warm-up), calls at every tier compile nothing."""
+    from flydsl.compiler.jit_function import MlirCompiler
+
+    from amd_kernels import warm_up
+
+    warm_up.set_auto(True)
+    late, original = [], MlirCompiler.compile
+
+    def spy(*a, **k):
+        if warm_up._current.get() is not None and not warm_up._in_warm_up.get():
+            late.append(1)
+        return original(*a, **k)
+
+    MlirCompiler.compile = spy
+    bad = []
+    for m in (16, 200, 288, 289, 300, 384, 385, 512, 600, 720, 816, 817, 1024, 1025, 2048):
+        for post in (False, True):
+            for pre in (False, True):
+                for aux in (False, True):
+                    before = len(late)
+                    run(make(m, post=post, pre=pre), quant=True, aux_mean=aux)
+                    if len(late) > before:
+                        bad.append((m, post, pre, aux))
+    torch.cuda.synchronize()
+    return {"late": bad, "reported": warm_up.late_compiles()}
+
+
+def test_first_call_warm_up_fresh_process(tmp_path):
+    proc = subprocess.run([sys.executable, "-m", __name__], capture_output=True, text=True, timeout=1800,
+                          env={**os.environ, "FLYDSL_RUNTIME_CACHE_DIR": str(tmp_path / "flydsl")})  # fmt: skip
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["late"] == [] and result["reported"] == 0, result
 
 
 def test_zero_rows_and_partial_block():
@@ -198,6 +311,10 @@ def test_dispatch_grid_within_cus():
         rt, ks, waves = _config(m)
         assert (m // 16 + (m % 16 > 0)) * ks <= 256 or ks == 1
         assert 160 % ks == 0 and (160 // ks) % waves == 0
+        cc = _coalesced_config(m, False)
+        if cc is not None:
+            ks, waves = cc
+            assert 8 * ks <= 128 and H % (256 * ks) == 0 and 16 % waves == 0  # a block waits on 8 * ks workgroups
 
 
 def test_warmup_covers_every_size():
@@ -222,3 +339,7 @@ def test_warmup_covers_every_size():
     finally:
         MlirCompiler.compile = orig
         warm_up.set_auto(False)
+
+
+if __name__ == "__main__":
+    print(json.dumps(scenario()))

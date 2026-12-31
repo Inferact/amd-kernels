@@ -5,8 +5,7 @@
 The mHC seam (post-mix, gates, collapse, RMSNorm, optionally MXFP8 and the streams' mean), its finisher from the post-
 mix GEMM's tile records, and the step-end tail (post-mix, collapse, final RMSNorm), each keyed by (residual streams,
 hidden): (4, 5120). `mhc_post_pre_rmsnorm_blocker` also declines the rows where the caller's other path is faster
-(the seam serves 1-288 rows; the `aux_mean` variant any row count), and the no-post call (no `sublayer_out`) with a
-carried pre gate (a `pre_mix`) above 384 rows, where it does not repeat bitwise. Numerics are the packages'
+(the seam serves 1-384 and 513-720 rows; the `aux_mean` variant any row count). Numerics are the packages'
 `reference.py`.
 
 ## Entry points
