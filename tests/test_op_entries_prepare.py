@@ -175,6 +175,16 @@ def test_prepare_router_and_expert_parallel(monkeypatch):
     assert "without fp4_dispatch" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, fp4_gemm2=True)
     gx = {"epr": 48, "fp4_dispatch": True, "fp4_gemm2": True}
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, fp4_dispatch=True, fp4_gemm2=True)[2] == gx
+    assert "no register MXFP8 return epilogue" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, fp8_return=True,
+                                                                             reg_epilogue=True)
+    ep.host.REG_EPILOGUE = True
+    assert "without fp8_return" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, reg_epilogue=True)
+    assert "no record decode" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, record_decode=True)
+    ep.host.RECORD_DECODE = True
+    rx = {"epr": 48, "fp8_return": True, "reg_epilogue": True, "record_decode": True}
+    assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, fp8_return=True, reg_epilogue=True,
+                                       record_decode=True)[2] == rx
+    assert moe.expert_parallel_blocker(0, 8, "g", "d", **kw, record_decode=True) is None
     assert "no early claims" in moe.prepare_expert_parallel(0, 8, "g", "d", **kw, early_claims=True)
     ep.host.EARLY_CLAIMS = True
     assert moe.prepare_expert_parallel(0, 8, "g", "d", **kw, early_claims=True)[2] == {"epr": 48, "early_claims": True}

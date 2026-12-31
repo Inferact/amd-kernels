@@ -72,6 +72,12 @@ def _tile_major(n_tokens: int) -> bool:
 # with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
 # tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
 FP4_DISPATCH_HINT = DISPATCH[3][0]
+# ExpertParallel(reg_epilogue=True): the register MXFP8 return epilogue, in the 64-row tier (8 ranks, epr 49, the
+# 128-row tier: +9..+25 us hot, +1..+6 Zipf 1.2, with and without fp4_gemm2)
+REG_EPILOGUE = True
+# ExpertParallel(record_decode=True): the one-record item decode, in the 64-row tier (the 128-row tier's calls with
+# the shared expert: +2..+6 us under every routing, +2.0..+2.6 under the decode popularity)
+RECORD_DECODE = True
 # fp4_gemm2: the 128-row tier's GEMM2 ring stages, in the LDS of 3 MXFP8 ones (8 ranks, epr 49: -1 us at 612-720 tokens)
 A4G2_NB2_128 = 6
 
@@ -266,17 +272,22 @@ class ExpertParallel:
     activations never leave the rank). ``shared_split`` (with ``shared_expert``, rank-local): in the 128-row tier the
     shared expert's GEMM2 tiles go to the 8 XCD queues by column tile instead of XCD 0's run
     (``compile_fused(shared_split=True)``; the same outputs): faster under uniform and Zipf routing and the decode
-    popularity, slower when one rank receives every route. ``early_claims`` (rank-local): the 64-row tier's calls claim
-    every record slot at once instead of once the route's rows are acknowledged (``compile_fused(early_claims=True)``;
-    the same outputs): faster under uniform routing, slower under skewed routing. ``mixed_blocks`` (with
-    ``fp4_dispatch``, the same on every rank): the 64-row tier's MXFP4-row calls from ``MIX_FROM`` sized tokens run the
-    routed experts with more than 64 rows in 128-row blocks (``compile_fused(mix=True)``; the same outputs): faster
-    under the model's decode expert popularity, slower under uniform routing."""
+    popularity, slower when one rank receives every route. ``reg_epilogue`` (with ``fp8_return``): the 64-row tier's
+    calls with MXFP4 rows that return MXFP8 rows quantize them from the GEMM2 accumulators and store whole rows
+    (``compile_fused(reg_epi=True)``; the same bytes).
+    ``record_decode`` (the 64-row tier's calls with MXFP4 rows): the work loop decodes an item from one LDS record per
+    expert (``compile_fused(dec_rec=True)``; the same items). Both rank-local, bitwise equal to the default.
+    ``early_claims`` (rank-local): the 64-row tier's calls claim every record slot at once instead of once the route's
+    rows are acknowledged (``compile_fused(early_claims=True)``; the same outputs): faster under uniform routing,
+    slower under skewed routing. ``mixed_blocks`` (with ``fp4_dispatch``, the same on every rank): the 64-row tier's
+    MXFP4-row calls from ``MIX_FROM`` sized tokens run the routed experts with more than 64 rows in 128-row blocks
+    (``compile_fused(mix=True)``; the same outputs): faster under the model's decode expert popularity, slower under
+    uniform routing."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
                  shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
-                 shared_split: bool = False,
-                 fp4_gemm2: bool = False, early_claims: bool = False, mixed_blocks: bool = False):
+                 shared_split: bool = False, fp4_gemm2: bool = False, reg_epilogue: bool = False,
+                 record_decode: bool = False, early_claims: bool = False, mixed_blocks: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         assert fp4_dispatch or not fp4_gemm2, "fp4_gemm2 runs in the calls with MXFP4 rows (fp4_dispatch)"
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
@@ -285,6 +296,8 @@ class ExpertParallel:
         self.fp4_dispatch = fp4_dispatch
         self.fp4_gemm2 = fp4_gemm2
         self.shared_split = shared_split
+        self.reg_epilogue = reg_epilogue
+        self.record_decode = record_decode
         self.early_claims = early_claims
         self.mixed_blocks = mixed_blocks
         self.nslot = TOPK + int(shared_expert)
@@ -374,6 +387,10 @@ class ExpertParallel:
                 kwargs["shared_split"] = True
         if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
+            if self.reg_epilogue and bm == 64 and self.fp4_dispatch and _fp4_call(rows_hint):  # REG_EPILOGUE
+                kwargs["reg_epi"] = True
+        if self.record_decode and bm == 64 and self.fp4_dispatch and _fp4_call(rows_hint):  # RECORD_DECODE
+            kwargs["dec_rec"] = True
         if _tile_major(sized):
             kwargs["tile_major"] = True
         if self.fp4_dispatch and _fp4_call(rows_hint):

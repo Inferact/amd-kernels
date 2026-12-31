@@ -11,7 +11,7 @@ others T / 8; or T (r + 1) / 8). The weights (0.9 GB per rank) are shared by all
 (``w.routed()``) and with the shared expert in the launch (where ``runs_shared_expert`` holds). ``--epr``: local experts
 per rank; ``--fp8-return`` / ``--fp4-dispatch``: an ``ExpertParallel(fp8_return=True)`` /
 ``(fp4_dispatch=True)`` pool (the MXFP4 dispatch needs a rows hint above ``host.FP4_DISPATCH_HINT``: ``--hint``);
-``--fp4-gemm2``: and ``fp4_gemm2``.
+``--fp4-gemm2``: and ``fp4_gemm2``; ``--reg-epilogue`` / ``--record-decode``: and those options.
 """
 import argparse
 import json
@@ -105,6 +105,8 @@ def main():
     parser.add_argument("--fp8-return", action="store_true", help="ExpertParallel(fp8_return=True)")
     parser.add_argument("--fp4-dispatch", action="store_true", help="ExpertParallel(fp4_dispatch=True)")
     parser.add_argument("--fp4-gemm2", action="store_true", help="ExpertParallel(fp4_gemm2=True), with --fp4-dispatch")
+    parser.add_argument("--reg-epilogue", action="store_true", help="ExpertParallel(reg_epilogue=True)")
+    parser.add_argument("--record-decode", action="store_true", help="ExpertParallel(record_decode=True)")
     parser.add_argument("--early-claims", action="store_true", help="ExpertParallel(early_claims=True)")
     parser.add_argument("--mixed-blocks", action="store_true", help="ExpertParallel(mixed_blocks=True)")
     parser.add_argument("--shared-split", action="store_true", help="ExpertParallel(shared_split=True), with --shared")
@@ -120,7 +122,7 @@ def main():
     w = make_weights(rank, dev, args.shared, args.epr)
     ep = ExpertParallel(rank, world, dist.group.WORLD, dev, epr=args.epr, shared_expert=args.shared,
                         fp8_return=args.fp8_return, fp4_dispatch=args.fp4_dispatch, shared_split=args.shared_split,
-                        fp4_gemm2=args.fp4_gemm2,
+                        fp4_gemm2=args.fp4_gemm2, reg_epilogue=args.reg_epilogue, record_decode=args.record_decode,
                         early_claims=args.early_claims, mixed_blocks=args.mixed_blocks)
     args.mxfp8 = args.mxfp8 or args.shared
     scenarios = [(str(t), [t] * world) for t in map(int, args.tokens.split(",")) if t]

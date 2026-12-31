@@ -8,10 +8,13 @@ bound, the routed experts alone above it, also on some ranks only; bf16 rows rej
 (``fp8_return``, with the shared expert, and the routed experts alone on MXFP8 and bf16 rows) against its contract, also
 where the ranks run different tiers; the MXFP4 dispatch (``fp4_dispatch``, with the shared expert and MXFP8 rows, also
 with the MXFP8 return, and without it on bf16 rows) against its contract and its arena rows bit for bit against
-``reference.quantize_mxfp4``; two runs and a CUDA graph replay with new inputs are bitwise identical to the eager run;
-nothing compiles after the warm-up; the MXFP8-return and MXFP4-dispatch control words across the epoch's wrap (seeded
-near 2^31 and 2^32); early record-slot claims (``early_claims``) bit for bit against the late claim. Skipped with fewer
-than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there are: a plumbing check only)."""
+``reference.quantize_mxfp4``; the register MXFP8 return epilogue and the one-record item decode (``reg_epilogue``,
+``record_decode``) bit for bit against the same pool without them, also with only some ranks using them; the mixed
+blocks and the tile-major order bit for bit against the calls without them; two runs and a CUDA graph replay with new
+inputs are bitwise identical to the eager run; nothing compiles after the warm-up; the MXFP8-return and MXFP4-dispatch
+control words across the epoch's wrap (seeded near 2^31 and 2^32); early record-slot claims (``early_claims``) bit for
+bit against the late claim. Skipped with fewer than 8 GPUs (``AKR_OVERSUBSCRIBE=1`` runs the 8 ranks on the GPUs there
+are: a plumbing check only)."""
 
 import ctypes
 
@@ -521,6 +524,90 @@ def test_ranks8_fp4_gemm2_bf16():
 def test_ranks8_fp4_gemm2_64_row_graph():
     run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[4:5], [384, 300, 0, 7, 200, 48, 161, 96], True, False, True,
                   timeout=1800)
+
+
+def options_worker(rank, errors, cases, graph_counts, served):
+    """``ExpertParallel(reg_epilogue=True, record_decode=True)`` bit for bit against the same pool with both off and
+    with only the odd ranks using them (``served``: the shared expert, MXFP8 return, MXFP4 rows and FP4 x FP4 GEMM2,
+    the shared split, early claims and mixed blocks, MXFP8 rows; else MXFP4 rows from MXFP8 and bf16 rows; the options
+    apply in the calls with MXFP4 rows), also a graph replay with new inputs; nothing compiles after the warm-up."""
+    from flydsl.compiler.jit_function import MlirCompiler
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    epr = 49
+    raws = [wl.make_experts(100 + r, dev, epr) for r in range(WORLD)]
+    shared = wl.make_fp8_shared(500 + rank, dev) if served else None
+    w = ExpertWeights.from_row_major(*raws[rank], shared_expert=shared)
+    ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, shared_expert=served, fp8_return=served,
+                        fp4_dispatch=True, fp4_gemm2=served, reg_epilogue=True, record_decode=True,
+                        shared_split=served, early_claims=served, mixed_blocks=served)
+
+    def options(on):
+        ep.reg_epilogue = ep.record_decode = on
+
+    for on in (False, True):
+        options(on)
+        ep.warm_up(w)
+    orig = MlirCompiler.compile
+
+    def unexpected(*a, **kw):
+        raise AssertionError("compile after warm-up")
+
+    MlirCompiler.compile = unexpected
+    try:
+        for ci, (kind, counts, hinted) in enumerate(cases):
+            m = counts[rank]
+            ids, tw = wl.make_routes(max(m, 1), WORLD, kind, 47 * ci + rank, dev, epr)
+            x, codes, scales = wl.make_tokens(max(m, 1), 83 * ci + rank, dev)
+            ids, tw, x, codes, scales = ids[:m], tw[:m], x[:m], codes[:m], scales[:m]
+            hint = max(counts) if hinted else None
+            for bf16 in (False,) if served else (False, True):
+                args = (x, None) if bf16 else (codes, scales)
+                outs = []
+                for on in (False, True, rank % 2 == 1):
+                    options(on)
+                    outs.append(ep(*args, w, tw, ids, rows_hint=hint))
+                torch.cuda.synchronize()
+                tag = f"rank {rank} options case {ci} {kind} counts {counts} hint {hint} {'bf16' if bf16 else 'mxfp8'}"
+                if not torch.equal(outs[1], outs[0]):
+                    errors.append(f"{tag}: differs from the default")
+                if not torch.equal(outs[2], outs[0]):
+                    errors.append(f"{tag}: odd ranks only: differs from the default")
+        m = graph_counts[rank]
+        hint = max(graph_counts)
+        sids, stw = wl.make_routes(max(m, 1), WORLD, "uniform", 9 + rank, dev, epr)
+        _, sc, ss = wl.make_tokens(max(m, 1), 5 + rank, dev)
+        sids, stw, sc, ss = sids[:m], stw[:m], sc[:m], ss[:m]
+        options(True)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            gout = ep(sc, ss, w, stw, sids, rows_hint=hint)
+        for seed in (1, 2):
+            nids, ntw = wl.make_routes(max(m, 1), WORLD, "skew", seed * 10 + rank, dev, epr)
+            _, nc, ns = wl.make_tokens(max(m, 1), seed * 10 + rank, dev)
+            sids.copy_(nids[:m])
+            stw.copy_(ntw[:m])
+            sc.copy_(nc[:m])
+            ss.copy_(ns[:m])
+            g.replay()
+            torch.cuda.synchronize()
+            options(False)
+            eager = ep(sc, ss, w, stw, sids, rows_hint=hint)
+            torch.cuda.synchronize()
+            options(True)
+            if not torch.equal(gout, eager):
+                errors.append(f"rank {rank}: options graph replay {seed} differs from the default eager run")
+    finally:
+        MlirCompiler.compile = orig
+
+
+def test_ranks8_reg_epilogue_record_decode():
+    # the served decode path
+    run_on_8_gpus(options_worker, FP4_CASES, FP4_GRAPH, True, timeout=1800)
+
+
+def test_ranks8_record_decode_bf16():
+    run_on_8_gpus(options_worker, FP4_CASES[:7] + FP4_CASES[8:], FP4_GRAPH, False, timeout=1800)
 
 
 def threshold_worker(rank, errors, cases, name, keyword, options):

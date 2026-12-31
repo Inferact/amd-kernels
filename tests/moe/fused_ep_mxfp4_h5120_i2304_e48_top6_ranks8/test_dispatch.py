@@ -11,7 +11,8 @@ import torch
 from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
 
 EPR = 49
-OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "shared_split", "fp4_gemm2", "early_claims", "mixed_blocks")
+OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "shared_split", "fp4_gemm2", "reg_epilogue", "record_decode",
+           "early_claims", "mixed_blocks")
 # every tier edge (both sides) as a token count and as a rows hint
 EDGES = (0, 1, 2, 3, 8, 9, 48, 49, 80, 81, 159, 160, 161, 255, 256, 257, 510, 511, 512, 513, 640, 1023, 1024)
 HINTS = (None, 8, 9, 48, 49, 160, 161, 255, 256, 510, 511, 512, 513, 768, 1024)
@@ -77,7 +78,7 @@ def _call(compiled, ep, m, hint=None, bf16=False):
 
 def _option_sets():
     sets = [dict(zip(OPTIONS, bits)) for bits in itertools.product((False, True), repeat=len(OPTIONS))]
-    return [o for o in sets if o["fp4_dispatch"] or not o["fp4_gemm2"]]
+    return [o for o in sets if (o["fp4_dispatch"] or not o["fp4_gemm2"]) and (o["fp8_return"] or not o["reg_epilogue"])]
 
 
 def test_fp8_return_bm_is_the_128_row_tier():
@@ -163,6 +164,22 @@ def test_fp4_gemm2_in_the_mxfp4_row_calls(compiled, shared_expert):
         assert kw["nb2"] == want_nb2, (m, hint)
         assert {k: v for k, v in kw.items() if k not in ("a4g2", "nb2")} == {
             k: v for k, v in base.items() if k != "nb2"}, (m, hint)
+
+
+@pytest.mark.parametrize("shared_expert", (False, True))
+@pytest.mark.parametrize("options", ({"fp8_return": True, "fp4_dispatch": True}, {"fp8_return": True},
+                                     {"fp4_dispatch": True, "fp4_gemm2": True}), ids=("f8_f4", "f8", "f4_g2"))
+def test_reg_epilogue_and_record_decode_calls(compiled, shared_expert, options):
+    # reg_epi in the 64-row tier's calls with MXFP4 rows that return MXFP8 rows, dec_rec in the 64-row tier's calls with
+    # MXFP4 rows; every other keyword as without the options
+    on = _pool(shared_expert=shared_expert, reg_epilogue=True, record_decode=True, **options)
+    off = _pool(shared_expert=shared_expert, **options)
+    for m, hint in itertools.product(EDGES, HINTS):
+        kw, base = _call(compiled, on, m, hint), _call(compiled, off, m, hint)
+        reg = base.get("retfp8", False) and base.get("a4", False) and base["bm"] == 64
+        assert kw.get("reg_epi", False) == reg, (m, hint)
+        assert kw.get("dec_rec", False) == (base["bm"] == 64 and base.get("a4", False)), (m, hint)
+        assert {k: v for k, v in kw.items() if k not in ("reg_epi", "dec_rec")} == base, (m, hint)
 
 
 @pytest.mark.parametrize("options", ({}, {"shared_expert": True}, {"shared_expert": True, "fp4_dispatch": True}),
