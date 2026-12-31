@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Expert-parallel host: the per-rank pool and control words mapped on every peer, the token-count dispatch and the
 launch of the fused kernel (``kernel.compile_fused``)."""
+import array
 import ctypes
 import functools
+import os
+import socket
+import uuid
 from dataclasses import dataclass
 
 import torch
@@ -12,7 +16,20 @@ import torch.distributed as dist
 from amd_kernels.common import hip_runtime as ops
 from amd_kernels.common.tensor_shim import _run_compiled
 
-from .kernel import CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile_fused, pool_layout, scratch_sizes
+from .kernel import (
+    CTL_BYTES,
+    E,
+    H,
+    I,
+    LIN_STRIDE,
+    NE_MAX,
+    READY_STRIDE,
+    TM,
+    TOPK,
+    compile_fused,
+    pool_layout,
+    scratch_sizes,
+)
 
 MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
@@ -151,6 +168,24 @@ class _IpcHandle(ctypes.Structure):
     _fields_ = [("reserved", ctypes.c_char * 64)]
 
 
+class _HipMemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _HipMemAllocProp(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("requestedHandleTypes", ctypes.c_int),
+        ("location", _HipMemLocation),
+        ("win32HandleMetaData", ctypes.c_void_p),
+        ("allocFlags", ctypes.c_ubyte * 8),
+    ]
+
+
+class _HipMemAccessDesc(ctypes.Structure):
+    _fields_ = [("location", _HipMemLocation), ("flags", ctypes.c_int)]
+
+
 @functools.cache
 def _hip():
     lib = ops.load_hip_runtime()
@@ -158,6 +193,165 @@ def _hip():
     lib.hipIpcGetMemHandle.argtypes = [ctypes.POINTER(_IpcHandle), ctypes.c_void_p]
     lib.hipIpcOpenMemHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), _IpcHandle, ctypes.c_uint]
     return lib
+
+
+@functools.cache
+def _hip_vmm():
+    lib = _hip()
+    lib.hipMemGetAllocationGranularity.argtypes = [
+        ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(_HipMemAllocProp), ctypes.c_int,
+    ]
+    lib.hipMemAddressReserve.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_ulonglong,
+    ]
+    lib.hipMemAddressFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.hipMemCreate.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.POINTER(_HipMemAllocProp), ctypes.c_ulonglong,
+    ]
+    lib.hipMemRelease.argtypes = [ctypes.c_void_p]
+    lib.hipMemExportToShareableHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_ulonglong]
+    lib.hipMemImportFromShareableHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_int]
+    lib.hipMemMap.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_ulonglong,
+    ]
+    lib.hipMemUnmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.hipMemSetAccess.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(_HipMemAccessDesc), ctypes.c_size_t,
+    ]
+    return lib
+
+
+def _try_alloc_linearized_pools(rank: int, world: int, group, device: torch.device, nbytes: int):
+    """Map all ``world`` ranks' pools into one contiguous ``world * LIN_STRIDE`` VA window via HIP VMM + POSIX FD
+    exchange. Returns ``(pools, handles)`` on success or ``None`` if any rank cannot use VMM (caller falls back to
+    ``hipIpcOpenMemHandle``)."""
+    if nbytes > LIN_STRIDE or world * LIN_STRIDE > (1 << 31):
+        return None
+    dev_id = device.index if device.index is not None else torch.cuda.current_device()
+    base = ctypes.c_void_p()
+    local_h = ctypes.c_void_p()
+    imported: list[ctypes.c_void_p] = []
+    mapped: list[int] = []
+    fds_to_close: list[int] = []
+    ok = True
+    try:
+        hip = _hip_vmm()
+        prop = _HipMemAllocProp()
+        prop.type = 1                  # hipMemAllocationTypePinned
+        prop.requestedHandleTypes = 1  # hipMemHandleTypePosixFileDescriptor
+        prop.location = _HipMemLocation(1, dev_id)  # hipMemLocationTypeDevice
+        gran = ctypes.c_size_t(0)
+        if hip.hipMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), 0) != 0:
+            ok = False
+        elif gran.value == 0 or LIN_STRIDE % gran.value != 0:
+            ok = False
+        else:
+            with torch.cuda.device(device):
+                if hip.hipMemAddressReserve(ctypes.byref(base), world * LIN_STRIDE, gran.value, None, 0) != 0:
+                    ok = False
+                elif hip.hipMemCreate(ctypes.byref(local_h), LIN_STRIDE, ctypes.byref(prop), 0) != 0:
+                    ok = False
+                else:
+                    local_fd = ctypes.c_int(-1)
+                    if hip.hipMemExportToShareableHandle(ctypes.byref(local_fd), local_h, 1, 0) != 0:
+                        ok = False
+                    else:
+                        fds_to_close.append(local_fd.value)
+    except Exception:
+        ok = False
+
+    if not all(_exchange(ok, rank, world, group)):
+        for fd in fds_to_close:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if local_h.value:
+            _hip_vmm().hipMemRelease(local_h)
+        if base.value:
+            _hip_vmm().hipMemAddressFree(base, world * LIN_STRIDE)
+        return None
+
+    tag = _exchange(uuid.uuid4().hex if rank == 0 else "", rank, world, group)[0]
+    sock_addr = f"\0amd_kernels_ep_vmm_{tag}_{rank}"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_addr)
+    srv.listen(world)
+    dist.barrier(group=group)
+
+    peer_fds = {rank: fds_to_close[0]}
+    for r in range(world):
+        if r == rank:
+            for _ in range(world - 1):
+                conn, _ = srv.accept()
+                try:
+                    conn.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fds_to_close[0]]))])
+                finally:
+                    conn.close()
+        else:
+            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cli.connect(f"\0amd_kernels_ep_vmm_{tag}_{r}")
+            try:
+                _, anc, _, _ = cli.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+                fd_arr = array.array("i")
+                for level, ctype, data in anc:
+                    if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
+                        fd_arr.frombytes(data[: fd_arr.itemsize])
+                peer_fds[r] = fd_arr[0]
+                fds_to_close.append(fd_arr[0])
+            finally:
+                cli.close()
+    dist.barrier(group=group)
+    srv.close()
+
+    hip = _hip_vmm()
+    handles: list[ctypes.c_void_p] = []
+    map_ok = True
+    try:
+        with torch.cuda.device(device):
+            for r in range(world):
+                if r == rank:
+                    h = local_h
+                else:
+                    h = ctypes.c_void_p()
+                    if hip.hipMemImportFromShareableHandle(
+                        ctypes.byref(h), ctypes.c_void_p(peer_fds[r]), 1
+                    ) != 0:
+                        map_ok = False
+                        break
+                    imported.append(h)
+                addr = base.value + r * LIN_STRIDE
+                if hip.hipMemMap(ctypes.c_void_p(addr), LIN_STRIDE, 0, h, 0) != 0:
+                    map_ok = False
+                    break
+                mapped.append(addr)
+                handles.append(h)
+            if map_ok:
+                desc = _HipMemAccessDesc(_HipMemLocation(1, dev_id), 3)  # hipMemAccessFlagsProtReadWrite
+                if hip.hipMemSetAccess(base, world * LIN_STRIDE, ctypes.byref(desc), 1) != 0:
+                    map_ok = False
+    except Exception:
+        map_ok = False
+    finally:
+        for fd in fds_to_close:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if not all(_exchange(map_ok, rank, world, group)):
+        for addr in mapped:
+            hip.hipMemUnmap(ctypes.c_void_p(addr), LIN_STRIDE)
+        for h in imported:
+            hip.hipMemRelease(h)
+        if local_h.value:
+            hip.hipMemRelease(local_h)
+        if base.value:
+            hip.hipMemAddressFree(base, world * LIN_STRIDE)
+        return None
+
+    pools = [base.value + r * LIN_STRIDE for r in range(world)]
+    return pools, handles
 
 
 def _alloc_pool(nbytes: int, device: torch.device) -> tuple[int, bytes]:
@@ -207,14 +401,23 @@ class ExpertParallel:
         self.shared_expert = shared_expert
         self.nslot = TOPK + int(shared_expert)
         self.layout = pool_layout(world, epr, self.nslot)
-        ptr, handle = _alloc_pool(self.layout["total"], device)
         ctl_ptr, ctl_handle = ops.allocate_shared_buffer_and_handle(CTL_BYTES)
         with torch.cuda.device(device):
             rc = _hip().hipMemset(ctypes.c_void_p(ctl_ptr), 0, CTL_BYTES)
         assert rc == 0, f"hipMemset(ctl) failed: {rc}"
-        peers = _exchange((handle, ctl_handle), rank, world, group)
-        pools = [ptr if r == rank else _open_pool(h, device) for r, (h, _) in enumerate(peers)]
-        ctls = [ctl_ptr if r == rank else ops.open_mem_handle(h) for r, (_, h) in enumerate(peers)]
+        lin = _try_alloc_linearized_pools(rank, world, group, device, self.layout["total"])
+        if lin is not None:
+            pools, self._vmm_handles = lin
+            self.linearized = True
+            ctl_handles = _exchange(ctl_handle, rank, world, group)
+            ctls = [ctl_ptr if r == rank else ops.open_mem_handle(h) for r, h in enumerate(ctl_handles)]
+        else:
+            self._vmm_handles = None
+            self.linearized = False
+            ptr, handle = _alloc_pool(self.layout["total"], device)
+            peers = _exchange((handle, ctl_handle), rank, world, group)
+            pools = [ptr if r == rank else _open_pool(h, device) for r, (h, _) in enumerate(peers)]
+            ctls = [ctl_ptr if r == rank else ops.open_mem_handle(h) for r, (_, h) in enumerate(peers)]
         self.pool_addrs = pools + [0] * (8 - world)
         self.ctl_addrs = ctls + [0] * (8 - world)
         self.loc = torch.zeros(24576, dtype=torch.int32, device=device)
@@ -279,6 +482,8 @@ class ExpertParallel:
         kwargs = {"nslot": self.nslot} if self.shared_expert else {}
         if sh:
             kwargs["shared_expert"] = True
+        if self.linearized:
+            kwargs["linearized"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w13.view(-1),

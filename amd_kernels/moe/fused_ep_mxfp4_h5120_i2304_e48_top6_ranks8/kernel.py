@@ -80,6 +80,8 @@ CTL_CNT = 0  # control words (uncached memory the peers write): per call parity 
 CTL_ARRIVE = 2 * 64 * CNT_STRIDE  # the dispatch arrival flag of every source rank (64 B apart),
 CTL_FIN = CTL_ARRIVE + 16 * 64  # and its finish counter
 CTL_BYTES = 65536
+LIN_SHIFT = 27               # 128 MiB per rank (8 ranks = 1 GiB < 4 GiB buffer descriptor limit)
+LIN_STRIDE = 1 << LIN_SHIFT
 ARRIVE_GROUPS = 16  # workgroups of the dispatch count themselves in this many groups, the last of each in a final counter
 LOC_EP, LOC_RETIRE, LOC_DONE = 0, 32, 48  # word indices of the local state
 LOC_QH = 2560  # the first-wave work-queue heads of the 8 XCDs (per-XCD queues: the queue heads), 16 words apart
@@ -700,7 +702,8 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, shared=Fals
 
 
 @functools.cache
-def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK):
+def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False, fp8=False, nslot=TOPK,
+                linearized=False):
     """The GEMM2 tile body ``tile(base, mb, ub, nb, expert, j0, js, cnt, multi, live, meta, Q, QS, W, WS, pools, rows,
     ready, done, nblk, ctls, me)`` of block ``mb`` (as in ``_gemm1_tile``) and column tile ``nb``, and its LDS bytes.
     ``signal`` = GEMM1's tiles per block: the tile waits for them at ``ready`` after its weight loads are in flight.
@@ -811,15 +814,23 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                                                        dtype=fx.Int32, mask=j < cnt, cache_modifier=SYS))
 
             epi_w = [meta_word(mi * 16 + l16, 1).bitcast(fx.Float32) for mi in range_constexpr(mr)]
+            if const_expr(linearized):
+                slots_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                    pools[0] + slots_off, num_records_bytes=world * LIN_STRIDE - slots_off)
             epi_dst = []
+            col_e = tx % tpr * 8
             for rr in range_constexpr(bm // rpp):
                 row = rr * rpp + tx // tpr
                 ok = (j0 + row * js) < cnt
                 w0 = meta_word(row, 0)
                 token_row, slot = w0 & 0xFFFFFF, w0.shrui(fx.Int32(24))
                 src = ok.select(token_row // TM, fx.Int32(0))
-                epi_dst.append((ok, _sel(pools, src) + slots_off
-                                + ((fx.Int64(token_row % TM) * nslot + fx.Int64(slot)) * H) * 2))
+                if const_expr(linearized):
+                    epi_dst.append((ok, (src << LIN_SHIFT)
+                                    + ((token_row % TM) * nslot + slot) * (H * 2) + col_e * 2))
+                else:
+                    epi_dst.append((ok, _sel(pools, src) + slots_off
+                                    + ((fx.Int64(token_row % TM) * nslot + fx.Int64(slot)) * H) * 2))
             counter = ready + fx.Int64(mb) * READY_STRIDE
             got = _poll(counter)
             wring = [load_w(k) for k in range_constexpr(pf)]
@@ -898,8 +909,12 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, shared=False,
                 ok, dst = epi_dst[rr]
                 col = tx % tpr * 8
                 v = llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16)
-                if ok:
-                    _store128_sys(dst + (nb * tn + col) * 2, v)
+                if const_expr(linearized):
+                    buffer_ops.buffer_store(Vec(v), slots_rsrc, dst, mask=ok, soffset_bytes=(nb * tn) * 2,
+                                            cache_modifier=SYS, offset_is_bytes=True)
+                else:
+                    if ok:
+                        _store128_sys(dst + (nb * tn + col) * 2, v)
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             retire(counter, H // tn, done, nblk, ctls, me)
@@ -1058,7 +1073,7 @@ ACKED = 1280  # byte offset in the plan region of LDS: per (token, route) the di
 
 
 @functools.cache
-def _dispatch_phase(*, world, epr, nd, nt, quant_in):
+def _dispatch_phase(*, world, epr, nd, nt, quant_in, linearized=False):
     """The dispatch of workgroup ``bid`` (tokens ``bid * tc`` .. of ``tc = ceil(m / nd)``). The last wave claims a
     record slot on the owner of every route of the workgroup's tokens through a remote counter and writes the record
     there (its atomics do not hold up the others); the other waves send each token's fp8 row and e8m0 scales to
@@ -1118,12 +1133,19 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         fx.gpu.barrier()
 
+        if const_expr(linearized):
+            rx_lin = buffer_ops.create_buffer_resource_from_addr(
+                pools[0] + layout["rx"], num_records_bytes=world * LIN_STRIDE - layout["rx"])
+            rxs_lin = buffer_ops.create_buffer_resource_from_addr(
+                pools[0] + layout["rxs"], num_records_bytes=world * LIN_STRIDE - layout["rxs"])
+
         def claim_one():
             dest = eid // epr
             le = eid - dest * epr
             pos = _atomic_sys_add(_sel(ctls, dest) + (CTL_CNT + (par * 64 + le) * CNT_STRIDE), 1)
             rec = (fx.Int64(fx.Uint32(wbits)) << 32) | fx.Int64((me * TM + tok0 + tt) | (k << 24))
-            _store64_sys(_sel(pools, dest) + layout["meta"] + (fx.Int64(le) * (world * TM) + fx.Int64(pos)) * 8, rec)
+            p_dst = pools[0] + (fx.Int64(dest) << LIN_SHIFT) if linearized else _sel(pools, dest)
+            _store64_sys(p_dst + layout["meta"] + (fx.Int64(le) * (world * TM) + fx.Int64(pos)) * 8, rec)
 
         if tx >= pw:
             if ok & (eid >= 0) & (eid < epr * world) & ~late:
@@ -1173,15 +1195,25 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
                             dup = dup | (vld[j] & (dst[j] == dst[kk]))
                         go = vld[kk] & ~dup
                         if go:
-                            dbase = _sel(pools, dst[kk])
-                            rxr = buffer_ops.create_buffer_resource_from_addr(dbase + layout["rx"],
-                                                                              num_records_bytes=world * TM * H)
-                            rsr = buffer_ops.create_buffer_resource_from_addr(dbase + layout["rxs"],
-                                                                              num_records_bytes=world * TM * (H // 32))
-                            for c, okc, code, word in held:
-                                buffer_ops.buffer_store(code, rxr, (row * H + c * 16) // 4, mask=okc, cache_modifier=SYS)
-                                buffer_ops.buffer_store(word, rsr, row * (H // 128) + c // 8, mask=okc & (tx % 8 == 0),
-                                                        cache_modifier=SYS)
+                            if const_expr(linearized):
+                                soff = dst[kk] << LIN_SHIFT
+                                for c, okc, code, word in held:
+                                    buffer_ops.buffer_store(code, rx_lin, (row * H + c * 16) // 4, mask=okc,
+                                                            soffset_bytes=soff, cache_modifier=SYS)
+                                    buffer_ops.buffer_store(word, rxs_lin, row * (H // 128) + c // 8,
+                                                            mask=okc & (tx % 8 == 0), soffset_bytes=soff,
+                                                            cache_modifier=SYS)
+                            else:
+                                dbase = _sel(pools, dst[kk])
+                                rxr = buffer_ops.create_buffer_resource_from_addr(dbase + layout["rx"],
+                                                                                  num_records_bytes=world * TM * H)
+                                rsr = buffer_ops.create_buffer_resource_from_addr(
+                                    dbase + layout["rxs"], num_records_bytes=world * TM * (H // 32))
+                                for c, okc, code, word in held:
+                                    buffer_ops.buffer_store(code, rxr, (row * H + c * 16) // 4, mask=okc,
+                                                            cache_modifier=SYS)
+                                    buffer_ops.buffer_store(word, rsr, row * (H // 128) + c // 8,
+                                                            mask=okc & (tx % 8 == 0), cache_modifier=SYS)
                         if late:
                             # route kk - 1's rows are acknowledged once at most route kk's stores are outstanding;
                             # the wave counts itself for it in LDS. Vector memory instructions complete in issue
@@ -1259,7 +1291,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False):
+                  shared_expert=False, linearized=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
     expert, module docstring)."""
@@ -1269,7 +1301,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                                 shared=shared_expert)
     c1 = I // tn1
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv,
-                           shared=shared_expert, nslot=nslot)
+                           shared=shared_expert, nslot=nslot, linearized=linearized)
     c2 = H // tn2
     # the shared expert's block rows: the launch's, at most SHARED_MAX_BM (a 128-row launch runs 64-row shared blocks)
     sbm = min(bm, SHARED_MAX_BM)
@@ -1286,9 +1318,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         # column tile run on one XCD and share its weights in L2; 2-4 us faster than non-temporal at 576-768 tokens)
         g1e = g1s if early_all else _gemm1_tile(**sh1, early=True)[0]
         g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
-                                 nwv=nwv, shared=True, fp8=True, nslot=nslot)
+                                 nwv=nwv, shared=True, fp8=True, nslot=nslot, linearized=linearized)
         assert tn1s == tn1 and lds1s <= lds1 and lds2s <= lds2
-    dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in)
+    dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, linearized=linearized)
     red = _reduce_tile(world=world, epr=epr, nslot=nslot, shared=shared_expert)
     redw = _reduce_wide(world=world, epr=epr, nt=nt, nw=nw, nslot=nslot, shared=shared_expert)
     layout = pool_layout(world, epr, nslot)
@@ -1299,7 +1331,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     late_pop = bm == 64  # late claim of the own queue's last items (the 128-row tier loses with it)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
-            + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else ""))
+            + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
+            + ("_lin" if linearized else ""))
 
     @fx.struct
     class Shared:
@@ -1322,7 +1355,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         bid = fx.Int32(fx.block_idx.x)
         loc = _tensor_addr(LOC)
         ready = _tensor_addr(READY)
-        pool = _sel(pools, me)
+        pool = pools[0] + (fx.Int64(me) << LIN_SHIFT) if linearized else _sel(pools, me)
         ctl = _sel(ctls, me)
         xcd = _xcc_id()
         qh = loc + (LOC_QH + 16 * xcd) * 4
