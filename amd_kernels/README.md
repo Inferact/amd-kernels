@@ -126,6 +126,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   the same for the 128-expert top-3 draft layers: dispatch, experts, combine in one launch on eight ranks.
 - [`moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8`](moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8/README.md):
   the same for gate-only ReLU² experts with each expert's output RMSNorm in the combine (Amazon Ergo).
+- [`moe/fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8`](moe/fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8/README.md):
+  the same for MXFP8 x MXFP8 SwiGLU experts (GLM-5.4: 32 local experts, top 8, H 6144 I 2048).
 - [`moe/router_sqrtsoftplus_top6_h5120_e384`](moe/router_sqrtsoftplus_top6_h5120_e384/README.md): router: gate GEMM
   and biased sqrt-softplus top-6 of 384 experts.
 - [`moe/router_sqrtsoftplus_top3_h5120_e128`](moe/router_sqrtsoftplus_top3_h5120_e128/README.md): router: gate GEMM
@@ -151,6 +153,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   (`mxfp4_experts`, `expert_parallel`, `prepare_expert_parallel`).
 - [`moe/mxfp4_moe_common`](moe/mxfp4_moe_common/README.md): the MXFP4 MoE entry of the 6144-hidden TP shards
   (`mxfp4_moe`, `prepare_mxfp4_moe_weights`).
+- [`moe/mxfp8_experts_common`](moe/mxfp8_experts_common/README.md): MXFP8 x MXFP8 fused expert-parallel entry
+  (`mxfp8_expert_parallel`, `prepare_mxfp8_expert_parallel`).
 - [`moe/relu2_norm_experts_common`](moe/relu2_norm_experts_common/README.md): gate-only ReLU² MXFP4 routed-expert
   entries with per-expert output RMSNorm (`relu2_norm_experts`, `prepare_relu2_norm_expert_weights`).
 

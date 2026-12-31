@@ -113,6 +113,8 @@ def test_uncovered_keys_decline_with_a_reason():
         moe.prepare_mxfp4_expert_weights(meta(32, 4096, 3584, dtype=U8), None, None, None, 8, tokens=16),
         moe.expert_parallel_blocker(0, 4, None, None, hidden=5120, inter=2304, top_k=6, experts_per_rank=96,
                                     max_tokens=16),
+        moe.mxfp8_expert_parallel_blocker(0, 4, None, None, hidden=6144, inter=2048, top_k=8, experts_per_rank=32,
+                                          max_tokens=16),
         norm.rmsnorm_mxfp8_blocker(meta(4, 7168), meta(7168)),
         norm.rmsnorm_dual_mxfp8_blocker(meta(4, 1536), meta(4, 512)),
         norm.mhc_post_pre_rmsnorm_blocker(meta(4, 4, 7168)),
