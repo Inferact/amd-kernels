@@ -11,7 +11,7 @@ import torch
 from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
 
 EPR = 49
-OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "shared_split", "early_claims")
+OPTIONS = ("shared_expert", "fp8_return", "fp4_dispatch", "shared_split", "early_claims", "mixed_blocks")
 # every tier edge (both sides) as a token count and as a rows hint
 EDGES = (0, 1, 2, 3, 8, 9, 48, 49, 80, 81, 159, 160, 161, 255, 256, 257, 510, 511, 512, 513, 640, 1023, 1024)
 HINTS = (None, 8, 9, 48, 49, 160, 161, 255, 256, 510, 511, 512, 513, 768, 1024)
@@ -125,6 +125,22 @@ def test_late_claim_bm_is_the_128_row_tier():
     assert kernel.LATE_CLAIM_BM == host.DISPATCH[-1][1][0]
     assert host.DISPATCH[-2][1][0] < kernel.LATE_CLAIM_BM
     assert kernel.LATE_CLAIM <= host.DISPATCH[-2][0] < kernel.TM + 1
+
+
+def test_mixed_blocks_from_mix_from(compiled):
+    # with mixed_blocks, MXFP4-row calls of the 64-row tier sized for MIX_FROM tokens and more run mixed 64- / 128-row
+    # blocks; without it (the default) no call does, every other keyword as with it
+    ep = _pool(shared_expert=True, fp4_dispatch=True, mixed_blocks=True)
+    off, plain = _pool(shared_expert=True, fp4_dispatch=True), _pool(shared_expert=True, mixed_blocks=True)
+    for m, hint in itertools.product(EDGES, HINTS):
+        sized = host.sized_tokens(m, hint)
+        a4 = hint is not None and min(hint, host.MAX_TOKENS) > host.FP4_DISPATCH_HINT
+        mixed = a4 and host.config_for(sized)[0] == 64 and sized >= host.MIX_FROM
+        kw, base = _call(compiled, ep, m, hint), _call(compiled, off, m, hint)
+        assert kw.get("mix", False) == mixed, (m, hint)
+        assert "mix" not in base and {k: v for k, v in kw.items() if k != "mix"} == base, (m, hint)
+        assert "mix" not in _call(compiled, plain, m, hint), (m, hint)
+    assert _call(compiled, ep, 1, 511).get("mix") and "mix" not in _call(compiled, ep, 1, 510)
 
 
 @pytest.mark.parametrize("options", ({}, {"shared_expert": True}, {"shared_expert": True, "fp4_dispatch": True}),
