@@ -16,16 +16,18 @@ atomic counter (``cnt``, one memory channel each, double-buffered by call parity
 ``[token, slot, 5120]`` bf16 that the peers' GEMM2 tiles write; per-source arrival flags and finish counters.
 
 One call, per rank: workgroups ``[0, nd)`` dispatch their tokens (the last wave claims the record slots while the other
-waves quantize and push rows; from ``LATE_CLAIM`` tokens it claims a route's slot only once every pushing wave saw that
-route's rows acknowledged, so an expert's slot order follows arrival); the last of them stores the rank's arrival flag
-into every rank's control words (a two-level local ticket, no remote atomic contention). All ``nw`` workgroups then wait
-for the flags of all ranks (in the 8-wave tiers waves 1-7 meanwhile read the weights of the workgroup's first GEMM1 tile
-into the caches), scan the experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop
-work items: GEMM1 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles, its
-weight loads are in flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y`` owns
-the run of blocks ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2 serves an
-expert's weights to all of its blocks; a workgroup whose own queue is empty takes from the queue with the most items
-left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
+waves quantize and push rows; from ``LATE_CLAIM`` tokens it claims a route's slot once every pushing wave saw its rows
+acknowledged, so an expert's slot order follows arrival; with ``compile_fused(early_claims=True)``, the 64-row tier of
+``ExpertParallel(early_claims=True)``, it claims every slot at once: faster under uniform routing, slower under skewed
+routing, where the arrival order helps); the last of them stores the rank's arrival
+flag into every rank's control words (a two-level local ticket, no remote atomic contention). All ``nw`` workgroups then
+wait for the flags of all ranks (in the 8-wave tiers waves 1-7 meanwhile read the weights of the workgroup's first GEMM1
+tile into the caches), scan the experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and
+pop work items: GEMM1 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles,
+its weight loads are in flight meanwhile). In the 64- and 128-row tiers, when some expert has several blocks, XCD ``y``
+owns the run of blocks ``[y nblk / 8, (y + 1) nblk / 8)`` (its GEMM1 tiles, then its GEMM2 tiles), so the XCD's L2
+serves an expert's weights to all of its blocks; a workgroup whose own queue is empty takes from the queue with the most
+items left. Otherwise the first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
 workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in LDS
 and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
 finish counter on every rank. Once every rank's finish counter arrived, the combine reduces the tokens (in the 8-wave
@@ -131,7 +133,8 @@ TILE_TID = 128  # tiles of at least this many rows take the thread id from an op
 SYNC_TAIL = 128  # 64-row tier, per-XCD queues: the own queue's last items are claimed when the current item ends
 TAIL_LIM = 1284  # byte offset in the plan region of LDS: the first late item of the own queue
 LOC_QX = 2688  # scratch word of the discarded early claims of the own queue's last items
-LATE_CLAIM = 160  # from this many tokens per rank a route's record slot is claimed once its rows are acknowledged
+LATE_CLAIM = 160  # from this many tokens the late claim (module docstring)
+LATE_CLAIM_BM = 128  # early_claims applies below this bm (8 ranks, epr 49: early claims at 612-720 tokens lose 4-6 us)
 SHARED_MAX_BM = 64  # the shared expert's largest block: its 128-row FP8 bodies spill (the 128-row tier runs it in
 # 64-row blocks, the 64-row tier's FP8 bodies with that tier's ring stages SHARED_NB1 / SHARED_NB2)
 SHARED_NB1, SHARED_NB2 = 4, 6  # GEMM1 / GEMM2 ring stages of its 64-row bodies in a launch of larger blocks
@@ -1236,7 +1239,7 @@ ACKED = 1280  # byte offset in the plan region of LDS: per (token, route) the di
 
 
 @functools.cache
-def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False):
+def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False, late_from=None):
     """The dispatch of workgroup ``bid`` (tokens ``bid * tc`` .. of ``tc = ceil(m / nd)``). The last wave claims a
     record slot on the owner of every route of the workgroup's tokens through a remote counter and writes the record
     there (its atomics do not hold up the others); the other waves send each token's fp8 row and e8m0 scales to
@@ -1245,7 +1248,8 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False):
     every rank. ``retfp8``: workgroup 0 stores the call's ``_rf_tag`` into ``CTL_RF8`` of every rank first. ``a4``: the
     rows go out as MXFP4 (bf16 or dequantized MXFP8 values; per 32 columns the e8m0 of
     ``ceil_pow2(amax * fp32(1 / 6))``, e2m1 codes, nearest even), 8 code bytes per thread into an arena row of ``H / 2``
-    bytes; workgroup 0 stores the call's ``_rf_tag`` into ``CTL_RF4`` of every rank first."""
+    bytes; workgroup 0 stores the call's ``_rf_tag`` into ``CTL_RF4`` of every rank first. ``late_from``: the token
+    count from which a slot is claimed once its rows are acknowledged (``LATE_CLAIM``; above ``TM``: never)."""
     layout = pool_layout(world, epr)
     cb = 8 if a4 else 16  # code bytes per thread (16 columns)
     pw = nt - 64  # threads that send rows
@@ -1300,7 +1304,7 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False):
             if (bid == 0) & (tx < world):
                 _store32_sys(_sel(ctls, tx) + (CTL_RF4 + 64 * me), _rf_tag(ep))
         cur0 = load_row(tok0, (ntok > 0) & (tx < pw))
-        late = m >= LATE_CLAIM
+        late = m >= (LATE_CLAIM if late_from is None else late_from)
         if tx < 64:
             llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(base, ACKED + tx * 4), alignment=4)
         fx.rocdl.s_waitcnt(lgkmcnt=0)
@@ -1467,13 +1471,14 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in, retfp8=False, a4=False):
 @functools.cache
 @launcher
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, nslot=TOPK,
-                  shared_expert=False, retfp8=False, a4=False, shared_split=False):
+                  shared_expert=False, retfp8=False, a4=False, shared_split=False, early_claims=False):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine
     (``nslot``: inbox rows per token of the pool, 7 in a pool with the shared expert; ``shared_expert``: and the shared
     expert; ``retfp8``: the routed rows return as MXFP8; ``a4``: the routed rows go out as MXFP4; ``shared_split``
     (with the shared expert in smaller blocks than the launch's): its GEMM2 tiles over the 8 XCD queues by column tile;
-    module docstring)."""
+    ``early_claims`` (blocks below ``LATE_CLAIM_BM`` rows): every record slot is claimed at once; module docstring)."""
     assert nslot in (TOPK, TOPK + 1) and (nslot == TOPK + 1 or not shared_expert)
+    assert not early_claims or bm < LATE_CLAIM_BM
     r8 = {"retfp8": True} if retfp8 else {}
     a4k = {"a4": True} if a4 else {}
     nt = 64 * nwv
@@ -1501,7 +1506,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         g2s, lds2s = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=sbm, pf=SHARED_PF2, nbuf=snb2, signal=c1, hot=hot,
                                  nwv=nwv, shared=True, fp8=True, nslot=nslot)
         assert tn1s == tn1 and lds2s <= lds2
-    dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8, **a4k)
+    lk = {"late_from": TM + 1} if early_claims else {}
+    dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, **r8, **a4k, **lk)
     red = _reduce_tile(world=world, epr=epr, nslot=nslot, shared=shared_expert)
     redw = _reduce_wide(world=world, epr=epr, nt=nt, nw=nw, nslot=nslot, shared=shared_expert, **r8)
     layout = pool_layout(world, epr, nslot)
@@ -1513,7 +1519,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     name = (f"moe_fused_ep{world}x{epr}_{'a4' if a4 else 'a8'}w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in")
             + (f"_shared{'' if sbm == bm else sbm}" if shared_expert else "_s7" if nslot > TOPK else "")
-            + ("_r8" if retfp8 else "") + ("_ss" if shared_split else ""))
+            + ("_r8" if retfp8 else "") + ("_ss" if shared_split else "") + ("_ec" if early_claims else ""))
 
     @fx.struct
     class Shared:

@@ -81,6 +81,8 @@ def _shared_fits(m: int, rows_hint=None) -> bool:
 # -6..-9 us at 612-720 tokens per rank under the decode popularity, -2..-9 uniform / Zipf 1.2, +3..+19 hot)
 SHARED_SPLIT = True
 
+EARLY_CLAIMS = True  # ExpertParallel(early_claims=True): the 64-row tier claims every record slot at once
+
 
 def _fp8_w13_layout(w13: torch.Tensor) -> torch.Tensor:
     """FP8 ``[2I, H]`` u8 (gate rows, then up rows) -> ``[I/16, 2 (gate, up), H/128, half 2, klane 4, nlane 16, 16 B]``
@@ -231,17 +233,21 @@ class ExpertParallel:
     format, so such a call traps on the device. ``shared_split`` (with ``shared_expert``, rank-local): in the 128-row
     tier the shared expert's GEMM2 tiles go to the 8 XCD queues by column tile instead of XCD 0's run
     (``compile_fused(shared_split=True)``; the same outputs): faster under uniform and Zipf routing and the decode
-    popularity, slower when one rank receives every route."""
+    popularity, slower when one rank receives every route. ``early_claims`` (rank-local): the 64-row tier's calls
+    claim every record slot at once instead of once the route's rows are acknowledged
+    (``compile_fused(early_claims=True)``; the same outputs): faster under uniform routing, slower under skewed
+    routing."""
 
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
                  shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
-                 shared_split: bool = False):
+                 shared_split: bool = False, early_claims: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
         self.shared_expert = shared_expert
         self.fp8_return = fp8_return
         self.fp4_dispatch = fp4_dispatch
         self.shared_split = shared_split
+        self.early_claims = early_claims
         self.nslot = TOPK + int(shared_expert)
         self.layout = pool_layout(world, epr, self.nslot)
         ptr, handle = _alloc_pool(self.layout["total" if fp8_return else "slots8"], device)
@@ -328,6 +334,8 @@ class ExpertParallel:
         if self.fp4_dispatch and _fp4_call(rows_hint):
             assert bm >= 64
             kwargs["a4"] = True
+        if self.early_claims and bm == 64:
+            kwargs["early_claims"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, **kwargs)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w13.view(-1),
