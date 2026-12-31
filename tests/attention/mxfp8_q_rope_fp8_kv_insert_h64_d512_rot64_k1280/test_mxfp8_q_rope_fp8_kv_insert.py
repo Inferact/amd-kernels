@@ -3,8 +3,8 @@
 """The query projection with its RoPE + e4m3 epilogue and the KV insert, bit for bit against the chain it replaces
 (``gemm.mxfp8_common``'s 4-wave bf16 GEMM on the same codes, then ``rope_fp8_kv_insert``; AITER's FlyDSL GEMM too when
 importable) at the decode row counts of every launch plan, within ``reference.py``'s tolerance of the torch GEMM;
-NaN padding rows as the chain writes them; repeats bitwise at 324-768 rows; CUDA graph replay; every variant compiles
-on the first call."""
+NaN padding rows and partial KV inserts as the chain writes them; repeats bitwise at 324-768 rows; CUDA graph replay;
+every variant compiles on the first call."""
 
 import json
 import os
@@ -19,6 +19,7 @@ from amd_kernels.attention.mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280 impor
     plan,
     preshuffle_weight_scale,
 )
+from amd_kernels.attention.mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280.kernel import GRID_MAX
 from amd_kernels.attention.rope_fp8_kv_insert_h64_d512_rot64 import rope_fp8_kv_insert
 
 N, K, H, D = 32768, 1280, 64, 512
@@ -27,6 +28,8 @@ CS_ROWS = 8192
 # every launch plan and its edges: 128x128 top halves to 128 rows, 128x256 to 256, 256x256 to 512, 128x256 in three
 # rounds to 768, 256x256 in two rounds above
 ROWS = (1, 16, 31, 64, 255, 256, 257, 324, 432, 512, 513, 576, 612, 640, 641, 666, 720, 768, 769, 1024)
+# the one-round plan edges (128 / 129, 256 / 257, 512 / 513 rows) and multi-round launches
+EDGE_ROWS = (1, 128, 129, 256, 257, 288, 512, 513, 666, 1024)
 REPEAT_ROWS = (324, 384, 432, 512, 576, 612, 640, 666, 720, 768)
 F8 = torch.float8_e4m3fn
 
@@ -83,16 +86,16 @@ def make(m, seed=0, qsi=1.0, ks=1.0, big=False):
                 qsi=torch.full((1,), qsi, device="cuda"))  # fmt: skip
 
 
-def run(w, t, cache=None):
+def run(w, t, cache=None, n_insert=None):
     m = t["codes"].shape[0]
     q = torch.full((m, H, D), 0x7F, dtype=torch.uint8, device="cuda").view(F8)
     c = t["cache"].clone() if cache is None else cache
     mxfp8_q_rope_fp8_kv_insert(t["codes"], t["scale"], w.shuffled, w.scale, t["kv"], q, c, t["slots"], t["pos"],
-                               t["cs"], t["ks"], t["qsi"])  # fmt: skip
+                               t["cs"], t["ks"], t["qsi"], n_insert=n_insert)  # fmt: skip
     return q, c
 
 
-def chain(w, t, gemm):
+def chain(w, t, gemm, n_insert=None):
     m = t["codes"].shape[0]
     if gemm == "aiter":
         from aiter import gemm_a8w8_blockscale_bpreshuffle
@@ -107,7 +110,10 @@ def chain(w, t, gemm):
         _launch_fourwave(_Config(256, 256, 128, 1, 1, 1, "4wave"), t["codes"], t["scale"], w.shuffled, w.scale, y)
     q = torch.empty(m, H, D, dtype=F8, device="cuda")
     c = t["cache"].clone()
-    rope_fp8_kv_insert(y.view(m, H, D), t["kv"], q, c, t["slots"], t["pos"], t["cs"], t["ks"], t["qsi"])
+    slots = t["slots"].clone()
+    if n_insert is not None:
+        slots[n_insert:] = -1
+    rope_fp8_kv_insert(y.view(m, H, D), t["kv"], q, c, slots, t["pos"], t["cs"], t["ks"], t["qsi"])
     return q, c
 
 
@@ -134,7 +140,7 @@ def test_matches_chain_and_reference(weight, m, scales):
     assert (bits(q) != bits(rq)).float().mean().item() <= 0.05
 
 
-@pytest.mark.parametrize("m", (100, 200, 384, 666, 1024))
+@pytest.mark.parametrize("m", (100, 200, 256, 257, 288, 384, 512, 513, 666, 1024))
 @pytest.mark.parametrize("scale_byte", (0, 127))
 @torch.inference_mode()
 def test_nan_padding_rows_match_chain(weight, m, scale_byte):
@@ -154,6 +160,21 @@ def test_nan_padding_rows_match_chain(weight, m, scale_byte):
     assert (bits(q)[pad:] == 0xFE).all()
 
 
+@pytest.mark.parametrize("m", EDGE_ROWS)
+@pytest.mark.parametrize("part", (0, 1))
+@torch.inference_mode()
+def test_partial_insert_matches_chain(weight, m, part):
+    """The first ``n_insert`` KV rows only (none, or about half), skipped slots spread over the waves."""
+    t = make(m, seed=5 * m + part)
+    t["slots"][::7] = -1
+    n_insert = (m + 1) // 2 if part else 0
+    q, c = run(weight, t, n_insert=n_insert)
+    wq, wc = chain(weight, t, "4wave", n_insert=n_insert)
+    assert torch.equal(bits(q), bits(wq)) and torch.equal(bits(c), bits(wc))
+    if n_insert == 0:
+        assert torch.equal(bits(c), bits(t["cache"]))
+
+
 @pytest.mark.parametrize("m", REPEAT_ROWS)
 @torch.inference_mode()
 def test_repeats_bitwise(weight, m):
@@ -166,7 +187,7 @@ def test_repeats_bitwise(weight, m):
 
 @torch.inference_mode()
 def test_graph_replay(weight):
-    for m in (324, 612, 720):
+    for m in (100, 200, 324, 612, 720):  # every one-round plan, then multi-round launches
         t = make(m, seed=11)
         q = torch.empty(m, H, D, dtype=F8, device="cuda")
         cache = t["cache"].clone()
@@ -188,12 +209,45 @@ def test_graph_replay(weight):
             assert torch.equal(bits(q), bits(want_q)) and torch.equal(bits(cache), bits(want_c))
 
 
+def launch_keys(rows):
+    """Host only (meta tensors, the launch stubbed): per row count, the compile key of its launch and the size of the
+    RoPE side buffer it passes."""
+    import amd_kernels.common.tensor_shim as shim
+    from amd_kernels.attention.mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280 import host
+
+    meta = lambda *s, dtype=torch.bfloat16: torch.empty(s, dtype=dtype, device="meta")  # noqa: E731
+    seen = {}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(host, "_gemm_exe", lambda *key: key)
+        mp.setattr(shim, "_run_compiled", lambda key, *args: seen.__setitem__("key", (key, args[3].numel())))
+        mp.setattr(torch.cuda, "current_stream", lambda *a: None)
+        out = {}
+        for m in rows:
+            host._mxfp8_q_rope_fp8_kv_insert(
+                meta(m, K, dtype=F8), meta((m + 31) // 32 * 32, K // 32, dtype=torch.uint8), meta(N, K, dtype=F8),
+                meta(N, K // 32, dtype=torch.uint8), meta(m, D), meta(m, H, D, dtype=F8), meta(4, BS, D, dtype=F8),
+                meta(m, dtype=torch.int64), meta(m, dtype=torch.int64), meta(CS_ROWS, 64, dtype=torch.float32),
+                meta(1, dtype=torch.float32), meta(1, dtype=torch.float32))  # fmt: skip
+            out[m] = seen.pop("key")
+    return out
+
+
+def test_one_round_launches_at_most_512_rows():
+    """Host only: launches of 1-512 rows compile the one-round kernel and pass no side buffer; above, the side-buffer
+    kernel and its [rows, 64, 64] buffer."""
+    for m, ((tiles, top, bs, one_round, *_), side) in launch_keys((1, 128, 129, 256, 257, 512, 513, 768, 1024)).items():
+        assert one_round == (m <= 512) and side == (1 if m <= 512 else m * H * 64), (m, one_round, side)
+        assert (tiles, top) == (plan(m).tiles, plan(m).top) and bs == BS
+
+
 def test_plan_covers_the_rows():
     for m in range(1, 1025):
         ln = plan(m)
         items = (256 // (64 * ln.tiles[1])) * (1 if ln.top else 256 // (64 * ln.tiles[0]))
         covered = ln.n_work // items // (N // 256) * (128 if ln.top else 256)
         assert ln.top == (m <= 128) and m <= covered < m + 256, (m, ln)
+        # one round (a workgroup per work item, a KV row per wave) at exactly 1-512 rows
+        assert (ln.n_work <= GRID_MAX) == (m <= 512) and (m > 512 or m <= 4 * ln.n_work), (m, ln)
 
 
 def scenario():
@@ -211,7 +265,7 @@ def scenario():
     MlirCompiler.compile = spy
     w = Weight()
     bad = []
-    for m in (8, 300, 600, 700, 1024, 1, 513):
+    for m in (8, 200, 300, 600, 700, 1024, 1, 513):
         before = len(late)
         run(w, make(m))
         if len(late) > before:
