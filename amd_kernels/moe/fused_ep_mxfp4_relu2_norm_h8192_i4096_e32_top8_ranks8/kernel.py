@@ -228,6 +228,17 @@ def _poll(addr):
     return _lane0_add(addr, 0)
 
 
+def _heads(addr):
+    """Lanes 0..7: the queue heads of the 8 XCDs at ``addr`` (16 words apart), read by an atomic add of 0 (coherent
+    across the XCDs' L2s); the other lanes' out-of-range offset drops theirs (0)."""
+    rsrc = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=XCDS * 64)
+    lane = fx.thread_idx.x % 64
+    off = (lane < XCDS).select(lane * 64, fx.Int32(0x7FFFFFF0))
+    return fx.Int32(llvm.call_intrinsic(T.i32, "llvm.amdgcn.raw.ptr.buffer.atomic.add.i32",
+                                        [_raw(fx.Int32(0)), _raw(rsrc), _raw(off), _raw(fx.Int32(0)),
+                                         _raw(fx.Int32(SC1))], [], []))
+
+
 @flyc.jit
 def _await(addr, need, got, nap=2):
     """Thread 0 spins from the first read ``got`` until the counter reaches ``need`` (every producer stored its rows
@@ -1224,9 +1235,11 @@ def _dispatch_phase(*, world, epr, nd, nt, quant_in):
 def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot, nwv, quant_in=True, fp8_ret=False,
                   w2r=0):
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine.
-    ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``). On the 8-wave tier every work item comes from its XCD's
-    queue (item ``8 k + xcd``), and expert e's GEMM2 tiles are rotated by e: each (expert, column tile) of the
-    weights is read by one XCD, and every XCD gets every GEMM2 column offset over the experts."""
+    ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``). On the 8-wave tier work items come from per-XCD
+    queues (queue x holds items ``8 k + x``), and expert e's GEMM2 tiles are rotated by e: each (expert, column tile)
+    of the weights belongs to one queue, and every queue gets every GEMM2 column offset over the experts. Queue x's
+    GEMM2 walk starts s x blocks into the block list (wrapping). A workgroup whose queue is empty takes items from the
+    other queues (``steal``), so the tail's items can run on another XCD."""
     nt = 64 * nwv
     xcdq = nwv == 8
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot)
@@ -1239,6 +1252,7 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     layout = pool_layout(world, epr)
     assert epr <= NE_MAX and nd <= nw and nd % ARRIVE_GROUPS == 0
     assert not xcdq or nw % XCDS == 0  # workgroups on every XCD, the same number on each (round-robin placement)
+    assert not xcdq or (c1 % XCDS == 0 and c2 % XCDS == 0)  # item 8 k + x of queue x keeps x through the GEMM2 offset
     lds = max(lds1, lds2)
     name = (f"moe_fused_ep{world}x{epr}_a8w4_relu2_norm_h8192_i4096_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}"
             f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
@@ -1282,11 +1296,42 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             wave of pops does not contend on one word; the later ones from one global queue, or with ``xcdq`` from the
             XCD's queue too (on that tier the loop takes its next item with ``_lane0_add``). A workgroup that has
             started never waits for an item no running workgroup can take: every queue lists its GEMM1 items before its
-            GEMM2 items, and GEMM1 never waits."""
+            GEMM2 items, GEMM1 never waits, and a workgroup takes an item from another queue only while it holds none
+            and runs that item next."""
             it = xcd + XCDS * _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
             if const_expr(not xcdq):
                 if it >= nw:
                     it = nw + _atomic_agent(llvm.AtomicBinOp.add, loc + LOC_QG * 4, 1)
+            return it
+
+        def steal(it, total, heads0, early):
+            """Wave 0 of a workgroup whose own queue came back empty (``it`` >= ``total``), after its item's tile: each
+            of lanes 0..7 reads one queue head, and the queue with the most items left gets one claim, again while a
+            claim comes back past the end. The workgroup holds no other item, and the stolen one runs next, so no GEMM1
+            item is held behind a GEMM2 item. With ``early`` the first round reads ``heads0``, read at the item's top:
+            heads only grow, so all queues empty there means empty now; otherwise the claim waits for a fresh read."""
+            go = fx.Int32(1)
+            n = fx.Int32(0)
+            old = heads0
+            while (it >= total) & (go == 1):
+                if (n > 0) | (early == 0):
+                    old = _heads(loc + LOC_QH * 4)
+                n = n + 1
+                left = (total + (XCDS - 1) - lane) // XCDS - old  # queue `lane`'s items x + 8 k not yet claimed
+                left = ((lane < XCDS) & (left > 0)).select(left, fx.Int32(0))
+                best, bx = fx.Int32(0), fx.Int32(0)
+                for x in range_constexpr(XCDS):
+                    lx = _readlane(left, x)
+                    more = lx > best
+                    best, bx = more.select(lx, best), more.select(fx.Int32(x), bx)
+                if best > 0:
+                    if (n > 1) | (early == 0):  # claim only from a fresh read
+                        got = fx.Int32(0)
+                        if tx == 0:
+                            got = _atomic_agent(llvm.AtomicBinOp.add, loc + (LOC_QH + 16 * bx) * 4, 1)
+                        it = bx + XCDS * _uniform(got)
+                else:
+                    go = fx.Int32(0)
             return it
 
         first = fx.Int32(0)
@@ -1327,19 +1372,44 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 _atomic_sys_add(_sel(ctls, tx) + (CTL_FIN + 64 * me), 1)
 
         item = plan_word(128)
+        many = total >= 2 * nw
         tg1 = fx.Int64(0)
         tg2 = fx.Int64(0)
         while item < total:
             nxt = fx.Int32(0)
+            heads0 = fx.Int32(0)
+            early = fx.Int32(0)
             if const_expr(xcdq):
+                own = item & (XCDS - 1)  # the queue the item came from (8 k + x); a stolen one is not this XCD's
                 nxt = xcd + XCDS * _lane0_add(qh, 1)  # thread 0's value; used at the item's end
+                if tx < 64:
+                    # each of the XCD's nw / 8 workgroups pops once an item, so this item's own pop likely comes back
+                    # about nw / 8 positions on: past the end once item + nw >= total (or at once after a stolen item).
+                    # Then read the 8 heads now for the first steal round after the tile; not on short lists, where
+                    # every workgroup would read them in the same round
+                    if many & ((own != xcd) | (item + nw >= total)):
+                        heads0 = _heads(loc + LOC_QH * 4)
+                        early = fx.Int32(1)
             elif tx == 0:
                 nxt = pop()
             is1 = item < n1
+            j2 = item - n1
+            if const_expr(xcdq):
+                # queue x starts its GEMM2 walk s blocks after queue x - 1 (wrapping), so the items in flight at once
+                # span ~8 s blocks and their rows' returns spread over the source ranks; a stolen item keeps its
+                # queue's place. s is at most 8, the blocks one XCD holds in flight (32 workgroups, 4 tiles a block),
+                # and at most nblk / 16, so every queue starts in the first half of the list, away from the last GEMM1
+                # tiles
+                s = fx.Int32(nblk >> 4)
+                s = (s < 8).select(s, fx.Int32(8))
+                per = c2 // XCDS
+                q = (j2 >> 3) + per * s * own
+                q = (q >= per * nblk).select(q - per * nblk, q)
+                j2 = is1.select(j2, q * XCDS + own)
             # the expert = the number of experts whose blocks end at or before the block (a ballot over the lanes'
             # block ends)
-            mb = is1.select(item // c1, (item - n1) // c2)
-            nbt = is1.select(item % c1, (item - n1) % c2)
+            mb = is1.select(item // c1, j2 // c2)
+            nbt = is1.select(item % c1, j2 % c2)
             endv = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, 256 + lane * 4), alignment=4))
             cntv = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, lane * 4), alignment=4))
             below = fx.Int64(fx.rocdl.ballot(T.i64, (lane < epr) & (endv <= mb)))
@@ -1348,8 +1418,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             eend = _readlane(endv, e)
             ecnt = _readlane(cntv, e)
             if const_expr(xcdq):
-                # expert e's GEMM2 tiles rotated by e: every XCD sees every column offset, and each (expert, tile)
-                # stays on one XCD
+                # expert e's GEMM2 tiles rotated by e: every queue gets every column offset, and each (expert, tile)
+                # belongs to one queue
                 nbt = is1.select(nbt, (nbt + e) % c2)
             # block b of an expert with nbe blocks takes records b, b + nbe, ...: records arrive clustered by source
             # rank, so a contiguous split sends a hot expert's GEMM2 returns over one or two links at a time
@@ -1363,6 +1433,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 g1(base, mb, nbt, e, j0, js, cnt, multi, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
             else:
                 g2(base, mb, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready, done, nblk, ctls, me)
+            if const_expr(xcdq):
+                if tx < 64:
+                    n0 = _uniform(nxt)  # thread 0's
+                    if n0 >= total:  # steal only while holding no item
+                        nxt = steal(n0, total, heads0, early)
             # every wave read this item's word before the tile's first workgroup barrier (each tile body has one): the
             # next one may overwrite it now
             if tx == 0:
