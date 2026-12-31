@@ -134,6 +134,29 @@ def test_head_groups(name, hg, wgs):
     assert torch.equal(again[0].view(torch.uint8), codes.view(torch.uint8)) and torch.equal(again[1], scales), name
 
 
+def test_overlap_variant_when_a_workgroup_runs_several_rows(monkeypatch):
+    """Host only (CPU tensors, launches stubbed): the 64-head kernel compiles its transition-overlap variant exactly
+    when a workgroup runs two or more units (above 256 rows by default, or with a smaller ``wgs``)."""
+    from amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64 import host
+
+    keys = []
+    monkeypatch.setattr(host, "_get_kernel_hg", lambda *k: k)
+    monkeypatch.setattr(host, "_run_compiled", lambda exe, *a: keys.append((exe, a[15], a[16])))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: None)
+    f8, i32 = torch.float8_e4m3fn, torch.int32
+    cache = torch.empty(4, 64, D, dtype=f8)
+    for rows, wgs in ((1, None), (128, None), (129, None), (256, None), (257, None), (768, None), (1024, None),
+                      (200, 3)):  # fmt: skip
+        zi, z1 = torch.zeros(rows + 1, dtype=i32), torch.zeros(1, dtype=i32)
+        host._sparse_mla_decode(torch.empty(rows, H, D, dtype=f8), cache, zi, z1, cache, zi, z1, torch.empty(H), 0.1,
+                                torch.ones(1), torch.ones(1), torch.zeros(rows, dtype=torch.int64), torch.empty(8, 64),
+                                torch.empty(rows, H * D, dtype=f8), torch.empty(rows, H * D // 32, dtype=torch.uint8),
+                                wgs=wgs)  # fmt: skip
+        (hg, p_terms, mxfp8, has_extra, overlap), units, wgs_x = keys.pop()
+        assert hg == host.plan_hg(rows) and overlap == (units > wgs_x), (rows, wgs)
+        assert overlap == (rows > 256 if wgs is None else True), (rows, wgs)
+
+
 @pytest.mark.parametrize("splits", [2, 3, 5])
 @torch.inference_mode()
 def test_splits(splits):

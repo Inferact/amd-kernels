@@ -34,8 +34,8 @@ def _get_kernel(p_terms: int, mxfp8: bool, has_extra: bool, splitk: bool):
 
 
 @functools.cache
-def _get_kernel_hg(hg: int, p_terms: int, mxfp8: bool, has_extra: bool):
-    return _kernel_hg.compile_sparse_mla_decode_hg(hg, p_terms, mxfp8, has_extra)
+def _get_kernel_hg(hg: int, p_terms: int, mxfp8: bool, has_extra: bool, warm_overlap: bool = False):
+    return _kernel_hg.compile_sparse_mla_decode_hg(hg, p_terms, mxfp8, has_extra, warm_overlap)
 
 
 @functools.cache
@@ -152,7 +152,7 @@ def _sparse_mla_decode(
         units_x = -(-rows * nhg // 8)
         wgs_x = plan_wgs(units_x) if wgs is None else min(wgs, units_x)
         _run_compiled(
-            _get_kernel_hg(hg, p_terms, mxfp8, has_extra),
+            _get_kernel_hg(hg, p_terms, mxfp8, has_extra, units_x > wgs_x),  # several units a workgroup
             q.data_ptr(), main_cache.data_ptr(), xc, main_indptr.data_ptr(), main_indices.data_ptr(), xip, xid,
             attn_sink.data_ptr(), positions.data_ptr(), cos_sin.data_ptr(), out_ptr, osc_ptr, q_scale.data_ptr(),
             kv_scale.data_ptr(), rows, units_x, wgs_x, m_lg, m_st, x_lg, x_st, cos_sin.stride(0), positions.element_size(),
@@ -221,7 +221,8 @@ def _inputs(mode, n, q, main_cache, main_indptr, main_indices, extra_cache, extr
 
 
 def _sizes(mode):
-    return (1, 65, 129) if mode[-1] is None else (1, 2)
+    # one per head group, and 257 rows (hg 64 with two units a workgroup: the transition-overlap variant)
+    return (1, 65, 129, 257) if mode[-1] is None else (1, 2)
 
 
 sparse_mla_decode = entry("attention/sparse_mla_decode_fp8kv_h64_d512_rot64", mode=_mode, sizes=_sizes,
