@@ -2,10 +2,11 @@
 
 ## What it does
 
-The query projection of an MLA decode layer with the query RoPE + e4m3 quant in its epilogue, and the KV RoPE + e4m3
-insert into a paged cache. The key (heads, head dim, rotary dim, K) is read from `q_fp8`, the cos / sin cache and the
-codes; (64, 512, 64, 1280) -> `mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280`. Numerics are the package's
-`reference.py`. `_ROWS`: the row counts at which it beat the served chain (the bf16 GEMM, then `rope_fp8_kv_insert`).
+The query projection of an MLA layer (decode and prefill steps) with the query RoPE + e4m3 quant in its epilogue, and
+the KV RoPE + e4m3 insert into a paged cache. The key (heads, head dim, rotary dim, K) is read from `q_fp8`, the
+cos / sin cache and the codes; (64, 512, 64, 1280) -> `mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280`. Numerics are
+the package's `reference.py`. `_ROWS`: the row counts at which it beat the served chain (the bf16 GEMM, then
+`rope_fp8_kv_insert`). The blocker also checks every tensor's dtype, rows and device (the kernel reads raw bytes).
 
 ## Entry points
 

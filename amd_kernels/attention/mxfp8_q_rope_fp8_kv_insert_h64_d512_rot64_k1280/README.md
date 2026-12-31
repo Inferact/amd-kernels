@@ -2,7 +2,8 @@
 
 ## What it does
 
-The query side of an MLA decode layer from the norm's MXFP8 rows to the sparse attention's inputs, in one launch:
+The query side of an MLA layer (decode and prefill steps, up to 32768 rows) from the norm's MXFP8 rows to the sparse
+attention's inputs, in one launch:
 `q = codes @ W^T` (W [32768, 1280] = 64 heads x 512, E4M3 with E8M0 scales), rounded to bf16, then GPT-J RoPE on dims
 448..511 of each head, times the query scale inverse, e4m3 (saturating at +-448); and the KV row's RoPE + e4m3 insert
 into the sliding-window cache `[pages, block, 512]` at its slot (slot < 0 skips). The 4-wave MXFP8 GEMM of
@@ -26,12 +27,13 @@ clear, since with it set the scaled MFMA reads an e4m3 NaN code as zero); repeat
 ## Performance
 
 One MI355X, graph replay, weights in 10 cold copies (400 MB), inputs per call, A B B A, median us per call. Served
-chain: the bf16 MXFP8 GEMM vLLM runs on the same codes, then `rope_fp8_kv_insert` (`benchmark_chain.py`).
+chain: the bf16 MXFP8 GEMM vLLM runs on the same codes, then `rope_fp8_kv_insert` (`benchmark_chain.py`). Launches of
+7937-8192 and 16129-16384 rows walk the tiles row-major.
 
-| Rows | 96 | 128 | 192 | 256 | 288 | 384 | 441 | 512 | 666 |
-|---|---|---|---|---|---|---|---|---|---|
-| entry | 12.49 | 12.95 | 16.26 | 17.15 | 21.88 | 22.64 | 23.18 | 24.18 | 39.92 |
-| served | 15.80 | 18.63 | 22.57 | 25.95 | 27.24 | 30.88 | 33.66 | 36.16 | 52.46 |
+| Rows | 96 | 128 | 192 | 256 | 288 | 384 | 441 | 512 | 666 | 1024 | 2048 | 4096 | 8192 | 15744 | 16384 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| entry | 12.52 | 13.02 | 16.28 | 17.30 | 22.15 | 23.18 | 23.67 | 24.67 | 40.06 | 48.20 | 90.15 | 183.66 | 329.38 | 614.92 | 653.40 |
+| served | 15.91 | 18.77 | 22.61 | 26.15 | 27.27 | 30.76 | 33.50 | 36.42 | 52.85 | 65.27 | 119.23 | 228.18 | 447.10 | 849.00 | 883.44 |
 
 The code stores are non-temporal. Above 512 rows the RoPE columns and the KV insert after the last tile cost about what
 a separate launch for them costs, and save its launch boundary. At 257-512 rows the 256x256 tile computes up to 512

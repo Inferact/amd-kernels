@@ -8,7 +8,7 @@ scales in the shuffled layout) from one weight among copies larger than the LLC 
 call with its own inputs, positions and slots. Rounds alternate A B B A; each is the median of 7 x 8 replays of a graph
 holding 2 calls per weight copy, us per call. The first call of each path is checked against the other's bytes.
 
-  python3 benchmark_chain.py [--ms 324,612,666] [--rounds 4] [--out result.json]
+  python3 benchmark_chain.py [--ms 324,612,666] [--rounds 4] [--out result.json] [--row-major-parents P,P | none | all]
 """
 
 import argparse
@@ -101,7 +101,15 @@ def main():
     p.add_argument("--ms", default=ROWS)
     p.add_argument("--rounds", type=int, default=4)
     p.add_argument("--out", default="")
+    p.add_argument("--row-major-parents", default=None, help="P,P,...: the 256-row parent counts whose multi-round "
+                   "launches walk the tiles row-major (host.ROW_MAJOR_PARENTS); 'none' or 'all'")
     args = p.parse_args()
+    if args.row_major_parents is not None:
+        from amd_kernels.attention.mxfp8_q_rope_fp8_kv_insert_h64_d512_rot64_k1280 import host
+
+        v = args.row_major_parents
+        host.ROW_MAJOR_PARENTS = (frozenset() if v == "none" else frozenset(range(1 << 20)) if v == "all"
+                                  else frozenset(int(x) for x in v.split(",")))  # fmt: skip
     copies = max(2, -(-COLD // (N * K)))
     ws = weights(copies)
     g = torch.Generator(device="cuda").manual_seed(7)
