@@ -288,6 +288,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   key page.
 - [`indexer/mxfp4_prefill_topk_d128_h32_top2048`](indexer/mxfp4_prefill_topk_d128_h32_top2048/README.md): the DSA
   prefill indexer's exact top-2048 select over each row's ragged key window of the FP4 scorer's logits.
+- [`indexer/mxfp4_prefill_topk_d128_h32_top512`](indexer/mxfp4_prefill_topk_d128_h32_top512/README.md): the DSA
+  prefill indexer's exact top-512 select over each row's key window, in one launch.
 - [`engram/engram_common`](engram/engram_common/README.md): the n-gram row pull and gated update entries.
 
 ## Embedding and activation
