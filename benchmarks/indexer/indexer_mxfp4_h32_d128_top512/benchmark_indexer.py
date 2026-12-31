@@ -16,6 +16,9 @@ distinct inputs per graph (q, scales, weights, page tables, lengths) over one ca
 5 rounds x 5 replays, us per call, rounds A B B A. The AITER logits are as wide as vLLM allocates them
 (``--logits-width``: max_model_len // compress ratio); its step schedule is built once per step for the dense layers
 (four), so a quarter of it is counted per call. KV MB: the bytes the dense walk reads; ideal us at 8 TB/s HBM. ``--ctx 0``: the agentic mix of contexts (``MIX_CDF``), ``--max-ctx``: the static bound.
+``--routes block,stream512,stream256``: one graph of this package per route of the dense / source select (and of the
+split consumer's token select), in the same A B B A rounds: the crossover sweep of ``host.SELECT_CTX_MAX`` /
+``SELECT_ROWS`` / ``STREAM_WIDE_ROWS`` (the block select serves bounds up to 262144 entries).
 Run: python3 benchmarks/indexer/indexer_mxfp4_h32_d128_top512/benchmark_indexer.py [--mode dense|source|candidates]
 """
 
@@ -24,10 +27,13 @@ import statistics
 
 import torch
 from amd_kernels.indexer import indexer_mxfp4_h32_d128_top512 as ix
+from amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 import host
 from amd_kernels.indexer.indexer_mxfp4_h32_d128_top512.common import CANDIDATES, ENTRY_BYTES, H, TOPK
 
 NIN = 100
 SLOT_BLOCK = 128
+# (SELECT_CTX_MAX, SELECT_ROWS, STREAM_WIDE_ROWS) of each forced route; "auto" keeps host.py's
+ROUTES = {"block": (1 << 30, 1 << 30, 0), "stream512": (0, 0, 1 << 30), "stream256": (0, 0, 0)}
 
 
 def timed(g):
@@ -130,7 +136,12 @@ def main():
     ap.add_argument("--max-ctx", type=int, help="the static bound passed to the kernels (default: --ctx, or 1048576 for --ctx 0)")
     ap.add_argument("--pool-gb", type=float, default=1.5)
     ap.add_argument("--no-ragged", action="store_true", help="time the top-512 only")
+    ap.add_argument("--routes", default="auto", help="comma list of auto / block / stream512 / stream256")
+    ap.add_argument("--no-baseline", action="store_true", help="time this package's routes only")
     args = ap.parse_args()
+    routes = args.routes.split(",")
+    assert all(r == "auto" or r in ROUTES for r in routes), routes
+    auto = (host.SELECT_CTX_MAX, host.SELECT_ROWS, host.STREAM_WIDE_ROWS)
     from aiter.ops.triton.attention import pa_mqa_logits_mxfp4 as pa
     from vllm.v1.attention.ops import rocm_paged_mxfp4_indexer as vi
 
@@ -217,8 +228,10 @@ def main():
                 for x in xs:
                     vllm_ragged(topk, req_of_row, x)
 
-            graphs = {"walk": graph(walk), "select": graph(selects), "schedule": graph(schedule)}
-            if ragged_on:
+            graphs = {}
+            if not args.no_baseline:
+                graphs = {"walk": graph(walk), "select": graph(selects), "schedule": graph(schedule)}
+            if ragged_on and not args.no_baseline:
                 graphs["pack"] = graph(pack)
 
             if args.mode == "candidates":
@@ -236,6 +249,7 @@ def main():
                         candidates_out=cand,
                     )
                     x["cand"] = cand.clone()
+            if args.mode == "candidates" and not args.no_baseline:
                 btr = [x["bt"].repeat_interleave(nn, 0).contiguous() for x in xs]
                 gath = [pa.build_candidate_gather(x["cand"], x["ends"], b, kv4, H, 128, 8) for x, b in zip(xs, btr)]
                 compact = torch.empty(T, CANDIDATES * 8, dtype=torch.float32, device=dev)
@@ -292,16 +306,23 @@ def main():
                             x["q"], x["qs"], x["w"], pool, x["bt"], x["ends"], out, next_n=nn, max_ctx=bound, **kw
                         )
 
-            graphs["mine"] = graph(mine)
+            mine()  # the warm-up runs on host.py's routes (a forced route would move its row counts)
+            for r in routes:
+                host.SELECT_CTX_MAX, host.SELECT_ROWS, host.STREAM_WIDE_ROWS = ROUTES.get(r, auto)
+                graphs["mine" if r == "auto" else f"mine:{r}"] = graph(mine)
+            host.SELECT_CTX_MAX, host.SELECT_ROWS, host.STREAM_WIDE_ROWS = auto
             t = abba(graphs)
-            base = sum(v for k, v in t.items() if k != "mine") - (3 * t["schedule"] / 4 if "schedule" in t else 0)
+            mines = [k for k in t if k.startswith("mine")]
+            base = sum(v for k, v in t.items() if k not in mines) - (3 * t["schedule"] / 4 if "schedule" in t else 0)
             kvmb = sum(lengths) * ENTRY_BYTES / 1e6
-            detail = ", ".join(f"{k} {v:.1f}" for k, v in t.items() if k != "mine")
-            print(
-                f"{ctx} | {reqs} | {T} | {kvmb:.0f} | {kvmb / 8:.1f} | {base:.1f} | {t['mine']:.1f} | "
-                f"{base / t['mine']:.2f}x | {detail}",
-                flush=True,
-            )
+            detail = ", ".join(f"{k} {v:.1f}" for k, v in t.items() if k not in mines)
+            for k in mines:
+                speedup = f"{base / t[k]:.2f}x" if base else "-"
+                print(
+                    f"{ctx} | {reqs} | {T} | {kvmb:.0f} | {kvmb / 8:.1f} | {base:.1f} | {t[k]:.1f} | {speedup} | "
+                    f"{k} {detail}",
+                    flush=True,
+                )
             xs = graphs = None
             torch.cuda.empty_cache()
 

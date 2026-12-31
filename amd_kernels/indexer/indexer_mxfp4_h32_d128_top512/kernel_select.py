@@ -66,13 +66,12 @@ def compile_select(
     emit_candidates: bool = False,
     slot_log2: int = 0,
     slot_rows: int = 1024,
-    skip_long: bool = False,
 ):
     """``blocks``: the most 8-token blocks of a row's context (a multiple of 4 * ``nt``); ``gather``: the blocks come
     from a candidate list of 2048, else from the block maxima; ``emit_candidates`` (dense): also write the row's
     candidate list; ``slot_log2`` (> 0): also write the sparse attention's ragged slot lists (entries per page of the
-    attention cache = 2 ** slot_log2, for up to ``slot_rows`` rows, a multiple of ``nt``); ``skip_long``: a row of more than
-    ``blocks`` * 8 entries is left to the long path (``kernel_blocks``), not truncated."""
+    attention cache = 2 ** slot_log2, for up to ``slot_rows`` rows, a multiple of ``nt``). A row of more than ``blocks`` * 8
+    entries is truncated."""
     P, NN, NT, NB = page_entries, next_n, nt, blocks
     KB = CANDIDATES if gather else kbmax
     NW = NT // 64
@@ -87,7 +86,6 @@ def compile_select(
         f"indexer_mxfp4_select_h32_d128_top512_nn{NN}_p{P}_nb{NB}_{'gather' if gather else 'dense'}_t{NT}"
         + ("_cand" if emit_candidates else "")
         + (f"_slots{slot_log2}_r{slot_rows}" if slot_log2 else "")
-        + ("_skiplong" if skip_long else "")
     )
     MKW = (max(NB, NTOK) + 31) // 32 + 1
     NSG = max(NT, NB * BLOCK >> slot_log2) if slot_log2 else 16
@@ -315,9 +313,6 @@ def compile_select(
             return ((I(sm.mk.ptr[e >> 5]) >> (e & 31)) & 1) != I(0)
 
         go = req < reqs
-        if const_expr(skip_long):
-            raw_end = I(buffer_ops.buffer_load(res(row_ends, I64(reqs * NN) * 4), row, vec_width=1, dtype=I))
-            go = go & (raw_end <= I(NB * BLOCK))
         if go:
             # the first loads: the block maxima or candidate ids, whose latency the rest overlaps
             if const_expr(gather):

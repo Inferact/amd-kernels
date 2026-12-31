@@ -35,7 +35,7 @@ ROWS_PER_WAVE = {1: 1, 2: 2, 3: 3, 4: 2, 5: 3, 6: 3, 7: 3, 8: 4}
 
 @functools.cache
 @launcher
-def compile_block_scores(next_n: int, page_entries: int, tokens: bool = False):
+def compile_block_scores(next_n: int, page_entries: int, tokens: bool = False, min_seg: int = 0):
     """Block maxima of ``next_n`` rows per request over pages of ``page_entries`` (64 or 128) entries; ``tokens``: the
     logit of every token instead (``scores`` rows hold ``tier + 64`` logits; for short contexts, ``kernel_tokens``)."""
     P, NN = page_entries, next_n
@@ -43,7 +43,10 @@ def compile_block_scores(next_n: int, page_entries: int, tokens: bool = False):
     NW = -(-NN // RPW)
     ALIGN = 4  # tiles: a pair is half a page at 64 entries
     assert P in (64, 128)
-    name = f"indexer_mxfp4_{'token_logits' if tokens else 'block_scores'}_h32_d128_nn{NN}_p{P}"
+    assert min_seg % ALIGN == 0
+    name = f"indexer_mxfp4_{'token_logits' if tokens else 'block_scores'}_h32_d128_nn{NN}_p{P}" + (
+        f"_ms{min_seg}" if min_seg else ""
+    )
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -80,6 +83,8 @@ def compile_block_scores(next_n: int, page_entries: int, tokens: bool = False):
         per_tile = 32 if tokens else 4  # scores written a tile
         ntiles = (ntiles * per_tile > scores_stride - 64).select((scores_stride - 64) // per_tile, ntiles)
         seg_tiles = (((ntiles + nseg - 1) // nseg + ALIGN - 1) // ALIGN) * ALIGN
+        if const_expr(min_seg > 0):  # segments of at least min_seg tiles: the surplus workgroups exit at once
+            seg_tiles = (seg_tiles < I(min_seg)).select(I(min_seg), seg_tiles)
         t0 = seg * seg_tiles
         t1 = (ntiles < t0 + seg_tiles).select(ntiles, t0 + seg_tiles)
         if t0 < t1:
