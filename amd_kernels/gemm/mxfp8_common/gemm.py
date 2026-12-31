@@ -112,6 +112,7 @@ _ROUTES = Routes(
         (24576, 6144): "amd_kernels.gemm.mxfp8_n24576_k6144.host",
         (25600, 6144): "amd_kernels.gemm.mxfp8_n25600_k6144.host",
         (32768, 1280): "amd_kernels.gemm.mxfp8_n32768_k1280.host",
+        (129280, 5120): "amd_kernels.gemm.mxfp8_n129280_k5120.host",
     },
     ("n", "k"),
 )
