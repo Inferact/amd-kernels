@@ -1226,7 +1226,8 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     """One persistent launch of ``nw`` workgroups: dispatch (the first ``nd`` of them), GEMM1, GEMM2, combine.
     ``w2r`` 1: w2's codes in the row layout (``_gemm2_tile``). On the 8-wave tier every work item comes from its XCD's
     queue (item ``8 k + xcd``), and expert e's GEMM2 tiles are rotated by e: each (expert, column tile) of the
-    weights is read by one XCD, and every XCD gets every GEMM2 column offset over the experts."""
+    weights is read by one XCD, and every XCD gets every GEMM2 column offset over the experts. XCD x's GEMM2 walk
+    starts s x blocks into the block list (wrapping)."""
     nt = 64 * nwv
     xcdq = nwv == 8
     g1, tn1, lds1 = _gemm1_tile(world=world, epr=epr, kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=nb1, nwv=nwv, hot=hot)
@@ -1336,10 +1337,22 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             elif tx == 0:
                 nxt = pop()
             is1 = item < n1
+            j2 = item - n1
+            if const_expr(xcdq):
+                # XCD x starts its GEMM2 walk s blocks after XCD x - 1 (wrapping) and keeps its own items, so the
+                # items in flight at once span ~8 s blocks and their rows' returns spread over the source ranks. s is
+                # at most 8, the blocks one XCD holds in flight (32 workgroups, 4 tiles a block), and at most
+                # nblk / 16, so every XCD starts in the first half of the list, away from the last GEMM1 tiles
+                s = fx.Int32(nblk >> 4)
+                s = (s < 8).select(s, fx.Int32(8))
+                per = c2 // XCDS
+                q = (j2 >> 3) + per * s * xcd
+                q = (q >= per * nblk).select(q - per * nblk, q)
+                j2 = is1.select(j2, q * XCDS + xcd)
             # the expert = the number of experts whose blocks end at or before the block (a ballot over the lanes'
             # block ends)
-            mb = is1.select(item // c1, (item - n1) // c2)
-            nbt = is1.select(item % c1, (item - n1) % c2)
+            mb = is1.select(item // c1, j2 // c2)
+            nbt = is1.select(item % c1, j2 % c2)
             endv = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, 256 + lane * 4), alignment=4))
             cntv = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, lane * 4), alignment=4))
             below = fx.Int64(fx.rocdl.ballot(T.i64, (lane < epr) & (endv <= mb)))
