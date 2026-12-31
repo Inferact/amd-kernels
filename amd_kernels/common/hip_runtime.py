@@ -10,7 +10,9 @@ context. The raw HIP calls in this package must all resolve there, as in the
 ``_C_stable_libtorch`` CMake target.
 
 ``allocate_shared_buffer_and_handle`` / ``open_mem_handle`` are vLLM's
-``_custom_ops`` of the same names (``csrc/custom_all_reduce.cu``) through ctypes.
+``_custom_ops`` of the same names (``csrc/custom_all_reduce.cu``) through ctypes;
+``allocate_buffer_and_handle`` is the cached-memory counterpart, and
+``exchange_handles`` hands every rank's handles to every rank.
 """
 
 import ctypes
@@ -76,6 +78,7 @@ def _hip():
         ctypes.c_size_t,
         ctypes.c_uint,
     ]
+    lib.hipMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
     lib.hipMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
     lib.hipIpcGetMemHandle.argtypes = [ctypes.POINTER(_IpcHandle), ctypes.c_void_p]
     lib.hipIpcOpenMemHandle.argtypes = [
@@ -118,3 +121,38 @@ def open_mem_handle(raw: bytes) -> int:
     )
     assert rc == 0, f"hipIpcOpenMemHandle failed: {rc}"
     return ptr.value
+
+
+def allocate_buffer_and_handle(nbytes: int, device: torch.device) -> tuple[int, bytes]:
+    """A ``hipMalloc`` buffer (cached device memory) on ``device``, never freed ->
+    (its address, the 64 raw bytes of its IPC handle)."""
+    hip = _hip()
+    ptr = ctypes.c_void_p()
+    with torch.cuda.device(device):
+        rc = hip.hipMalloc(ctypes.byref(ptr), nbytes)
+    assert rc == 0, f"hipMalloc({nbytes}) failed: {rc}"
+    h = _IpcHandle()
+    rc = hip.hipIpcGetMemHandle(ctypes.byref(h), ptr)
+    assert rc == 0, f"hipIpcGetMemHandle failed: {rc}"
+    return ptr.value, ctypes.string_at(ctypes.addressof(h), ctypes.sizeof(h))
+
+
+def exchange_handles(obj, rank: int, world: int, group) -> list:
+    """Every rank's ``obj`` (picklable: handles, addresses), in group-rank order;
+    a collective over ``group`` (a CPU process group)."""
+    import torch.distributed as dist
+
+    out = [[None] for _ in range(world)]
+    out[rank][0] = obj
+    ranks = sorted(dist.get_process_group_ranks(group=group))
+    for i, r in enumerate(ranks):
+        dist.broadcast_object_list(out[i], src=r, group=group, device="cpu")
+    return [o[0] for o in out]
+
+
+def memset(ptr: int, value: int, nbytes: int, device: torch.device) -> None:
+    """``hipMemset`` of raw device memory on ``device`` (synchronous)."""
+    with torch.cuda.device(device):
+        rc = _hip().hipMemset(ctypes.c_void_p(ptr), value, nbytes)
+        assert rc == 0, f"hipMemset failed: {rc}"
+        torch.cuda.synchronize(device)
