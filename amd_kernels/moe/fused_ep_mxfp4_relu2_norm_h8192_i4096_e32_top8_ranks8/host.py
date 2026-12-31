@@ -17,6 +17,8 @@ from .kernel import (CTL_BYTES, E, H, I, NE_MAX, READY_STRIDE, TM, TOPK, compile
 
 MAX_TOKENS = TM
 ND = 128  # dispatch workgroups per rank
+# from this many tokens a rank forms its square sums in the combine (8-wave tier; benchmark_experts.py)
+SQ_FROM = 192
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weights for an expert with several blocks, waves per
 # workgroup, persistent workgroups); fastest per DP8 decode count on 8 x MI350X (sweep_dispatch.py)
@@ -217,7 +219,7 @@ class ExpertParallel:
         assert norm_scale.shape == (self.epr * self.world, H) and norm_scale.dtype == torch.float32
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,
                            tn2=tn2, pf2=pf2, nb2=nb2, hot=hot, nwv=nwv, quant_in=quant_in, fp8_ret=fp8_return,
-                           w2r=int(w2r))
+                           w2r=int(w2r), sq_from=SQ_FROM)
         _run_compiled(fn, x.view(-1) if quant_in else x.view(torch.uint8).view(-1), xs, tid, tw, w.w1.view(-1),
                       w.w1_scale.view(-1), self.q, self.s, w.w2.view(-1), w.w2_scale.view(-1), out,
                       norm_scale.contiguous().view(-1), self.loc, self.ready, self.rank, m, self._rows,
