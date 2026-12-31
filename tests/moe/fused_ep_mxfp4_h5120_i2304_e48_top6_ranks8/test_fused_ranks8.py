@@ -387,11 +387,13 @@ def _own_arena_rows(ep, m):
     return out
 
 
-def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_return):
+def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_return, fp4_gemm2=False):
     """``ExpertParallel(fp4_dispatch=True)`` (``shared_expert``: with the FP8 shared expert and MXFP8 rows, else MXFP8
-    and bf16 rows; ``fp8_return``: and the MXFP8 return): where the group's hint is above ``FP4_DISPATCH_HINT`` the
-    output against ``reference.ep_reference(mxfp4_dispatch=True)`` (cosine >= 0.99999, each row >= 0.9999; with the
-    MXFP8 return its bounds) and the rows the rank sent to itself bit for bit against ``reference.quantize_mxfp4``;
+    and bf16 rows; ``fp8_return``: and the MXFP8 return; ``fp4_gemm2``: and the MXFP4 activations, FP4 x FP4 GEMM2):
+    where the group's hint is above ``FP4_DISPATCH_HINT`` the output against
+    ``reference.ep_reference(mxfp4_dispatch=True, mxfp4_gemm2=fp4_gemm2)`` (cosine >= 0.99999, each row >= 0.9999;
+    with the MXFP8 return its bounds) and the rows the rank sent to itself bit for bit against
+    ``reference.quantize_mxfp4``;
     other calls (lower hint, or each rank's own count) the MXFP8 contract; two runs and a graph replay bit for bit;
     nothing compiles after the warm-up."""
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import host
@@ -403,7 +405,7 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
     shared = wl.make_fp8_shared(500 + rank, dev) if shared_expert else None
     w = ExpertWeights.from_row_major(*raws[rank], shared_expert=shared)
     ep = ExpertParallel(rank, WORLD, dist.group.WORLD, dev, epr=epr, shared_expert=shared_expert,
-                        fp8_return=fp8_return, fp4_dispatch=True)
+                        fp8_return=fp8_return, fp4_dispatch=True, fp4_gemm2=fp4_gemm2)
     ep.warm_up(w)
     orig = MlirCompiler.compile
 
@@ -426,8 +428,8 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
                 out = ep(*args, w, tw, ids, rows_hint=hint)
                 again = ep(*args, w, tw, ids, rows_hint=hint)
                 torch.cuda.synchronize()
-                tag = (f"rank {rank} fp4_dispatch case {ci} {kind} counts {counts} hint {hint} "
-                       f"{'bf16' if bf16 else 'mxfp8'}")
+                tag = (f"rank {rank} fp4_dispatch{' fp4_gemm2' if fp4_gemm2 else ''} case {ci} {kind} counts {counts} "
+                       f"hint {hint} {'bf16' if bf16 else 'mxfp8'}")
                 if not torch.equal(out, again):
                     errors.append(f"{tag}: two runs differ")
                 if not m:
@@ -445,7 +447,8 @@ def fp4_dispatch_worker(rank, errors, cases, graph_counts, shared_expert, fp8_re
                     q, s = ref.quantize_mxfp8(x[sel])
                 else:
                     q, s = (x[sel], None) if bf16 else (codes[sel], scales[sel])
-                want = ref.ep_reference(q, s, raws, tw[sel], ids[sel], shared, mxfp8_return=f8, mxfp4_dispatch=a4)
+                want = ref.ep_reference(q, s, raws, tw[sel], ids[sel], shared, mxfp8_return=f8, mxfp4_dispatch=a4,
+                                        mxfp4_gemm2=a4 and fp4_gemm2)
                 cos, row = _cos(out[sel], want)
                 lo, lo_row = (0.99995, 0.9995) if f8 else (0.99999, 0.9999)
                 if not (cos >= lo and row >= lo_row):
@@ -504,6 +507,20 @@ def test_ranks8_fp4_dispatch_bf16():
 def test_ranks8_fp4_dispatch_64_row_graph():
     # a graph of the 64-row tier with MXFP4 rows (the group's hint 384)
     run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[4:5], [384, 300, 0, 7, 200, 48, 161, 96], True, False, timeout=1800)
+
+
+def test_ranks8_fp4_gemm2_fp8_return():
+    # the served decode path: shared expert, MXFP8 return, MXFP4 rows and the FP4 x FP4 GEMM2
+    run_on_8_gpus(fp4_dispatch_worker, FP4_CASES, FP4_GRAPH, True, True, True, timeout=1800)
+
+
+def test_ranks8_fp4_gemm2_bf16():
+    run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[:7] + FP4_CASES[8:], FP4_GRAPH, False, False, True, timeout=1800)
+
+
+def test_ranks8_fp4_gemm2_64_row_graph():
+    run_on_8_gpus(fp4_dispatch_worker, FP4_CASES[4:5], [384, 300, 0, 7, 200, 48, 161, 96], True, False, True,
+                  timeout=1800)
 
 
 def threshold_worker(rank, errors, cases, name, keyword, options):

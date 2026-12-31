@@ -64,6 +64,8 @@ MIX_FROM = 511
 # with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
 # tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
 FP4_DISPATCH_HINT = DISPATCH[3][0]
+# fp4_gemm2: the 128-row tier's GEMM2 ring stages, in the LDS of 3 MXFP8 ones (8 ranks, epr 49: -1 us at 612-720 tokens)
+A4G2_NB2_128 = 6
 
 
 def _fp4_call(rows_hint) -> bool:
@@ -250,8 +252,11 @@ class ExpertParallel:
     ``rows_hint`` above ``FP4_DISPATCH_HINT`` send the routed rows as MXFP4, quantized from the input
     (``reference.ep_reference(mxfp4_dispatch=True)``); the shared expert keeps the MXFP8 rows. Every rank must pass
     the same ``rows_hint`` to a call: ranks on both sides of the bound would read each other's rows in the wrong
-    format, so such a call traps on the device. ``shared_split`` (with ``shared_expert``, rank-local): in the 128-row
-    tier the shared expert's GEMM2 tiles go to the 8 XCD queues by column tile instead of XCD 0's run
+    format, so such a call traps on the device. ``fp4_gemm2`` (experimental, with ``fp4_dispatch``): those calls also
+    quantize the routed experts' activations (GEMM1's output) to MXFP4 and run GEMM2 as FP4 x FP4
+    (``reference.ep_reference(mxfp4_gemm2=True)``); the shared expert keeps MXFP8. A rank-local choice (the
+    activations never leave the rank). ``shared_split`` (with ``shared_expert``, rank-local): in the 128-row tier the
+    shared expert's GEMM2 tiles go to the 8 XCD queues by column tile instead of XCD 0's run
     (``compile_fused(shared_split=True)``; the same outputs): faster under uniform and Zipf routing and the decode
     popularity, slower when one rank receives every route. ``early_claims`` (rank-local): the 64-row tier's calls claim
     every record slot at once instead of once the route's rows are acknowledged (``compile_fused(early_claims=True)``;
@@ -263,12 +268,14 @@ class ExpertParallel:
     def __init__(self, rank: int, world: int, group, device: torch.device, epr: int = E,
                  shared_expert: bool = False, fp8_return: bool = False, fp4_dispatch: bool = False,
                  shared_split: bool = False,
-                 early_claims: bool = False, mixed_blocks: bool = False):
+                 fp4_gemm2: bool = False, early_claims: bool = False, mixed_blocks: bool = False):
         assert world in (2, 4, 8) and 1 <= epr <= NE_MAX - int(shared_expert)
+        assert fp4_dispatch or not fp4_gemm2, "fp4_gemm2 runs in the calls with MXFP4 rows (fp4_dispatch)"
         self.rank, self.world, self.device, self.epr, self.group = rank, world, device, epr, group
         self.shared_expert = shared_expert
         self.fp8_return = fp8_return
         self.fp4_dispatch = fp4_dispatch
+        self.fp4_gemm2 = fp4_gemm2
         self.shared_split = shared_split
         self.early_claims = early_claims
         self.mixed_blocks = mixed_blocks
@@ -363,6 +370,10 @@ class ExpertParallel:
             kwargs["a4"] = True
             if self.mixed_blocks and _mix_call(sized, True):
                 kwargs["mix"] = True
+            if self.fp4_gemm2:
+                kwargs["a4g2"] = True
+                if bm == 128:
+                    nb2 = A4G2_NB2_128
         if self.early_claims and bm == 64:
             kwargs["early_claims"] = True
         fn = compile_fused(world=self.world, epr=self.epr, nd=ND, nw=nw, bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1,

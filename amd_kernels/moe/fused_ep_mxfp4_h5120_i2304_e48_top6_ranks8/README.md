@@ -23,6 +23,9 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
   (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
   disagree traps). Validate the model's accuracy before use.
+- `fp4_gemm2` (experimental, with `fp4_dispatch`): those calls also write the routed experts' activations (GEMM1's
+  output) as MXFP4 and run their GEMM2 as FP4 x FP4 (`reference.ep_reference(mxfp4_gemm2=True)`); the shared expert
+  keeps MXFP8. Rank-local. Validate the model's accuracy before use.
 - `shared_split` (with `shared_expert`, 128-row tier, rank-local): the shared GEMM2 tiles over the 8 XCD queues.
 - `early_claims` (64-row tier, rank-local): every record slot claimed at once; faster under uniform, slower under zipf.
 - `mixed_blocks` (with `fp4_dispatch`, 64-row tier from `host.MIX_FROM`): experts above 64 rows in 128-row blocks.
@@ -32,28 +35,25 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 - `ExpertWeights.from_row_major`: one layer's local experts (and its FP8 shared expert) in the kernel layouts.
 - `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective); calling it runs a layer.
 - `ExpertParallel.warm_up`: compiles every variant (a collective, before capture).
-- `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.DISPATCH` / `host.sized_tokens` pick the
-  tile tier by token count.
+- `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.sized_tokens` picks the tile tier.
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP4 rows, MXFP8 return, rows hint =
-T, graph replay over 40 weight sets, us per call (max over ranks), the mean of two runs per arm; popularity =
-DeepSeek-V4.1-Flash decode expert counts through the placement. Cells: the 128-row tier claiming every queue item
-early / its queues' last `SYNC_TAIL` items late; uniform: the difference.
+8 x MI355X, epr 49 (EPLB), routed + shared expert, MXFP4 rows, MXFP8 return, hint = T, 40 weight sets, us per call (max
+over ranks), two runs per arm; popularity: decode expert counts. Cells: without / with `fp4_gemm2`; uniform: the Δ.
 
-| T per rank | 576 | 612 | 666 | 720 | 820 | 1024 |
-|---|---|---|---|---|---|---|
-| popularity | 268.6 / 263.5 | 274.9 / 270.2 | 290.0 / 283.6 | 299.9 / 294.1 | 319.1 / 312.1 | 365.1 / 358.1 |
-| uniform, Δ | - | -8.5 | - | -4.0 | - | -5.3 |
+| T per rank | 336 | 432 | 612 | 720 |
+|---|---|---|---|---|
+| popularity | 208.0 / 202.3 | 228.6 / 221.9 | 268.9 / 257.6 | 293.0 / 281.4 |
+| uniform, Δ | - | -3.2 | -5.5 | - |
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 432,576,612,666,720,820,1024 --fp4-dispatch --fp8-return --early-claims
+torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --shared \
+    --hint 1 --epr 49 --tokens 336,432,612,720 --fp4-dispatch --fp8-return --fp4-gemm2 --early-claims --mixed-blocks
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
