@@ -28,8 +28,8 @@ def scenario():
     bias = torch.zeros(256, device="cuda")
     bad = []
     for sort in (True, False):
-        for m in (7, 1, 14, 28, 56, 72, 112, 144, 224, 250, 257, 260, 288, 289, 336, 448, 449, 700, 1024, 1025, 4096,
-                  16384):
+        for m in (7, 1, 14, 28, 56, 72, 112, 144, 224, 250, 257, 260, 288, 289, 336, 448, 449, 512, 513, 700, 1024,
+                  1025, 4096, 16384):
             before = len(late)
             router_sigmoid_bias_top8_e256_h8192(torch.randn(m, 8192, dtype=torch.bfloat16, device="cuda"), w, bias,
                                                 2.828, expert_offset=64, sort=sort)

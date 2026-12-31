@@ -12,7 +12,7 @@ _ROUTES = Routes("expert_routing", {(8192, 256, 8): "amd_kernels.moe.router_sigm
 _OP = _ROUTES.op
 # measured, graph replay, MI355X (benchmarks/moe/router_sigmoid_bias_top8_e256_h8192/benchmark_router.py)
 ROWS = Rows((1, 448), (1025, 32768))
-ROWS_NO_SORT = Rows((1, 448))  # the prefill pair without the sort is not measured
+ROWS_NO_SORT = Rows((1, 512))  # the prefill pair without the sort is not measured
 
 
 def expert_routing_shapes() -> frozenset:
