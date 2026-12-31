@@ -18,6 +18,10 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
   weight 1, its slot added last (`reference.ep_reference(shared_expert=...)`), up to `host.SHARED_TOKENS` tokens.
 - `fp8_return` (experimental): a call where every rank runs the 128-row tier returns the routed rows as MXFP8 (e8m0
   per 32 columns; `reference.ep_reference(mxfp8_return=True)`). Validate the model's accuracy before use.
+- `fp4_dispatch` (experimental): a call whose rows hint is above `host.FP4_DISPATCH_HINT` (512) sends the routed rows
+  as MXFP4 (e8m0 of `ceil_pow2(amax / 6)` per 32 columns, e2m1 nearest even) and runs GEMM1 as FP4 x FP4
+  (`reference.ep_reference(mxfp4_dispatch=True)`). Every rank must pass the same rows hint (a call whose ranks
+  disagree traps). Validate the model's accuracy before use.
 
 ## Entry points
 
@@ -30,15 +34,14 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 
 ## Performance
 
-8 x MI355X, epr 49 with an EPLB placement, MXFP8 rows, rows hint = T, graph replay of 8 inputs, us per call (max over
-ranks), mean of two same-session runs per arm in ABBA order. Cells: without / with `fp8_return`.
+8 x MI355X, epr 49 with an EPLB placement, routed + shared expert in the launch, MXFP8 rows, rows hint = T, graph replay
+over 40 weight sets, us per call (event time), mean of two same-session runs per arm in ABBA order; popularity =
+DeepSeek-V4.1-Flash decode expert counts through the placement. Cells: without / with `fp4_dispatch`.
 
-| T per rank | 576 | 672 | 768 |
+| T per rank | 612 | 666 | 720 |
 |---|---|---|---|
-| uniform, routed + shared expert | 282.5 / 268.7 | 305.5 / 286.8 | 329.0 / 305.0 |
-| uniform, routed | 268.5 / 249.2 | 292.8 / 268.9 | 315.3 / 288.3 |
-| zipf, routed + shared expert | 398.7 / 376.4 | 449.2 / 419.0 | 479.8 / 445.9 |
-| zipf, routed | 391.7 / 366.8 | 439.6 / 404.5 | 468.7 / 430.4 |
+| popularity | 312.2 / 292.6 | 327.4 / 306.5 | 341.7 / 320.8 |
+| uniform | 289.0 / 272.3 | 301.5 / 284.8 | 308.1 / 292.8 |
 
 ## Tests
 
@@ -46,7 +49,7 @@ ranks), mean of two same-session runs per arm in ABBA order. Cells: without / wi
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
 torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
-    --shared --hint 1 --epr 49 --tokens 576,672,768 --routes uniform,zipf --fp8-return  # the table's arms: +/- flag
+    --shared --hint 1 --epr 49 --tokens 612,666,720 --routes uniform --fp4-dispatch  # the table's arms: +/- flag
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
