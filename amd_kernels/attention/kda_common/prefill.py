@@ -9,7 +9,14 @@ from amd_kernels import routes
 from amd_kernels.routes import Routes
 
 _NAMES = ("heads", "head_dim")
-_ROUTES = Routes("kda_prefill", {(12, 128): "amd_kernels.attention.kda_prefill_h12_d128"}, _NAMES)
+_ROUTES = Routes(
+    "kda_prefill",
+    {
+        (12, 128): "amd_kernels.attention.kda_prefill_h12_d128",
+        (96, 128): "amd_kernels.attention.kda_prefill_h96_d128",
+    },
+    _NAMES,
+)
 _TABLE = Routes("kda_prefill_chunk_table", _ROUTES.hosts, _NAMES)
 _OP = _ROUTES.op
 

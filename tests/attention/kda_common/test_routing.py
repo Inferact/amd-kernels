@@ -102,7 +102,7 @@ def test_reason_takes_the_op_arguments(name, mod, op, reason, args, fn, exports)
 
 def test_shapes_are_the_table_keys():
     assert E.kda_decode_fb_gate_spec_shapes() == frozenset(decode._ROUTES.hosts) == {(12, 128)}
-    assert E.kda_prefill_shapes() == frozenset(prefill._ROUTES.hosts) == {(12, 128)}
+    assert E.kda_prefill_shapes() == frozenset(prefill._ROUTES.hosts) == {(12, 128), (96, 128)}
     assert E.kda_mono_decode_shapes() == frozenset(mono._ROUTES.hosts) == {(7168, 12, 128)}
 
 

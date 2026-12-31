@@ -8,11 +8,11 @@ the shape package that serves it, so the caller imports no shape package:
 | op | key, read from | shape packages |
 |---|---|---|
 | `kda_decode_fb_gate_spec` | (heads, head_dim) of the recurrent state [slots, heads, d, d] | `kda_decode_fb_gate_spec_h12_d128` |
-| `kda_prefill` | (heads, head_dim) of the recurrent state cache | `kda_prefill_h12_d128` |
+| `kda_prefill` | (heads, head_dim) of the recurrent state cache | `kda_prefill_h12_d128`, `kda_prefill_h96_d128` |
 | `kda_verify_rmsnorm` | (heads, value dim) of the read-only checkpoint | `kda_verify_rmsnorm_h12_d128` |
 | `kda_mono_decode` | (hidden, heads, head_dim) of `prefix` [S, hidden] and the state | `kda_mono_decode_k1_h12_d128` |
 
-The single-rank kernels take no world size: 12 local heads already are the TP8 shard. Arguments, dtypes and the
+The single-rank kernels take no world size: 12 local heads already are the TP8 shard (96 heads: TP1). Arguments, dtypes and the
 numerics contract are the routed package's (its `reference.py`); the entry's outputs and in-place states are bit for bit
 those of the direct package call. For a call no package serves, `*_blocker` (the op's own arguments) returns a
 one-line reason and the caller falls back; it reads only shapes, dtypes, strides and host ints (no device read, safe

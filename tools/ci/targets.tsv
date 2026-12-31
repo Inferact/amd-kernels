@@ -97,6 +97,7 @@ attention/fp8_dense_mla_decode_h96_kv512/test_warm_up.py	compile
 attention/fp8_sparse_mla_decode_dcp8_h96_kv512_top2048/test_compile.py	compile
 attention/kda_decode_fb_gate_spec_h12_d128/test_compile.py	compile
 attention/kda_prefill_h12_d128/test_compile.py	compile
+attention/kda_prefill_h96_d128/test_compile.py	compile
 attention/norm_rope_fp8_insert_d128_rot64/test_compile.py	compile
 attention/norm_rope_insert_d64_rot64/test_compile.py	compile
 attention/norm_rope_nvfp4_insert_d128_rot64_p128/test_compile.py	compile
