@@ -109,30 +109,40 @@ def test_aux_mean(m):
     assert same(out[:5], run(d))
 
 
-def _repeats(m, post=False, n=3, **kw):
-    """The seam with a carried pre gate, MXFP8 on (without the post-mix: the Engram layers' attention seam): bitwise
-    equal over n repeats of the same inputs."""
-    d = make(m, post=post, pre=True)
+def _repeats(m, post=False, n=3, pre=True, **kw):
+    """The seam with a carried pre gate (``pre``), MXFP8 on (without the post-mix: the Engram layers' attention seam):
+    bitwise equal over n repeats of the same inputs."""
+    d = make(m, post=post, pre=pre)
     out = run(d, quant=True, **kw)
     torch.cuda.synchronize()
     return all(same(run(d, quant=True, **kw), out) for _ in range(n))
 
 
+@pytest.mark.parametrize("aux", (False, True))
 @pytest.mark.parametrize("m", (16, 256, 288, 384, 512, 576, 720))
-def test_nopost_pre_repeat_where_served(m):
-    """Wherever mhc_common serves the seam (mhc_post_pre_rmsnorm_blocker), the no-post call with a carried pre gate
-    repeats bitwise."""
+def test_nopost_pre_repeat_where_served(m, aux):
+    """Wherever mhc_common serves the no-post call with a carried pre gate (mhc_post_pre_rmsnorm_blocker given that
+    call), it repeats bitwise."""
     from amd_kernels.norm import mhc_post_pre_rmsnorm_blocker
 
-    if mhc_post_pre_rmsnorm_blocker(torch.empty(m, 4, H, dtype=torch.bfloat16, device="meta")) is not None:
-        pytest.skip(f"mhc_common does not serve the seam at {m} rows")
-    assert _repeats(m)
+    residual = torch.empty(m, 4, H, dtype=torch.bfloat16, device="meta")
+    pre_mix = torch.empty(m, 4, device="meta")
+    if mhc_post_pre_rmsnorm_blocker(residual, pre_mix=pre_mix, aux_mean=aux) is not None:
+        pytest.skip(f"mhc_common does not serve this call at {m} rows")
+    assert _repeats(m, aux_mean=aux)
 
 
 @pytest.mark.parametrize("m", (512, 720, 1024))
 def test_post_aux_repeat(m):
     """mhc_common serves the aux_mean variant at any row count; with the post-mix it repeats bitwise there."""
     assert _repeats(m, post=True, aux_mean=True)
+
+
+@pytest.mark.parametrize("aux", (False, True))
+@pytest.mark.parametrize("m", (512, 720))
+def test_nopost_ident_repeat_large_m(m, aux):
+    """Without a pre_mix (collapse is stream 0) the no-post call stays on ``kernel.py`` and repeats in every tier."""
+    assert _repeats(m, pre=False, aux_mean=aux)
 
 
 @pytest.mark.parametrize("aux", (False, True))
