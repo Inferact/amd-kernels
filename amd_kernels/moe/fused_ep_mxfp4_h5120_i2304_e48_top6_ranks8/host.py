@@ -60,6 +60,14 @@ def _mxfp8_return(bm: int, n_tokens: int) -> bool:
 # popularity at 336-512 tokens per rank, -60..-180 hot; +2..+11 uniform / Zipf 1.2 at 288-432 (hence an option)
 MIX_FROM = 511
 
+# tile-major XCD runs in the 128-row tier only: in the 64-row tier (sized 512) it lost up to 4 us under uniform routing
+TILE_MAJOR_FROM = DISPATCH[-2][0] + 1
+
+
+def _tile_major(n_tokens: int) -> bool:
+    """Whether a call sized for ``n_tokens`` orders its multi-block experts' tiles column tile by column tile."""
+    return n_tokens >= TILE_MAJOR_FROM
+
 
 # with fp4_dispatch, a call whose rows hint is above this many tokens sends its routed rows as MXFP4: the 32- / 64-row
 # tier boundary, so every rank runs the 64- or 128-row tier, whose GEMM1 bodies take MXFP4 rows
@@ -319,7 +327,8 @@ class ExpertParallel:
                 s = sized_tokens(m, hint)
                 first.setdefault((config_for(s), self.shared_expert and self.runs_shared_expert(w, m, hint), a4,
                                   self.mixed_blocks and _mix_call(s, a4),
-                                  self.fp8_return and _mxfp8_return(config_for(s)[0], s)), (m, hint))
+                                  self.fp8_return and _mxfp8_return(config_for(s)[0], s),
+                                  _tile_major(s)), (m, hint))
         for m, hint in first.values():
             ids = torch.full((m, TOPK), -1, dtype=torch.int32, device=dev)
             tw = torch.zeros((m, TOPK), dtype=torch.float32, device=dev)
@@ -365,6 +374,8 @@ class ExpertParallel:
                 kwargs["shared_split"] = True
         if self.fp8_return and _mxfp8_return(bm, sized):
             kwargs["retfp8"] = True
+        if _tile_major(sized):
+            kwargs["tile_major"] = True
         if self.fp4_dispatch and _fp4_call(rows_hint):
             assert bm >= 64
             kwargs["a4"] = True

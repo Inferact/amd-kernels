@@ -576,6 +576,21 @@ def test_ranks8_mixed_blocks_bitwise():
                       timeout=1800)
 
 
+TILE_MAJOR_CASES = [("skew", [600] * WORLD), ("hot", [600, 0, 5, 300, 64, 1, 128, 33]), ("skew", [1024] * WORLD)]
+
+
+def test_ranks8_tile_major_bitwise():
+    # tile-major against block-major XCD runs (TILE_MAJOR_FROM above every sized count): the default pool (MXFP8 rows,
+    # bf16 return) in the 128-row tier
+    run_on_8_gpus(threshold_worker, TILE_MAJOR_CASES, "TILE_MAJOR_FROM", "tile_major", {}, timeout=1800)
+
+
+def test_ranks8_tile_major_bitwise_served():
+    # the same with the shared expert, the MXFP8 return (the 128-row tier's late retire), MXFP4 rows and fp4_gemm2
+    served = {"shared_expert": True, "fp8_return": True, "fp4_dispatch": True, "fp4_gemm2": True}
+    run_on_8_gpus(threshold_worker, TILE_MAJOR_CASES, "TILE_MAJOR_FROM", "tile_major", served, timeout=1800)
+
+
 def _seed_epoch(ep, calls):
     """Leave a fresh pool as ``calls`` earlier calls would have: the local epoch, and this rank's arrival and finish
     words of every source rank (every rank seeds its own words, between barriers)."""

@@ -33,27 +33,27 @@ Options (`ExpertParallel` keywords; the design is in the `kernel.py` module docs
 ## Entry points
 
 - `ExpertWeights.from_row_major`: one layer's local experts (and its FP8 shared expert) in the kernel layouts.
-- `ExpertParallel`: one rank's IPC pool, control words and scratch (a collective); calling it runs a layer.
-- `ExpertParallel.warm_up`: compiles every variant (a collective, before capture).
-- `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.sized_tokens` picks the tile tier.
+- `ExpertParallel`: one rank's pool, control words and scratch; a call runs a layer, `warm_up` compiles (collectives).
+- `moe.prepare_expert_parallel` / `moe.expert_parallel`: the op entries; `host.DISPATCH` picks the tile tier by tokens.
 
 ## Performance
 
-8 x MI355X, epr 49 (EPLB), routed + shared expert, MXFP4 rows, MXFP8 return, hint = T, 40 weight sets, us per call (max
-over ranks), two runs per arm; popularity: decode expert counts. Cells: without / with `fp4_gemm2`; uniform: the Δ.
+8 x MI355X, epr 49 (EPLB), shared expert, MXFP4 rows, MXFP8 return, `fp4_gemm2`, hint = T, us per call (max over ranks);
+popularity: decode expert counts; uniform / zipf 1.2 / hot: in-repo. Cells: block-major / tile-major + late retire.
 
-| T per rank | 336 | 432 | 612 | 720 |
-|---|---|---|---|---|
-| popularity | 208.0 / 202.3 | 228.6 / 221.9 | 268.9 / 257.6 | 293.0 / 281.4 |
-| uniform, Δ | - | -3.2 | -5.5 | - |
+| T per rank | 612 | 720 | 1024 |
+|---|---|---|---|
+| popularity | 258.6 / 254.5 | 282.5 / 276.0 | 344.6 / 333.2 |
+| uniform | - | 269.1 / 266.8 | 347.0 / 339.3 |
+| zipf 1.2 | - | 486.1 / 474.3 | 615.9 / 597.3 |
+| hot | - | 1095.2 / 1034.4 | 1507.2 / 1434.9 |
 
 ## Tests
 
 ```bash
 python3 -m pytest tests/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 -q
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py
-torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --shared \
-    --hint 1 --epr 49 --tokens 336,432,612,720 --fp4-dispatch --fp8-return --fp4-gemm2 --early-claims --mixed-blocks
+torchrun --nproc-per-node 8 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_experts.py --mxfp8 \
+    --shared --hint 1 --epr 49 --tokens 612,720,1024 --fp4-dispatch --fp8-return --fp4-gemm2
 AKR_EP_TRACE=1 python3 benchmarks/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/benchmark_timeline.py --world 8
 ```
 
