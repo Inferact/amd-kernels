@@ -91,7 +91,7 @@ def test_ragged_batch():
     _check(out, ref, cu)
 
 
-@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+@pytest.mark.parametrize("splits", [1, 2, 4, 8, 16])
 def test_splits(splits):
     seqs = [(2048, 32768), (700, 9000)]
     q, kv, bt, cu, sl, mq, mk = _problem(seqs, seed=2)
@@ -179,7 +179,7 @@ def test_new_kv_single_sequence(new, prefix):
     _check(out, ref, cu, rows)
 
 
-@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+@pytest.mark.parametrize("splits", [1, 2, 4, 8, 16])
 def test_new_kv_ragged_splits_strided(splits):
     seqs = [(1000, 5000), (2048, 70001), (300, 0), (17, 40000), (2500, 1), (1, 9000), (64, 63), (65, 64), (100, 0), (5, 0)]
     q, kv, bt, cu, sl, mq, mk = _problem(seqs, seed=12)
@@ -220,3 +220,57 @@ def test_new_kv_graph_replay():
         assert torch.equal(out, _run_new(q, kv, bt, cu, sl, mq, mk, kn, vn, splits=splits))
         ref = fp8kv_prefill_reference(q, kv, bt, cu, sl, one, one, SCALE, k_new=kn, v_new=vn)
         _check(out, ref, cu)
+
+
+def _host_lens(seqs):
+    return [n for n, _ in seqs], [n + p for n, p in seqs]
+
+
+# Batches mixing short and long new-token counts and prefixes, a cold sequence, a tiny-T long-P sequence, and many
+# small similar sequences.
+SEQ_LENS_HOST_CASES = [
+    [(2048, 60000), (300, 120000)],
+    [(1500, 50000), (200, 9000), (700, 200000), (64, 0)],
+    [(180, 100000), (2373, 4000), (1000, 6000)],
+    [(5, 70000), (2000, 300)],
+    [(100, 0), (300, 0)],
+    [(128, 5000)] * 12,
+]
+
+
+def test_seq_lens_host_matches_single_sequence_calls():
+    """With host lengths, each sequence's rows equal a call with that sequence alone at its planned split count bit for
+    bit when the package plans one launch per sequence, and the batched call's otherwise."""
+    from amd_kernels.attention.fp8kv_prefill_bf16mfma_gqa8_d128_p32 import plan_launches
+
+    per_sequence = 0
+    for k, seqs in enumerate(SEQ_LENS_HOST_CASES):
+        q, kv, bt, cu, sl, mq, mk = _problem(seqs, seed=20 + k)
+        kn, vn = _new_kv(cu, 40 + k, strided=True)
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device="cuda")
+        one = torch.ones(1, device="cuda")
+        fp8kv_prefill(q, kv, bt, cu, sl, mq, mk, out, None, one, one, SCALE, k_new=kn, v_new=vn,
+                      seq_lens_host=_host_lens(seqs))
+        plan = plan_launches(*_host_lens(seqs), torch.cuda.get_device_properties(q.device).multi_processor_count)
+        if plan is None:
+            assert torch.equal(out, _run_new(q, kv, bt, cu, sl, mq, mk, kn, vn)), k
+            continue
+        per_sequence += 1
+        for i, (n, p) in enumerate(seqs):
+            a, b = int(cu[i]), int(cu[i + 1])
+            cu1 = torch.tensor([0, n], dtype=torch.int32, device="cuda")
+            alone = _run_new(q[a:b], kv, bt[i:i + 1], cu1, sl[i:i + 1], n, n + p, kn[a:b], vn[a:b], splits=plan[i])
+            assert torch.equal(out[a:b], alone), (k, i)
+    assert per_sequence >= 3  # non-vacuity: most cases take the per-sequence launches
+
+
+def test_seq_lens_host_reference():
+    seqs = [(1024, 30000), (200, 60000), (64, 0), (700, 3000)]
+    q, kv, bt, cu, sl, mq, mk = _problem(seqs, seed=30)
+    kn, vn = _new_kv(cu, 31)
+    ds = (1.7, 0.6)
+    d = [torch.tensor([x], device="cuda") for x in ds]
+    out = torch.empty(q.shape, dtype=torch.bfloat16, device="cuda")
+    fp8kv_prefill(q, kv, bt, cu, sl, mq, mk, out, None, *d, SCALE, k_new=kn, v_new=vn, seq_lens_host=_host_lens(seqs))
+    ref = fp8kv_prefill_reference(q, kv, bt, cu, sl, *d, SCALE, k_new=kn, v_new=vn)
+    _check(out, ref, cu)

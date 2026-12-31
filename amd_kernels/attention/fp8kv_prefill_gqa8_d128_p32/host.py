@@ -59,7 +59,7 @@ def workspace_elems(num_seqs: int, max_seqlen_q: int, splits: int) -> int:
 
 def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q: int, max_seqlen_kv: int,
                   out, q_descale, k_descale, v_descale, softmax_scale: float, *, splits: int | None = None,
-                  workspace=None):
+                  workspace=None, seq_lens_host=None):
     """Causal prefill attention of new tokens over their sequence's whole paged FP8 cache (prefix + themselves).
 
     Args:
@@ -69,6 +69,7 @@ def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q
         max_seqlen_q / max_seqlen_kv: host bounds of the batch (grid and split choice).
         out: ``[T, 8, 128]`` bf16.
         q_descale / k_descale / v_descale: fp32 ``[1]`` tensors.
+        seq_lens_host: host lengths, as the entry passes them; this kernel plans one launch over the batch.
     """
     num_seqs = block_table.shape[0]
     if splits is None:
