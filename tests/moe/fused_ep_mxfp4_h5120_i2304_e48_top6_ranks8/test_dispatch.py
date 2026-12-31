@@ -98,6 +98,15 @@ def test_fp4_dispatch_hint_is_a_tier_edge():
     assert host._fp4_call(host.FP4_DISPATCH_HINT + 1) and not host._fp4_call(host.FP4_DISPATCH_HINT)
 
 
+def test_fp4_dispatch_from_the_64_row_tier(compiled):
+    # the bound is the 32- / 64-row tier edge: a hint of 161 sends MXFP4 rows to the 64-row tier, 160 does not
+    assert host.FP4_DISPATCH_HINT == host.DISPATCH[3][0] == 160
+    ep = _pool(shared_expert=True, fp4_dispatch=True)
+    kw = _call(compiled, ep, 100, 161)
+    assert (kw.get("a4"), kw["bm"]) == (True, 64)
+    assert "a4" not in _call(compiled, ep, 80, 160)
+
+
 @pytest.mark.parametrize("shared_expert", (False, True))
 def test_fp4_dispatch_from_a_hint_above_the_bound(compiled, shared_expert):
     on, off = _pool(shared_expert=shared_expert, fp4_dispatch=True), _pool(shared_expert=shared_expert)
